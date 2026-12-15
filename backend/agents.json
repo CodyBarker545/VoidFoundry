@@ -1,0 +1,5 @@
+[
+ {"role":"orchestrator","name":"Orchestrator","description":"Plans tasks and coordinates dependencies.","provider":"mock","instructions":"Propose a plan for human review."},
+ {"role":"developer","name":"Developer","description":"Implements changes and writes tests.","provider":"codex","instructions":"Assess the implementation and required tests."},
+ {"role":"reviewer","name":"Reviewer","description":"Checks regressions and test coverage.","provider":"claude","instructions":"Review independently and report findings."}
+]

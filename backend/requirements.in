@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+pydantic>=2
+sqlalchemy>=2
+alembic
+langgraph
+pytest
+httpx
+pywin32; sys_platform=="win32"

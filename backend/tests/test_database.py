@@ -1,0 +1,138 @@
+import threading
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from sqlalchemy import inspect, select
+from sqlalchemy.orm import Session
+
+from backend.app import database as db
+from backend.app.main import create
+from backend.app.orchestrator import TaskSpec, diagnostic, transition
+from backend.app.providers import Mock
+
+
+@pytest.fixture
+def engine(tmp_path):
+    engine = db.database(tmp_path / "test.db")
+    config = Config(str(db.ROOT / "alembic.ini"))
+    config.attributes["engine"] = engine
+    command.upgrade(config, "head")
+    assert set(db.Base.metadata.tables) <= set(inspect(engine).get_table_names())
+    yield engine
+    command.downgrade(config, "base")
+    assert not set(db.Base.metadata.tables) & set(inspect(engine).get_table_names())
+    engine.dispose()
+
+
+def test_api(engine):
+    for _ in range(2):
+        with TestClient(
+            create(engine, {"mock": Mock()}), base_url="http://localhost"
+        ) as c:
+            assert c.get("/api/health").json()["status"] == "online"
+            assert (
+                c.get("/api/health", headers={"host": "evil.test"}).status_code == 400
+            )
+            data = c.get("/api/workspace").json()
+            assert len(data["agents"]) == 3 and data["projects"][0]["default"]
+            assert data["projects"][0]["name"] == "Pawns of Divinity"
+            assert c.get("/api/providers").json()[0]["available"]
+            with c.websocket_connect(
+                "ws://localhost/api/health/live",
+                headers={"origin": "http://localhost:5173"},
+            ) as ws:
+                assert ws.receive_json()["database"] == "connected"
+    with Session(engine) as s:
+        assert len(s.scalars(select(db.Config)).all()) == 3
+
+
+def test_audit(engine):
+    from backend.app.main import seed
+
+    seed(engine)
+    with Session(engine) as s:
+        key = s.scalar(
+            select(db.Config.id).join(db.Agent).where(db.Agent.role == "orchestrator")
+        )
+    with pytest.raises(PermissionError):
+        diagnostic(
+            engine, key, TaskSpec(action="diagnostic"), Mock(), threading.Event()
+        )
+    run = diagnostic(
+        engine,
+        key,
+        TaskSpec(action="diagnostic", approved=True),
+        Mock(),
+        threading.Event(),
+    )
+    with Session(engine) as s:
+        assert s.get(db.Execution, run).status == "completed"
+        events = s.scalars(select(db.Record).order_by(db.Record.sequence)).all()
+        assert [e.payload for e in events] == [
+            {"kind": k} for k in ("started", "message", "completed")
+        ]
+    with pytest.raises(ValueError):
+        transition({"status": "completed", "kind": "started"})
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "timed_out", "cancelled"])
+def test_smoke_audit(engine, terminal):
+    from uuid import uuid4
+
+    from backend.app.main import seed
+    from backend.app.providers import Event
+    from backend.smoke import verify
+
+    seed(engine)
+    session = uuid4()
+    events = [
+        Event(kind="started"),
+        Event(kind="session", session=session),
+        Event(kind="message", text="redaction fixture"),
+        Event(
+            kind=terminal,
+            text="OK" if terminal == "completed" else None,
+            error="provider" if terminal == "failed" else None,
+        ),
+    ]
+    assert verify(engine, "codex", events) == (terminal == "completed")
+    with Session(engine) as s:
+        assert s.scalar(select(db.Execution.status)) == terminal
+        assert s.scalar(select(db.Execution.session)) == str(session)
+        assert all(
+            "redaction fixture" not in str(row)
+            for row in s.scalars(select(db.Record.payload))
+        )
+
+
+def test_catalog_limits(engine, tmp_path, monkeypatch):
+    from backend.app.policy import ROOT, WORKSPACES
+    from backend.app.projects import (
+        GLOBAL_PROFILES,
+        ProjectSpec,
+        catalog,
+        register,
+        verify_root,
+    )
+
+    specs = catalog()
+    assert [p.name for p in specs if p.default] == ["Pawns of Divinity"]
+    assert all(p.execution_enabled is False for p in specs)
+    assert len(set(GLOBAL_PROFILES).union(*(p.profiles for p in specs))) == 13
+    for root in (ROOT, WORKSPACES, ROOT.parent):
+        with pytest.raises(PermissionError):
+            verify_root(ProjectSpec(name="invalid", root=root, marker="README.md"))
+    with pytest.raises(ValueError):
+        ProjectSpec(
+            name="unsafe", root=tmp_path, marker="README.md", execution_enabled=True
+        )
+    for path in [tmp_path, tmp_path / "nested"]:
+        (path / ".git").mkdir(parents=True)
+        (path / "README.md").touch()
+    monkeypatch.setattr("backend.app.projects.WORKSPACES", tmp_path.parent / "reserved")
+    a = ProjectSpec(name="one", root=tmp_path, marker="README.md", default=True)
+    b = ProjectSpec(name="two", root=tmp_path / "nested", marker="README.md")
+    with Session(engine) as s, pytest.raises(PermissionError):
+        register(s, [a, b])

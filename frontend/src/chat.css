@@ -1,0 +1,17 @@
+.chat {display:grid;grid-template-columns: 225px minmax(0,1fr);gap:18px;overflow-wrap:anywhere}
+.chat .context {grid-column:1/-1;color:#cbb6fc}
+.chat section {padding:22px;min-height:360px}
+.chat .library {display:flex;flex-direction:column;gap:10px}
+.chat button,.chat input:not([type=checkbox]),.chat textarea,.chat select {background:#1d1c25;border:1px solid #363441;border-radius:8px;padding:9px 12px;text-align:left;max-width:100%}
+.chat button.primary,.chat button[aria-pressed=true] {background:#493273;color:#f0eaff;border-color:#7857ab}
+.chat button:enabled:hover {border-color:#c5a2ff}
+.chat button:disabled {opacity:.5}
+.chat .actions {display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.chat .actions strong {margin-right:auto}
+.chat .turn,.chat form {margin-top:22px;border-top:1px solid #32313c;padding-top:14px}
+.chat .turn p {white-space:pre-wrap;margin:8px 0}
+.chat textarea {width:100%;margin:0 0 10px}
+.chat details {padding:10px;color:#ceb7fc;background:#211c2c;border-radius:8px}
+.chat summary {cursor:pointer}
+.chat details div {margin-top:12px}
+@media(max-width:900px){.chat{grid-template-columns:minmax(0,1fr)}}

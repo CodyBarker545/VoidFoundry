@@ -1,0 +1,24 @@
+[
+  {
+    "name": "Pawns of Divinity",
+    "root": "D:\\SoftwareEng\\Game",
+    "default": true,
+    "marker": "PawnsOfDivinity.sln",
+    "description": "Tactical game built with Godot .NET",
+    "technologies": ["Godot", "C#", "GDScript", "Blender"],
+    "sections": ["Docs", "Scripts", "Scenes", "Assets", "SourceAssets", "Tests", "Tools", "AGENTS.md", "project.godot", "PawnsOfDivinity.sln"],
+    "specialties": ["Godot", "Animation", "VFX"],
+    "profiles": ["gameplay_engineer", "animation_engineer", "vfx_engineer", "art_director", "character_artist", "environment_artist"],
+    "execution_enabled": false
+  },
+  {
+    "name": "ChampionsInsight",
+    "root": "D:\\SoftwareEng\\ChampionsInsight",
+    "marker": "start_champions_insight.ps1",
+    "description": "Battle preparation and team analysis",
+    "technologies": ["React", "Python", "Flask"],
+    "sections": ["README.md", "docs", "backend/api", "backend/rag", "frontend/src", "tests"],
+    "specialties": ["Computer vision", "Retrieval-augmented generation"],
+    "execution_enabled": false
+  }
+]
