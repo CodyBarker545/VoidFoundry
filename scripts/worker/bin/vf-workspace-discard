@@ -1,0 +1,7 @@
+#!/bin/bash
+# vf-workspace-discard USER SESSION   (root). Kills the session's processes and deletes everything.
+. /opt/vf/lib/common.sh
+user=$(valid_user "${1-}"); sid=$(valid_sid "${2-}")
+/opt/vf/bin/vf-kill "$user" "$sid" || true
+rm -rf --one-file-system -- "/work/$user/$sid" "$GATE/$user/$sid" "/work/$user/.run/$sid.sid" \
+  "$XFER/$sid.bundle" "$XFER/$sid.patch"

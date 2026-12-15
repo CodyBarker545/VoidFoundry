@@ -1,0 +1,18 @@
+{"id":1,"result":{"userAgent":"codex/0.130.0","codexHome":"/home/fixture","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"approvalPolicy":"untrusted","approvalsReviewer":"user","cwd":"/work/fixture","model":"fixture","modelProvider":"openai","sandbox":{"type":"workspaceWrite","networkAccess":false},"thread":{"id":"synthetic-thread","cliVersion":"0.130.0","createdAt":1,"updatedAt":1,"cwd":"/work/fixture","ephemeral":false,"modelProvider":"openai","preview":"","sessionId":"00000000-0000-4000-8000-000000000001","source":"appServer","status":{"type":"idle"},"turns":[]}}}
+{"id":3,"result":{"turn":{"id":"t1","status":"inProgress","items":[]}}}
+{"method":"turn/started","params":{"threadId":"synthetic-thread","turn":{"id":"t1","status":"inProgress","items":[]}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"synthetic-thread","turnId":"t1","itemId":"m","delta":"hello"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"synthetic-thread","turnId":"t1","itemId":"r","summaryIndex":0,"delta":"Check scope"}}
+{"method":"item/completed","params":{"threadId":"synthetic-thread","turnId":"t1","completedAtMs":2,"item":{"type":"agentMessage","id":"m","text":"hello"}}}
+{"method":"item/started","params":{"threadId":"synthetic-thread","turnId":"t1","startedAtMs":3,"item":{"type":"commandExecution","id":"cmd","command":"pytest","cwd":"/work/fixture","status":"inProgress","commandActions":[]}}}
+{"method":"item/commandExecution/requestApproval","params":{"threadId":"synthetic-thread","turnId":"t1","itemId":"cmd","startedAtMs":3,"command":"pytest","cwd":"/work/fixture"},"id":43}
+{"method":"item/commandExecution/outputDelta","params":{"threadId":"synthetic-thread","turnId":"t1","itemId":"cmd","delta":"test output"}}
+{"method":"item/completed","params":{"threadId":"synthetic-thread","turnId":"t1","completedAtMs":4,"item":{"type":"commandExecution","id":"cmd","command":"pytest","cwd":"/work/fixture","status":"completed","commandActions":[],"exitCode":0,"durationMs":1}}}
+{"method":"item/started","params":{"threadId":"synthetic-thread","turnId":"t1","startedAtMs":5,"item":{"type":"fileChange","id":"file","changes":[{"path":"/work/fixture/src/test.py","kind":{"type":"add"},"diff":"+pass"}],"status":"inProgress"}}}
+{"method":"item/fileChange/patchUpdated","params":{"threadId":"synthetic-thread","turnId":"t1","itemId":"file","changes":[{"path":"/work/fixture/src/test.py","kind":{"type":"add"},"diff":"+pass"}]}}
+{"method":"item/fileChange/requestApproval","params":{"threadId":"synthetic-thread","turnId":"t1","itemId":"file","startedAtMs":5},"id":44}
+{"method":"item/completed","params":{"threadId":"synthetic-thread","turnId":"t1","completedAtMs":6,"item":{"type":"fileChange","id":"file","changes":[{"path":"/work/fixture/src/test.py","kind":{"type":"add"},"diff":"+pass"}],"status":"completed"}}}
+{"method":"turn/plan/updated","params":{"threadId":"synthetic-thread","turnId":"t1","plan":[{"step":"Test","status":"completed"}]}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"synthetic-thread","turnId":"t1","tokenUsage":{"total":{"inputTokens":8,"outputTokens":5,"totalTokens":13,"reasoningOutputTokens":1,"cachedInputTokens":0},"last":{"inputTokens":8,"outputTokens":5,"totalTokens":13,"reasoningOutputTokens":1,"cachedInputTokens":0},"modelContextWindow":8000}}}
+{"method":"turn/completed","params":{"threadId":"synthetic-thread","turn":{"id":"t1","status":"completed","items":[]}}}

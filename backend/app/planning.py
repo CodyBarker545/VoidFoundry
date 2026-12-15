@@ -46,39 +46,3 @@ class DevelopmentPlan(Strict):
         if any(t.role not in roles for t in self.tasks):
             raise ValueError("unassigned role")
 
-
-class Turn(Strict):
-    text: str = Field(min_length=1, max_length=8000)
-    mode: Literal["Auto", "Direct Agent", "Direct Codex", "Direct Claude",
-                  "Planning Only", "Review Only"] = "Auto"
-    agent: Key | None = None
-    workflow: Literal["Feature", "Bug fix", "Refactor", "Independent review"] | None = None
-
-    def route(self, project_id, conversation_id, roles):
-        if (self.mode == "Direct Agent") != bool(self.agent) or (
-            self.agent and self.agent not in roles
-        ):
-            raise ValueError("invalid assignment")
-        if self.workflow:
-            if self.mode != "Auto":
-                raise ValueError("ambiguous routing")
-            tasks = []
-            if self.workflow != "Independent review":
-                tasks.append(Proposal(
-                    key="design", role="engineering_lead", objective=self.text,
-                    acceptance=("Document scope, affected components and validation steps",),
-                ))
-            tasks.append(Proposal(
-                key="review", role="code_reviewer", objective=self.text,
-                dependencies=("design",) if tasks else (),
-                acceptance=("Report risks and missing tests with evidence",),
-            ))
-            plan = DevelopmentPlan(schema_version="1", project_id=project_id,
-                                   conversation_id=conversation_id, tasks=tuple(tasks))
-            plan.check_scope(project_id, conversation_id, roles)
-            return "template", plan.model_dump(mode="json")
-        if self.mode == "Auto":
-            return "conversation", None
-        if self.mode == "Planning Only":
-            return "planning requested", None
-        return "direct request", None

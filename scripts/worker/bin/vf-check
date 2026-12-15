@@ -1,0 +1,22 @@
+#!/bin/bash
+# Isolation report for the platform (worker.REQUIRED_CHECKS). Run as root. Prints JSON.
+. /opt/vf/lib/common.sh
+ok() { if "$@" >/dev/null 2>&1; then echo true; else echo false; fi; }
+no_windows_mounts() { ! awk '$3 ~ /^(9p|drvfs|virtiofs)$/ || $2 ~ /^\/mnt\/[a-zA-Z]$/' /proc/mounts | grep -q .; }
+automount_disabled() { cmp -s /etc/wsl.conf /opt/vf/share/wsl.conf; }
+interop_disabled() {
+  for f in /proc/sys/fs/binfmt_misc/WSLInterop*; do
+    [ -e "$f" ] && ! grep -q '^disabled' "$f" && return 1
+  done
+  ! command -v cmd.exe && ! command -v powershell.exe
+}
+egress_denied() { ! runuser -u nobody -- timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'; }
+hardlinks_protected() { [ "$(sysctl -n fs.protected_hardlinks)" = 1 ] && [ "$(sysctl -n fs.protected_symlinks)" = 1 ]; }
+platform_files_root_owned() {
+  [ -z "$(find /opt/vf /var/lib/vf/gate /etc/wsl.conf \( ! -user root -o -perm /022 \) -print -quit)" ]
+}
+git_present() { command -v git; }
+printf '{"no_windows_mounts":%s,"automount_disabled":%s,"interop_disabled":%s,"egress_denied":%s,' \
+  "$(ok no_windows_mounts)" "$(ok automount_disabled)" "$(ok interop_disabled)" "$(ok egress_denied)"
+printf '"hardlinks_protected":%s,"platform_files_root_owned":%s,"git_present":%s,"proxy":false}\n' \
+  "$(ok hardlinks_protected)" "$(ok platform_files_root_owned)" "$(ok git_present)"

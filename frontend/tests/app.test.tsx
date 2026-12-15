@@ -95,7 +95,7 @@ test("project switching clears history and changes team", async () => {
       if (url.endsWith("chat")) return url.includes("Alpha")
         ? { team: { qa: { name: "QA" } }, conversations: [{ id: "a", title: "First", archived: false }] }
         : { team: {}, conversations: [] };
-      return { title: "First", messages: [{ id: "m", request: { text: "Private draft" } }] };
+      return { title: "First", messages: [{ id: "m", role: "user", content: "Private draft", status: "complete", meta: {} }], plan: null, active: null };
     },
   }));
   mount();

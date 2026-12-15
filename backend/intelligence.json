@@ -1,0 +1,16 @@
+{
+  "base": ["orchestrator", "engineering_lead", "code_reviewer", "qa_engineer"],
+  "roles": {
+    "game": ["gameplay_engineer", "animation_engineer", "vfx_engineer", "art_director", "character_artist", "environment_artist"],
+    "React": ["ui_engineer"],
+    "creative": ["art_director"],
+    "nonfunctional": ["performance_engineer"],
+    "constraint": ["security_reviewer"],
+    "analytics": ["security_reviewer", "ui_engineer"]
+  },
+  "checklists": {
+    "game": ["controls", "save", "frame rate", "accessibility"],
+    "analytics": ["retention", "auth", "latency", "data quality"],
+    "software": ["accessibility", "privacy", "backup", "deployment"]
+  }
+}

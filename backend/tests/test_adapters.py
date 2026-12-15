@@ -1,0 +1,363 @@
+"""Pure protocol replay. No CLI, credential store, network or model."""
+import io
+import json
+import queue
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import get_args
+
+import pytest
+
+from backend.app.adapters.base import SessionContext
+from backend.app.adapters.claude import ClaudeAdapter
+from backend.app.adapters.codex import CodexAdapter
+from backend.app.adapters.wire import ProtocolError
+from backend.app.events import Kind
+from backend.app.sessions import SessionError
+from backend.app.worker import _WslProcess, WorkerStatus, WorkerUnavailable, WorkspaceRef, MAX_LINE
+from backend.tests.test_runtime import approvals, kinds, rt
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SID = "00000000-0000-4000-8000-000000000001"
+BOTH = [CodexAdapter, ClaudeAdapter]
+
+
+def frames(cls):
+    path = FIXTURES / f"{cls.name}-{cls.version}" / "session.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf8").splitlines()]
+
+
+class Replay:
+    def __init__(self, cls):
+        self.incoming = frames(cls)
+        self.sent = []
+        self.argv = None
+        self.killed = False
+        self.exit = None
+        self.checks = dict(native_sandbox=True, platform_settings=True, escape_tests=True)
+        self.versions = {cls.name: cls.version}
+        self.proxy = True
+
+    def status(self):
+        return WorkerStatus(installed=True, ready=True, proxy=self.proxy, versions=self.versions, checks=self.checks)
+
+    def spawn(self, ref, argv):
+        assert self.argv is None and argv[0] in self.versions
+        self.argv = argv
+        return self
+
+    def send(self, line):
+        self.sent.append(json.loads(line))
+
+    def lines(self, cancel, deadline):
+        while self.incoming:
+            if cancel.is_set():
+                raise InterruptedError
+            data = self.incoming.pop(0)
+            yield data if isinstance(data, str) else json.dumps(data)
+
+    def poll(self):
+        return self.exit
+
+    def finish(self):
+        return self.exit or 0
+
+    def kill(self):
+        self.killed = True
+
+
+def setup(cls, **options):
+    worker, decisions = Replay(cls), []
+
+    def decide(kind, details):
+        decisions.append((kind, details))
+        return "allow" if details.get("paths") == ["src/test.py"] else "deny"
+
+    ref = WorkspaceRef(project_id=SID, session_id=SID, user="vf_aaaaaaaaaaaa",
+                       path="/work/fixture", base_revision="a"*40)
+    ctx = SessionContext(worker, ref, "ask", time.monotonic()+60, decide,
+                         mode_ceiling="ask", allowed_models=("fixture",))
+    return cls(**options), ctx, worker, decisions
+
+
+def events(adapter, ctx):
+    return list(adapter.start(ctx)) + list(adapter.turn(ctx, "synthetic"))
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_all_protocol_events_and_round_trip(cls):
+    adapter, ctx, worker, decisions = setup(cls)
+    result = events(adapter, ctx)
+    assert result[0].kind == "session.started" and result[-1].kind == "turn.completed"
+    platform = {"approval.requested", "approval.resolved", "session.ended", "checkpoint.created"}
+    separate = {"session.resumed", "turn.failed", "turn.interrupted", "provider.other", "attachment.added"}
+    assert set(get_args(Kind)) - platform - separate <= {e.kind for e in result}
+    assert [d[0] for d in decisions] == ["command", "file_change"]
+    assert decisions[1][1]["paths"] == ["src/test.py"]
+    assert next(e for e in result if e.kind == "usage").data["input_tokens"] == 8
+    assert next(e for e in result if e.kind == "file.changed").data["path"] == "src/test.py"
+    if cls is CodexAdapter:
+        assert worker.argv[:4] == ["codex", "app-server", "--listen", "stdio://"]
+        assert [m["method"] for m in worker.sent[:4]] == ["initialize", "initialized", "thread/start", "turn/start"]
+        assert worker.sent[2]["params"]["approvalPolicy"] == "untrusted"
+        assert worker.sent[-2:] == [{"id": 43, "result": {"decision": "decline"}},
+                                    {"id": 44, "result": {"decision": "accept"}}]
+    else:
+        assert worker.argv[:2] == ["claude", "-p"]
+        settings = json.loads(worker.argv[worker.argv.index("--settings")+1])
+        assert settings["sandbox"]["failIfUnavailable"] and not settings["sandbox"]["allowUnsandboxedCommands"]
+        deny, allow = [m["response"] for m in worker.sent[-2:]]
+        assert deny["request_id"] == "req-cmd" and deny["response"]["behavior"] == "deny"
+        assert allow["request_id"] == "req-file" and allow["response"]["behavior"] == "allow"
+        assert set(allow["response"]) == {"behavior", "updatedInput"}
+    adapter.close(ctx)
+    assert worker.killed
+
+
+def test_bundled_codex_contract():
+    """Verify method names and required fields using the generated pinned schema."""
+    defs = json.loads((FIXTURES / "codex-0.130.0/codex_app_server_protocol.schemas.json")
+                      .read_text(encoding="utf8"))["definitions"]
+
+    def validate(name, data):
+        if name.startswith("v2/"):
+            schema = defs["v2"][name[3:]]
+        else:
+            schema = defs[name]
+        assert set(schema.get("required", [])) <= data.keys()
+        assert data.keys() <= schema["properties"].keys()
+
+    adapter, ctx, worker, _ = setup(CodexAdapter)
+    events(adapter, ctx)
+    for messages, inbound in ((frames(CodexAdapter), True), (worker.sent, False)):
+        for msg in messages:
+            if "method" in msg:
+                envelope = ("Server" if inbound else "Client") + ("Request" if "id" in msg else "Notification")
+                variant = next(i for i in defs[envelope]["oneOf"]
+                               if msg["method"] in i["properties"]["method"]["enum"])
+                assert set(variant["required"]) <= msg.keys()
+                if "params" in msg:
+                    name = variant["properties"]["params"]["$ref"].split("definitions/")[1]
+                    validate(name, msg["params"])
+            else:
+                name = {1:"InitializeResponse", 2:"v2/ThreadStartResponse", 3:"v2/TurnStartResponse",
+                        43:"CommandExecutionRequestApprovalResponse", 44:"FileChangeRequestApprovalResponse"}[msg["id"]]
+                validate(name, msg["result"])
+
+
+@pytest.mark.parametrize("cls", BOTH)
+@pytest.mark.parametrize("fault", ["invalid", "truncated", "missing", "exit", "duplicate", "bad_shape", "wrong_id"])
+def test_stream_fails_closed(cls, fault):
+    adapter, ctx, worker, _ = setup(cls)
+    end = worker.incoming.pop()
+    if fault == "exit":
+        worker.exit = 9
+        worker.incoming.append(end)
+    elif fault == "wrong_id":
+        if cls is CodexAdapter:
+            end["params"]["turn"]["id"] = "unrelated"
+        else:
+            end["session_id"] = "unrelated"
+        worker.incoming.append(end)
+    elif fault != "missing":
+        worker.incoming.extend([{"invalid":"!", "truncated":'{"type":', "duplicate":'{"id":1,"id":2}',
+                                 "bad_shape":[]}[fault], end])
+    result = events(adapter, ctx)
+    assert result[-1].kind == "turn.failed" and worker.killed
+    assert not any(e.kind == "turn.completed" for e in result)
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_unknown_notifications_and_requests_are_inert(cls):
+    adapter, ctx, worker, decisions = setup(cls)
+    for request in (False, True):
+        if cls is CodexAdapter:
+            data = dict(method="item/future", params={"private":"do not store"})
+            if request:
+                data["id"] = 333
+        else:
+            data = (dict(type="control_request", request_id="future", request={"subtype":"future"})
+                    if request else dict(type="future", private="do not store"))
+        worker.incoming.insert(-1, data)
+    result = events(adapter, ctx)
+    assert result[-1].kind == "turn.completed" and len(decisions) == 2
+    assert any(e.kind == "provider.other" and e.data.get("denied") for e in result)
+    assert "do not store" not in str(result)
+    assert "error" in str(worker.sent[-1])
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_interrupt(cls):
+    adapter, ctx, worker, _ = setup(cls)
+    list(adapter.start(ctx))
+    stream = adapter.turn(ctx, "synthetic")
+    assert next(stream).kind == "turn.started"
+    ctx.cancel.set()
+    end = worker.incoming[-1]
+    if cls is CodexAdapter:
+        end["params"]["turn"]["status"] = "interrupted"
+        worker.incoming[:] = [{"id":4, "result":{}}, end]
+    else:
+        worker.incoming[:] = [ack(2), end]
+    assert list(stream)[-1].kind == "turn.interrupted"
+    if cls is CodexAdapter:
+        assert worker.sent[-1]["method"] == "turn/interrupt"
+    else:
+        assert worker.sent[-1]["request"] == {"subtype":"interrupt"}
+    adapter.close(ctx)
+
+
+@pytest.mark.parametrize("cls", BOTH)
+@pytest.mark.parametrize("missing", ["native_sandbox", "platform_settings", "escape_tests", "proxy", "version"])
+def test_launch_evidence_required(cls, missing):
+    adapter, ctx, worker, _ = setup(cls)
+    if missing == "proxy":
+        worker.proxy = False
+    elif missing == "version":
+        worker.versions[cls.name] = "unverified"
+    else:
+        worker.checks[missing] = False
+    with pytest.raises(WorkerUnavailable):
+        list(adapter.start(ctx))
+    assert not worker.argv
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_resume_and_multiple_turns(cls):
+    adapter, ctx, worker, _ = setup(cls, resume="synthetic-thread" if cls is CodexAdapter else SID)
+    first = events(adapter, ctx)
+    assert first[0].kind == "session.resumed"
+    repeat = frames(cls)
+    if cls is CodexAdapter:
+        repeat[2]["id"] = 4
+        repeat[2]["result"]["turn"]["id"] = repeat[-1]["params"]["turn"]["id"] = "second"
+        worker.incoming.extend([repeat[2], repeat[-1]])
+    else:
+        worker.incoming.append(repeat[-1])
+    assert list(adapter.turn(ctx, "again"))[-1].kind == "turn.completed"
+
+
+def ack(n, **response):
+    return dict(type="control_response", response=dict(subtype="success", request_id=f"vf-{n}", response=response))
+
+
+def test_claude_mode_model_and_prevalidated_image():
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    list(adapter.start(ctx))
+    with pytest.raises(ProtocolError):
+        adapter.set_mode(ctx, "auto")
+    with pytest.raises(ProtocolError):
+        adapter.set_model(ctx, "outside")
+    worker.incoming[:0] = [ack(2, mode="plan"), ack(3)]
+    worker.incoming[2]["permissionMode"] = "plan"
+    adapter.set_mode(ctx, "plan")
+    adapter.set_model(ctx, "fixture")
+    adapter.attach("example", "image/png", b"synthetic")
+    result = list(adapter.turn(ctx, "Describe"))
+    assert [m["request"]["subtype"] for m in worker.sent[:3]] == ["initialize", "set_permission_mode", "set_model"]
+    assert result[0].kind == "attachment.added" and "synthetic" not in str(result[0])
+    assert worker.sent[3]["message"]["content"][1]["source"]["media_type"] == "image/png"
+    assert all(m["response"]["response"]["behavior"] == "deny" for m in worker.sent[-2:])
+
+
+@pytest.mark.parametrize("fault", ["root", "missing", "move", "escape"])
+def test_codex_uncovered_file_request(fault):
+    adapter, ctx, worker, _ = setup(CodexAdapter)
+    for msg in worker.incoming:
+        if msg.get("method") == "item/fileChange/requestApproval":
+            if fault == "root":
+                msg["params"]["grantRoot"] = "/work"
+            if fault == "missing":
+                msg["params"]["itemId"] = "other"
+        if fault == "move" and msg.get("method") == "item/fileChange/patchUpdated":
+            msg["params"]["changes"][0]["kind"] = dict(type="update", move_path="/work/fixture/AGENTS.md")
+        if fault == "escape" and msg.get("method") == "item/fileChange/patchUpdated":
+            msg["params"]["changes"][0]["path"] = "../src/test.py"
+    events(adapter, ctx)
+    assert worker.sent[-1]["result"]["decision"] == "decline"
+
+
+def test_codex_early_notifications_are_replayed_after_turn_binding():
+    adapter, ctx, worker, _ = setup(CodexAdapter)
+    worker.incoming.insert(4, worker.incoming.pop(2))
+    result = events(adapter, ctx)
+    assert [ev.kind for ev in result[:3]] == ["session.started", "turn.started", "message.delta"]
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_invalid_startup_never_sends_prompt(cls):
+    adapter, ctx, worker, _ = setup(cls)
+    if cls is CodexAdapter:
+        worker.incoming[1]["result"]["sandbox"]["networkAccess"] = True
+    else:
+        worker.incoming[0]["response"]["request_id"] = "wrong"
+    with pytest.raises(ProtocolError):
+        list(adapter.start(ctx))
+    assert worker.killed
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_late_bad_exit_rejects_close(cls):
+    adapter, ctx, worker, _ = setup(cls)
+    events(adapter, ctx)
+    worker.exit = 9
+    with pytest.raises(ProtocolError):
+        adapter.close(ctx)
+    assert worker.killed
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_duplicate_permission_request_fails_closed(cls):
+    adapter, ctx, worker, decisions = setup(cls)
+    request = next(msg for msg in worker.incoming if msg.get("type") == "control_request"
+                   or msg.get("method") == "item/commandExecution/requestApproval")
+    worker.incoming.insert(worker.incoming.index(request)+1, request)
+    assert events(adapter, ctx)[-1].kind == "turn.failed"
+    assert worker.killed and len(decisions) == 1
+
+
+@pytest.mark.parametrize("cls", BOTH)
+@pytest.mark.parametrize("late_exit", [False, True])
+def test_replay_through_contract_and_exit_gate(rt, cls, late_exit, monkeypatch):
+    replay = Replay(cls)
+
+    def spawn(ref, argv):
+        fixture = json.dumps(replay.incoming).replace(SID, ref.session_id).replace("/work/fixture", ref.path)
+        replay.incoming = json.loads(fixture)
+        return replay.spawn(ref, argv)
+
+    class FixtureAdapter(cls):
+        real = False  # In-memory replay only, registered under the synthetic mock provider.
+
+    monkeypatch.setattr(rt.worker, "status", replay.status)
+    monkeypatch.setattr(rt.worker, "spawn", spawn)
+    manager = rt.manager(adapters={"mock": FixtureAdapter})
+    spec = rt.make()
+    sid = manager.start(spec=spec, project_id=rt.pid, provider="mock", mode="ask",
+                        driver="task", contract=rt.contract(spec))
+    assert manager.send(sid, "fixture") == "completed"
+    assert approvals(rt.engine, sid) == [("command", "deny", "task-contract"),
+                                         ("file_change", "allow", "task-contract")]
+    if late_exit:
+        replay.exit = 9
+        with pytest.raises(SessionError, match="adapter"):
+            manager.end(sid, "propose")
+        assert "checkpoint.created" not in kinds(rt.engine, sid)
+        assert manager.row(sid).state == "failed"
+    else:
+        # A provider's file.changed event alone cannot create a patch.
+        assert manager.end(sid, "propose")["manifest"]["files"] == []
+        assert kinds(rt.engine, sid)[-2:] == ["checkpoint.created", "session.ended"]
+    assert not rt.worker.workspaces(rt.pid) and replay.killed
+
+
+@pytest.mark.parametrize("data", [b'{"complete":true}', b'"\xff"\n', b"x"*(MAX_LINE+1)], ids=["no_lf","invalid_utf8","oversize"])
+def test_worker_rejects_invalid_physical_frames(data):
+    proc = object.__new__(_WslProcess)
+    proc.proc = SimpleNamespace(stdout=io.BytesIO(data))
+    proc.queue, proc.stopped = queue.Queue(), threading.Event()
+    proc._read()
+    with pytest.raises(ValueError):
+        list(proc.lines(threading.Event(), time.monotonic()+1))

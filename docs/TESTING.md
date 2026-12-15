@@ -2,6 +2,38 @@
 
 Run from VoidFoundry after setup. Stop existing dev servers before verify.py.
 
+For timing, append `--durations=15` to the pytest command below. This separates fixture setup, test execution and teardown. For a focused run, replace `backend/tests` with a test file or a `file.py::test_name` selector. Run the full suite for regression verification.
+
+The [SQLite fixtures](../backend/tests/conftest.py) give each test a fresh file under `tmp_path`. They set `PRAGMA synchronous=OFF` on each connection to avoid waiting for disk flushes during schema creation and commits. Foreign keys, transactions and application restart tests still use real SQLite files. These fixtures cannot verify durability across an OS crash or power loss. Use the normal database factory on a disposable file for checks that require production synchronization settings. The separate Alembic and startup checks use normal settings.
+
+If another instance owns the default ports, use `scripts/verify.py --alternate` for startup checks on 5174 and 8001. This diagnostic exits after verification. Chat writes still require the normal 5173 origin. The script refuses occupied ports. For disposable pytest fixtures set `$env:TEMP=$env:TMP='D:\SoftwareEng\VoidFoundryWorkspaces'` in the test shell.
+
+Orchestration tests (`backend/tests/test_orchestration.py`, `frontend/tests/chat.test.tsx`) use scripted providers and the labelled mock. They make no model calls. `test_acceptance_workflow` covers the full select, ask, plan, revise and restart workflow, with byte-identical project files at the end. `alembic check` compares against `var/foundry.db`. Upgrade that file with both servers stopped and backed up, or point `VF_DATABASE` at a disposable file after `alembic upgrade head`.
+
+Execution tests (`backend/tests/test_execution.py`, `frontend/tests/execution.test.tsx`) build real disposable Git repositories under the test temp folder and use scripted specialists or the labelled mock. They cover:
+
+* the end-to-end run with upstream patches;
+* gateway path, content, hardlink and junction attacks;
+* refused escalations and approval binding;
+* cancellation and leases;
+* crash recovery and resume;
+* plan supersession.
+
+Each test asserts that the synthetic project is unchanged and that no workspace is left. Run them with `TEMP` and `TMP` set to `VoidFoundryWorkspaces`. `test_execution.py` drives the legacy restricted mode (tool-less specialist, `vf-edits` gateway) and is kept, not extended.
+
+Runtime tests (`backend/tests/test_runtime.py`, Milestone C) run sessions through `SessionManager` with the script-driven mock adapter and `DirWorker` (`backend/tests/dirworker.py`), a test-only worker that mirrors the `vf-*` helper semantics with host directories and never runs programs. They cover exit-gate rules on synthetic and real Git change sets, `wsl.exe` argv construction and fail-closed worker status, start guards, task and human approvals, plan/ask/auto modes, limits and budgets, event redaction, discard and recovery. Worker escape tests need the real `vf-worker` distribution and are not written yet.
+
+Execution core tests (`backend/tests/test_execution_core.py`, Milestone C0) cover the code that carries over to the agent runtime. They register scripted fakes under the `mock` provider name, so `VF_MODEL_CALL_BUDGET` stays 0, and set `VF_SCHEDULER=0` to drive the scheduler tick by tick. They cover:
+
+* task contracts and `build_contract`;
+* approval states (approved, stale per bound field, invalidated, pending) and re-checks at dispatch;
+* dependency order, blocked dependents, concurrency and lease conflicts;
+* workspace creation and cleanup, change collection and the patch-gate re-check of paths written outside the gateway;
+* `recover()` after a simulated crash;
+* `gitsafe` (scrubbed environment, hooks and fsmonitor never run, with a control run proving the vector is live), `secretscan` and `scope`.
+
+The fixture refuses to run unless the pytest temp folder is inside `VoidFoundryWorkspaces`.
+
 ~~~powershell
 .\.venv\Scripts\python.exe -m pytest backend/tests -q
 .\.venv\Scripts\python.exe -m alembic check
@@ -16,6 +48,12 @@ git -C ../Game ls-files VoidFoundry
 The last command should print nothing. The startup check uses ports 5173 and 8000, tests the HTML, transformed module and proxied health, registry, project and real provider probes, then terminates the servers. Automated tests use temporary SQLite databases, fixtures and local Python child processes. If Windows denies junction creation the test examines an existing profile junction with lstat only. Vitest renders the app against mocked responses.
 
 ## Optional model use
+
+### B.5 mock checks
+
+With the same TEMP and TMP settings above, run `python -m pytest backend/tests/test_intelligence.py -q` using the repository virtual environment. Each scenario gets its own synthetic catalog, SQLite file and project folder under the sibling test workspace. The fixture substitutes a reserved root inside that test directory so production overlap checks stay enabled. It uses scripted providers under the mock name and a zero real-call budget. The game, analytics and empty concept cases each restart, change one section, check affected items and task links, and request a selective revision. Frontend tests include `frontend/tests/projects.test.tsx`.
+
+### Approved provider smoke only
 Only after the operator reviews credentials, permissions and possible charges, choose one command. Never run these in CI.
 
 ~~~powershell

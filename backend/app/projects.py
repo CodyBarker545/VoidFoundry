@@ -1,14 +1,17 @@
 """Operator-managed project metadata. Registration never grants execution."""
 
+import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from sqlalchemy import select
 
 from . import database as db
 from .profiles import profiles
+from .planning import Key, Label, Strict
 from .policy import ROOT, WORKSPACES, checked
+from .scope import valid_glob
 
 GLOBAL_PROFILES = (
     "orchestrator",
@@ -21,19 +24,121 @@ GLOBAL_PROFILES = (
 )
 
 
+ProviderName = Literal["codex", "claude", "mock"]
+
+
+class Preference(Strict):
+    provider: ProviderName
+    instructions: str = Field(default="", max_length=2000)
+    model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+
+
+class Permissions(Strict):
+    """Independent operator switches. Agent execution only ever writes disposable
+    workspaces; applying changes to the project has no enabled state (Milestone D)."""
+    conversation: bool = False
+    planning: bool = False
+    agent_execution: bool = False
+    apply_changes: Literal[False] = False
+    providers: tuple[ProviderName, ...] = Field(default=(), max_length=3)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.planning and not self.conversation:
+            raise ValueError("planning requires conversation")
+        if self.agent_execution and not self.planning:
+            raise ValueError("agent execution requires planning")
+        if len(set(self.providers)) != len(self.providers):
+            raise ValueError("duplicate provider")
+        return self
+
+
+class PathClass(Strict):
+    globs: tuple[str, ...] = Field(min_length=1, max_length=32)
+    protection: Literal["writable", "read_only", "denied"] = "read_only"
+
+    @model_validator(mode="after")
+    def patterns(self):
+        for glob in self.globs:
+            valid_glob(glob)
+        return self
+
+
+class ExecutionPolicy(Strict):
+    """Operator-owned limits for disposable-workspace execution. Model output never
+    reaches this object; plans can only narrow it."""
+    roles: tuple[Key, ...] = Field(default=(), max_length=4)
+    path_classes: dict[Key, PathClass] = Field(default_factory=dict, max_length=32)
+    role_write: dict[Key, tuple[Key, ...]] = Field(default_factory=dict)
+    max_files: int = Field(default=20, ge=1, le=50)
+    max_file_bytes: int = Field(default=131072, ge=1024, le=2_097_152)
+    max_prompt_chars: int = Field(default=60000, ge=8000, le=90000)
+    timeout: int = Field(default=180, ge=30, le=600)
+    concurrency: int = Field(default=1, ge=1, le=3)
+    max_attempts: int = Field(default=3, ge=1, le=3)
+    # Agent runtime (Milestone C). The human picks a session mode at or below the ceiling.
+    # bypassPermissions / danger-full-access have no representation here at all.
+    mode_ceiling: Literal["plan", "ask", "auto"] = "plan"
+    max_turns: int = Field(default=20, ge=1, le=100)
+    max_tool_calls: int = Field(default=400, ge=1, le=400)
+    session_timeout: int = Field(default=1800, ge=60, le=14400)
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if "orchestrator" in self.roles or len(set(self.roles)) != len(self.roles):
+            raise ValueError("invalid execution roles")
+        if set(self.role_write) - set(self.roles):
+            raise ValueError("write classes for a role that cannot execute")
+        for classes in self.role_write.values():
+            for name in classes:
+                if name not in self.path_classes or self.path_classes[name].protection != "writable":
+                    raise ValueError("role may only write writable path classes")
+        return self
+
+    def globs(self, role):
+        allow = [g for c in self.role_write.get(role, ()) for g in self.path_classes[c].globs]
+        deny = [g for c in self.path_classes.values() if c.protection != "writable" for g in c.globs]
+        return allow, deny
+
+    def classes_for(self, role):
+        return tuple(self.role_write.get(role, ()))
+
+
 class ProjectSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     root: Path
-    name: str = Field(min_length=1)
-    marker: str
+    name: Label
+    marker: str | None
+    context_chars: int = Field(default=46000, ge=8000, le=46000)
     default: bool = False
     description: str = ""
     technologies: tuple[str, ...] = ()
     sections: tuple[str, ...] = ()
     specialties: tuple[str, ...] = ()
     profiles: tuple[str, ...] = ()
+    excluded_roles: tuple[Key, ...] = ()
+    preferences: dict[Key, Preference] = Field(default_factory=dict)
     knowledge: dict[str, Literal["T1", "T3", "T4", "untrusted"]] = Field(default_factory=dict, max_length=32)
-    execution_enabled: Literal[False] = False
+    permissions: Permissions = Field(default_factory=Permissions)
+    execution: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
+    execution_enabled: Literal[False] = False  # legacy flag: the real tree is never written
+
+    @property
+    def team(self):
+        return tuple(dict.fromkeys(role for role in (*GLOBAL_PROFILES, *self.profiles)
+                                   if role not in self.excluded_roles))
+
+    @model_validator(mode="after")
+    def assignments(self):
+        if "orchestrator" not in self.team or not set(self.excluded_roles) <= set(GLOBAL_PROFILES):
+            raise ValueError("invalid role exclusions")
+        if set(self.preferences) - set(self.team):
+            raise ValueError("preference for unassigned role")
+        if set(self.execution.roles) - set(self.team):
+            raise ValueError("execution role not assigned to project")
+        if self.permissions.agent_execution and not (self.execution.roles and self.execution.role_write):
+            raise ValueError("agent execution needs explicit roles and write classes")
+        return self
 
 
 def overlaps(a, b):
@@ -44,6 +149,10 @@ def verify_root(spec):
     root = checked(spec.root).resolve(strict=True)
     if root != spec.root or any(overlaps(root, p) for p in (ROOT, WORKSPACES)):
         raise PermissionError("project overlaps a reserved location")
+    if spec.marker is None:
+        if spec.permissions.agent_execution or not root.is_dir():
+            raise PermissionError("concept roots cannot execute")
+        return root
     git = root / ".git"
     if (
         not git.is_dir()
@@ -62,12 +171,18 @@ def verify_root(spec):
     return root
 
 
+def catalog_path():
+    """Operator override for disposable demonstrations; defaults to the shipped catalog."""
+    override = os.environ.get("VF_PROJECTS_FILE")
+    return Path(override) if override else ROOT / "backend/projects.json"
+
+
 def catalog():
-    specs = TypeAdapter(list[ProjectSpec]).validate_json(
-        (ROOT / "backend/projects.json").read_bytes()
-    )
+    specs = TypeAdapter(list[ProjectSpec]).validate_json(catalog_path().read_bytes())
     if sum(p.default for p in specs) != 1:
         raise ValueError("exactly one default project is required")
+    if len({p.name.casefold() for p in specs}) != len(specs):
+        raise ValueError("duplicate project name")
     known = profiles().keys()
     if not set(GLOBAL_PROFILES) <= known:
         raise ValueError("missing global design profile")

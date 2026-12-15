@@ -1,0 +1,11 @@
+#!/bin/bash
+# vf-mock-write write|delete PATH   (project user, in the workspace). The mock adapter's stand-in
+# for an agent's own edit tool. It can do nothing an agent in the worker could not do itself.
+. /opt/vf/lib/common.sh
+op="${1-}"; rel="${2-}"
+[[ "$rel" =~ ^[A-Za-z0-9_.\ /()+@,-]{1,300}$ ]] && [[ "$rel" != /* ]] && [[ "/$rel/" != */../* ]] || fail path
+case "$op" in
+  write) mkdir -p -- "$(dirname -- "$rel")"; head -c 2097152 > "$rel" ;;
+  delete) rm -f -- "$rel" ;;
+  *) fail op ;;
+esac

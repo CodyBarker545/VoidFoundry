@@ -1,0 +1,6 @@
+#!/bin/bash
+# vf-workspace-list USER   (root). Session ids with a workspace or gate repository.
+. /opt/vf/lib/common.sh
+user=$(valid_user "${1-}")
+{ ls -1 "/work/$user" 2>/dev/null || true; ls -1 "$GATE/$user" 2>/dev/null || true; } \
+  | grep -E '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' | sort -u || true

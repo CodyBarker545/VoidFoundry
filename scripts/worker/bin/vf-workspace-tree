@@ -1,0 +1,6 @@
+#!/bin/bash
+# vf-workspace-tree USER SESSION   (root). Tree id of the gate index: the session's start tree.
+. /opt/vf/lib/common.sh
+user=$(valid_user "${1-}"); sid=$(valid_sid "${2-}"); gate="$GATE/$user/$sid"
+[ -d "$gate" ] || fail missing
+GIT_INDEX_FILE="$gate/vf-index" vgit --git-dir="$gate" write-tree

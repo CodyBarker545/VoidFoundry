@@ -1,0 +1,56 @@
+"""Normalized agent-session events (docs/AGENT_RUNTIME.md §5).
+
+Every adapter emits these. Payloads are bounded and credential values are redacted before
+an event is stored or shown. Events are records, never instructions: nothing in a payload
+grants a permission, approves a request or changes a mode.
+"""
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from .secretscan import find_secret
+
+Kind = Literal[
+    "session.started", "session.resumed", "session.ended",
+    "turn.started", "turn.completed", "turn.interrupted", "turn.failed",
+    "message.delta", "message.completed", "reasoning.delta",
+    "tool.started", "tool.output", "tool.completed",
+    "file.changed", "approval.requested", "approval.resolved",
+    "plan.updated", "context.usage", "usage", "attachment.added", "checkpoint.created",
+    "provider.other",
+]
+ToolKind = Literal["shell", "read", "search", "edit", "write", "web", "mcp", "todo", "subagent", "other"]
+ApprovalKind = Literal["command", "file_change", "network", "mode_change", "mcp", "other"]
+Decision = Literal["allow", "deny"]
+
+MAX_TEXT = 8000
+MAX_ITEMS = 100
+MAX_DEPTH = 4
+REDACTED = "[redacted: credential value]"
+
+
+def bounded(value: Any, depth: int = 0) -> Any:
+    """JSON-safe copy with bounded strings, lists and depth, and credential values redacted."""
+    if depth > MAX_DEPTH:
+        return "[truncated]"
+    if isinstance(value, str):
+        text = value if len(value) <= MAX_TEXT else value[:MAX_TEXT] + "[truncated]"
+        return REDACTED if find_secret(text) else text
+    if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
+        return value
+    if isinstance(value, dict):
+        items = list(value.items())[:MAX_ITEMS]
+        return {str(k)[:80]: bounded(v, depth + 1) for k, v in items}
+    if isinstance(value, (list, tuple)):
+        return [bounded(v, depth + 1) for v in list(value)[:MAX_ITEMS]]
+    return bounded(repr(value), depth)
+
+
+class SessionEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Kind
+    data: dict
+
+
+def event(kind: str, /, **data) -> SessionEvent:
+    return SessionEvent(kind=kind, data=bounded(data))

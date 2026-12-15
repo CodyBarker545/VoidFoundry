@@ -1,0 +1,82 @@
+# Milestone F — Operational completion and optimization
+
+Status: `[ ]` pending. [Master roadmap](../MILESTONE.md). Design input: `agent-design/AGENT_EVALUATION.md`.
+
+## Purpose
+Finish the application for daily studio use and prove, with measurements, which orchestration strategies are worth their cost.
+
+## Expected user experience
+Every navigation page works. The operator manages agents, projects, providers and settings, sees token usage and agent performance, runs benchmarks, reviews the audit log, and starts the app with one command.
+
+## Prerequisites
+D for evaluation of verified tasks; E for tool management pages. Read `agent-design/AGENT_EVALUATION.md` §1–4.
+
+## Functional requirements
+| Status | Requirement |
+|---|---|
+| `[ ]` | Complete remaining pages (Knowledge, Analytics, Settings and any still disabled) |
+| `[ ]` | Agent management (registry, revisions, proposals, team versions; read-only for authority fields) |
+| `[ ]` | Project configuration management (operator workflow; permission changes separately gated) |
+| `[ ]` | Settings |
+| `[ ]` | Provider management, including Codex real streaming verification |
+| `[ ]` | Resource monitoring (disk use of workspaces, running processes) |
+| `[ ]` | Token usage analytics per call, task, project, provider and role |
+| `[ ]` | Agent performance evaluation |
+| `[ ]` | Workflow performance evaluation |
+| `[ ]` | Single-agent versus multi-agent benchmarking, starting from D's single-agent baseline; decides whether B.5's deferred team features return |
+| `[ ]` | Tool loop versus legacy tool-less mode: cost and quality per verified task |
+| `[ ]` | Agent and model comparison: cloud agents, ACP agents and local models on the same benchmark tasks (verified-task rate, time, tokens); decides defaults per task type and whether direct adapters can be retired for ACP |
+| `[ ]` | Context efficiency evaluation (including summarization vs trimming, OD5, and provider compaction in agent sessions) |
+| `[ ]` | Agent assignment accuracy (task-level selector vs human judgment) |
+| `[ ]` | Security auditing (tamper-evident audit log) |
+| `[ ]` | Recovery procedures (documented and tested) |
+| `[ ]` | Controlled concurrency beyond 1 only when measured safe |
+| `[ ]` | Reusable workflow management (templates of plan shapes) |
+| `[ ]` | Reusable project templates (onboarding presets) |
+| `[ ]` | Documentation maintenance |
+| `[ ]` | Packaging and startup improvements |
+
+## Technical requirements
+Benchmarks run by an operator command with fixed budgets and repetitions, never by an agent. Results keyed by profile revision, provider, model and configuration version.
+
+## Security requirements
+Permission changes stay in a distinct operator workflow. Audit log is append-only and hash-chained. Analytics never show prompt text or credentials.
+
+## Backend deliverables
+`evaluation.py`, `analytics.py`, `audit.py`, settings and management routes.
+
+## Frontend deliverables
+Analytics, Knowledge, Settings and management pages.
+
+## Database requirements
+`evaluation_runs`, `benchmark_results`, `human_ratings`, `audit_log`, usage aggregation views.
+
+## Agent responsibilities
+None new. Measured as subjects.
+
+## Provider requirements
+Usage normalization across providers; missing usage stays absent, never estimated as fact.
+
+## Token efficiency considerations
+This milestone measures the rules in [PLATFORM_WORKFLOWS.md §12](../PLATFORM_WORKFLOWS.md#12-token-efficiency-rules): tokens per verified task, single vs multi-agent quality and cost, context size vs answer quality. Additional complexity becomes default only with measured benefit.
+
+## Automated testing requirements
+Analytics aggregation, audit chain verification, settings validation, benchmark runner budget stop.
+
+## Acceptance scenarios
+Run a small benchmark suite on synthetic projects with mock and (if approved) real providers; produce a comparison of single- vs multi-agent and of two context strategies; verify audit chain after a restart.
+
+## Definition of done
+All rows `[x]`; benchmark report recorded in IMPLEMENTATION.md with no unsupported quality claims.
+
+## Dependencies on other milestones
+D, E. Required by G.
+
+## Current implementation status
+Usage is stored per chat message and per execution; nothing aggregates it. Pages are disabled.
+
+## Remaining work
+All.
+
+## Known blockers
+Needs D for verified-task metrics.

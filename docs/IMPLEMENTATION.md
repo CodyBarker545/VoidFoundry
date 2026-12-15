@@ -1,0 +1,370 @@
+# Void Foundry implementation tracker
+
+Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
+
+## December 15, 2026 · Multiple agents and local models (documentation only)
+
+Added ACP as the generic adapter route, an operator-owned worker agent registry and local model servers behind the egress proxy: [AGENT_RUNTIME.md](AGENT_RUNTIME.md) §4 and §12, MILESTONE_C rows C15–C17, MILESTONE_F agent comparison, OD13–OD14, SECURITY.md egress rule, DECISIONS.md. No code changed, no model called.
+
+## December 15, 2026 · Milestone C runtime core (mock only, no WSL distribution)
+
+Exit gate, worker launcher, worker setup scripts, session manager, normalized events and the mock adapter. No model was called (`VF_MODEL_CALL_BUDGET=0`), no WSL distribution was created, and only synthetic repositories were used. Not committed.
+
+| Check | Result |
+|---|---|
+| `pytest backend/tests -q` (TEMP/TMP in VoidFoundryWorkspaces) | 273 passed, 0 failed (19:59 run, 198 s). Another session was adding tests (`test_adapters.py`, `test_session_dispatch.py`) and editing `sessions.py`, `execution.py`, `task_driver.py` during the run, so this figure belongs to that moment's tree |
+| `test_runtime.py` | 41 passed (new) |
+| `test_execution.py` + `test_execution_core.py` after the `collect()` refactor | 152 passed |
+| `npm test --prefix frontend` | 11 passed (4 files) |
+| Production build | Passed (existing React Query directive warnings) |
+| Alembic, disposable database | upgrade head (f520), `check`, downgrade d410, upgrade, downgrade base, upgrade, `check`: passed; database deleted |
+| `verify.py`, disposable database at head | Passed; database deleted |
+| Managed repositories | `HEAD` and status hashes of Game and ChampionsInsight unchanged before and after; `../Game ls-files VoidFoundry` empty |
+| `git fsck --full` | Dangling objects only |
+| `bash -n` on `scripts/worker/**` | Passed. The scripts have never run: no `vf-worker` distribution exists |
+
+Added: `backend/app/exitgate.py`, `worker.py`, `sessions.py`, `events.py`, `adapters/` (`base.py`, `mock.py`), migration `e510_sessions.py`, `scripts/worker/` (setup, `wsl.conf`, `nftables.conf`, sysctls, `vf-*` helpers), `.gitattributes`, `backend/tests/test_runtime.py`, `backend/tests/dirworker.py`. Changed: `execution.py` (`collect()` delegates to the exit gate; `policy_hash` ignores runtime fields at their defaults so existing approvals stay valid), `projects.py` (`mode_ceiling`, `max_turns`, `max_tool_calls`, `session_timeout`), `database.py` (session tables), `gitsafe.py` (`git_bytes`).
+
+Design differences from AGENT_RUNTIME.md, now recorded there: one Linux user per project instead of a single `vfagent`; the outgoing diff is computed against a root-owned gate Git directory, not the agent's `.git`.
+
+Bugs found and fixed while testing:
+
+* Temporary bundle repositories were left on disk on Windows: `rmtree(ignore_errors=True)` skips read-only Git object files. `worker.remove_tree` clears the read-only bit.
+* `event(kind, **data)` raised `TypeError` for any payload containing `kind`, which broke every approval request. `kind` is now positional-only.
+* `git_bytes` bound `MAX_OUTPUT` at import time, so the output limit could not be lowered (`test_git_output_is_bounded`). It reads the limit at call time.
+* Two test-only races: the bundle test assumed the shared `bundles` folder was empty, and the approval helper iterated a dict the session thread was mutating.
+* A failed human-approval test left a non-daemon thread waiting on the 30-minute session deadline, so one full pytest run printed its results but did not exit for over 30 minutes (stopped by hand). Test threads are now daemons and always interrupt their session in `finally`; the bundle test uses its own folder because background executors from other tests share the default one.
+
+C0 open findings closed for worker sessions: file modes (symlinks, gitlinks, executable bit) are checked, and repository-local Git configuration does not apply to the gate directory. Still open: legacy host-side `collect()` honours repository-local configuration (restricted mode only); bracket globs are matched literally.
+
+Not done: installing `vf-worker` and worker escape tests (needs operator approval for the download and distribution import), the egress proxy, Claude Code and Codex adapters, Executor dispatch through `SessionManager`, C10 UI. `var/foundry.db` remains at c320.
+
+## December 15, 2026 · SQLite test setup
+
+Final verification passed with 273 backend tests in 221.25 seconds, 11 frontend tests, the production build (existing React Query warnings), disposable Alembic upgrade and drift check, alternate startup with status probes, Git integrity and game-index exclusion. An intermediate run exposed a timing assumption in the plan revision test. Worker cancellation was persisted 38 ms after supersession, so the test now waits for the running worker to finish before asserting the exact cancelled state. No model calls were made.
+
+Creating the empty schema alone took 12.2 seconds locally. The [pytest fixtures](../backend/tests/conftest.py) now disable synchronous disk flushes only on connections to fresh test databases and dispose each engine at teardown. Migration tests still upgrade from an empty file and downgrade to base. The application database factory is unchanged. These tests cover application restarts but cannot establish power-loss durability.
+
+Eight runtime tests selected with `-k "start_guards or task_session or policy_hash or contract_decision or plan_mode"` passed in 157.10 seconds before and 20.74 seconds after. Other checks overlapped parts of both runs, so timings are approximate. No full-suite baseline was collected on this revision.
+
+The first regression run exposed a test edit encoding error (restored UTF-8) and a failed approval test that left pytest waiting. The approval helper now reads one snapshot per poll, excludes the previous request under a single deadline and interrupts the mock turn on assertion failure. A second run exposed concurrent deletion of the Git index during simulated recovery. The restart test now waits for the worker to reach the stubbed finish callback after cleanup. The stub still leaves the record unfinished and the lease held. Production worker shutdown and recovery behavior are unchanged.
+
+## December 15, 2026 · B.5 project intelligence (mock only)
+
+Implemented the [B.5 core](milestones/MILESTONE_B5.md) by operator request ahead of the planned sequence. This entry supersedes the earlier project intelligence inventory. No work on C dispatch, worker setup, real adapters or validation activation was undertaken. The checkout already contained uncommitted runtime work, including the e510 migration. No managed checkout was changed. No real model call, external upload, platform commit or permission change was made.
+
+### Scope and decisions
+
+* Revision `f520` follows `e510`. It adds document versions, persistent section freshness, requirement sets, immutable profile snapshots, team and roadmap versions, project-scoped decisions, trace links and analysis jobs. SQLite FTS caches are per database and project. Back up and migrate the operator database with both servers stopped before using this version. Only a disposable database was migrated during B.5.
+* OD2 keeps the file seed read-only and stores profile revisions in SQLite. OD3 uses the operator's [role rules and checklists](../backend/intelligence.json). Capability matching, generated profiles, automated roster changes and automatic profile approval remain outside this implementation.
+* OD4 uses `VF_PROJECTS_PARENT` with explicit confirmation for both UI onboarding modes. New projects start with a null marker and all permissions off. Existing checkouts require Git and a marker. See [registration and storage](MULTI_PROJECT.md).
+* OD6 applies catalog character caps to prompts, shares the chat process call budget, and records provider-reported usage for each job, including rejected drafts. It does not infer token prices or enforce a monetary quota. See [commands and review](ORCHESTRATION.md).
+* Plans and project proposals share patch application, version snapshot storage, upstream hashing and fingerprint state. Roadmap links are checked against project-owned plan versions. Changing a source or proposal cannot approve a task, enable tools or alter the execution roster.
+
+### Acceptance evidence
+
+[Synthetic tests](../backend/tests/test_intelligence.py) use disposable databases and separate catalogs under VoidFoundryWorkspaces. Each scenario checks a saved team and roadmap, fingerprint decisions, restart without resending data, a one-section change, and a selective revision. The final fixtures link two different items to plan tasks and add another unrelated task. Only the dependent task is flagged.
+
+| Fixture | Distinguishing result | Change |
+|---|---|---|
+| Godot-like tactical game | Gameplay, animation, VFX and art direction. Core mechanics, characters, combat, environments, optimization and release | Release only |
+| Python and React analytics | Python, Node, React and test metadata. UI and security roles, no art director. Ingestion, metrics, API, dashboards, auth and deployment | Deployment only |
+| Empty concept root | No source tree. Written offline notebook brief, stack suggestion, open platform question and a smaller team | Local export only |
+
+The scripted providers supply synthetic candidates and item titles. These tests establish routing, validation, persistence and selection behavior. They do not measure real model quality. The built-in mock provides a separate mechanical demonstration.
+
+### B.5 verification
+
+* Backend — the full rerun passed **273 tests** in 1,101.55 seconds. The first run collected before the new B.5 cases were available and had 248 passes and one failure in `test_git_output_is_bounded`. The existing Git helper changed independently during that run. The failing case passed in isolation and in the complete rerun. No Git helper changes were made for B.5.
+* The focused intelligence, orchestration, chat and database run passed 46 tests. A concurrent change moved tests to shared disposable SQLite fixtures during the final full run. All **24 B.5 tests** passed again with those fixtures in 12.83 seconds. The full-suite figure belongs to the earlier collection.
+
+* Frontend — 11 tests passed across four files, including explicit analysis submission and local team editing. TypeScript and the production build passed with the existing React Query directive warnings.
+* Alembic — disposable upgrade, drift checks, downgrade to e510 and base, re-upgrade and final check passed. Alternate-port startup passed with a zero real-call budget. The existing verification script includes provider status probes. Root, Git object integrity and the read-only game-index exclusion check passed. Git reported dangling objects. Existing startup and regression checks inspect catalog metadata only on the managed projects.
+
+### B.5 limitations
+
+The inventory samples up to 1,500 entries through three subdirectory levels and 64 KiB per recognized manifest. Detection, conflict hints, secret scanning and profile text screening are heuristic. Explicit local refresh or analysis is needed to discover external file changes. Large inputs may take several explicit batches. Stale or protected requirements may need manual edits, and the Projects editor uses JSON for detailed requirement and roadmap changes. The API serializes review writes within one process. Registration cannot atomically commit both the filesystem and SQLite. No browser walkthrough or real-provider analysis was performed. Deferred team features remain gated by F.
+
+## December 15, 2026 · Milestone C0 stabilization checkpoint (mock only)
+
+No model was called. All providers were scripted fakes or the labelled mock, and `VF_MODEL_CALL_BUDGET` was 0 in the shell for every check. Fixtures were synthetic. No commit, push or branch change was made. Pawns of Divinity and ChampionsInsight were only read through `git rev-parse` and `git --no-optional-locks status`. HEAD and the status hash were identical before and after, and `git -C ../Game ls-files VoidFoundry` printed nothing.
+
+**Changes**
+
+* `test_acceptance_workflow`: v1 tasks are now compared field by field against the fixture, without `write_scope` and `read_hints`. The test also asserts that those two fields are empty. An earlier interim fix dropped *every* empty-list field before comparing. The new check is stricter.
+* New [test_execution_core.py](../backend/tests/test_execution_core.py), 116 collected cases. Its fakes are registered as `mock`, so no call budget is needed. It sets `VF_SCHEDULER=0` and drives the scheduler tick by tick.
+
+  | Area | Cases |
+  |---|---|
+  | Contracts and `build_contract` | 3 |
+  | Approval bindings and states: approved, pending, stale for each bound field (base revision, policy hash, profile version), per-target binding, invalidated by content or upstream change, `current_bindings`, profile change end to end, re-check at dispatch, base change mid-run | 10 |
+  | Scheduler: dependency order on a diamond plan, failed task blocks only its dependents, `blocked` status stops dependents, concurrency | 4 |
+  | Leases: conflict defers dispatch until release, release on failure | 2 |
+  | Workspaces: bound base checked out without project hooks or config, unsafe roots refused, discard limited to the workspace root | 3 |
+  | Change collection: manifest is the task's own delta, the patch replays to the same tree on a fresh clone, empty change, patch gate re-checks paths written outside the gateway (9 cases), patch-gate failure rejects the whole patch end to end | 13 |
+  | `recover()` after a simulated crash (queued and running), idempotence | 3 |
+  | `gitsafe`: scrubbed environment, hooks directory, `core.hooksPath` and `core.fsmonitor` never run (each with a control run proving the vector fires without gitsafe), stderr never echoed, bounded output, `head` | 7 |
+  | `secretscan`: 14 credential shapes, 8 ordinary texts, user message refused with 422 and never sent, execution prompt with a credential never sent | 24 |
+  | `scope`: glob validation, `normalize`, protected names (28), glob semantics, rule precedence | 47 |
+
+* Legacy restricted mode is now marked in code: the module docstring and comments on `Edit`, `apply_edits`, `EXEC_PROTOCOL`, `build_prompt` and `parse_output` in `execution.py`, plus the `test_execution.py` docstring. It is also marked in SECURITY.md, AGENT_RUNTIME.md and TESTING.md. Its tests are unchanged.
+
+**Bugs found and fixed** (`execution.create_workspace`)
+
+1. The workspace root was created *before* the check that refuses a root inside the project. A refused call left an empty directory in the project tree. The check now runs first.
+2. A failed `git checkout` of the bound base left the partial clone behind until the next restart's `recover()`. That happens with a base that is unknown or no longer reachable. The clone is now discarded and the error re-raised.
+
+Neither bug was reachable through the scheduler with its fixed root, but both were reachable through the function's contract.
+
+**Results**
+
+| Check | Result |
+|---|---|
+| `pytest backend/tests -q` (TEMP/TMP in VoidFoundryWorkspaces) | **208 passed** in 357 s (92 existing + 116 new). No workspace or scratch repository left behind |
+| `npm test --prefix frontend` | 9 passed (3 files) |
+| Alembic on a disposable `VF_DATABASE` | upgrade head → `check` (no drift) → downgrade c320 → upgrade head → downgrade base → upgrade head → `check`: all passed; `integrity_check` ok |
+| `npm run build --prefix frontend` | Passed (only the existing react-query "use client" warnings) |
+| `scripts/verify.py` (ports 5173/8000, disposable `VF_DATABASE` at head) | Passed. Catalog, agents and `execution_enabled: false` matched. Provider probes: mock available, Codex 0.130.0 signed in, Claude Code 2.1.347 auth `unknown`. Version and auth status only, no model call |
+| `git rev-parse --show-toplevel` | `D:/SoftwareEng/VoidFoundry` |
+| `git fsck --full` | Exit 0. Three dangling trees, which are harmless |
+| `git -C ../Game ls-files VoidFoundry` | Empty |
+
+`verify.py` was not run against `var/foundry.db`. That database is still at revision c320, and the C code expects the d410 tables (`recover()` queries `task_executions` at startup). Back it up and upgrade it with both servers stopped before using the app on it ([TESTING.md](TESTING.md)).
+
+**Why the C section reported 92 tests while the reconciliation found no execution tests**
+
+Two sessions edited the same working tree at the same time. The session transcripts and file modification times show this (local time, UTC−3:30):
+
+* 15:30–17:38: the Milestone C implementation session ran.
+* 17:05–17:18: the roadmap reconciliation session ran.
+  * 17:08:23: it ran pytest and got 1 failed, 55 passed.
+  * 17:08:48: it ran the frontend tests and got 6 passed.
+  * At that moment `backend/tests/test_execution.py` did not exist yet.
+* 17:12:59: the C session wrote `test_execution.py` (36 cases).
+* 17:21:45: the C session changed the acceptance-test fixture.
+* 17:23–17:24: the C session wrote `Execution.tsx` and `execution.test.tsx`.
+* 17:28: the C session recorded 92 passed. Earlier it had recorded 9 frontend tests passed, at 17:24.
+
+The missing tests are exactly that file: 92 = 56 + 36. Both reports were accurate for the tree they saw, so neither was a miscount. The reconciliation's statements that "no tests cover it", that the Tasks and Changes pages are not built, and that the acceptance test fails were snapshots taken before the C session finished. Today's run confirms the C section's 92 and 9. C0 now adds direct coverage for the carried-over core, which `test_execution.py` exercised only through the legacy end-to-end path.
+
+**Open findings (not fixed: they belong to later C items)**
+
+* **C8, exit gate.** `collect()` re-checks paths but not file modes. Symlinks (`120000`), gitlinks (`160000`) and executable-bit changes inside the write scope pass the patch gate. The legacy gateway cannot produce them, because `safe_target` refuses links and writes only regular files. A tool loop can produce them.
+* **C4/C8, collection.** `collect()` runs `git add -A` and `git diff` in the workspace on the host. `gitsafe` overrides hooks, fsmonitor, external diff and credential helpers, but not repository-local filter drivers (`filter.*` with `.gitattributes`) or other local configuration. An agent that can write the workspace `.git` could get a program run on the host at collection. That is impossible in restricted mode. With a tool loop, collection must happen in the worker, or ignore local configuration, as AGENT_RUNTIME.md plans.
+* **Minor.** `scope.valid_glob` accepts `[` and `]`, but `_compile` matches them literally rather than as character classes. This is safe because it narrows scope, but it may surprise policy authors.
+
+**Files changed:** [test_orchestration.py](../backend/tests/test_orchestration.py), [test_execution.py](../backend/tests/test_execution.py) (docstring only), [test_execution_core.py](../backend/tests/test_execution_core.py) (new), [execution.py](../backend/app/execution.py), [SECURITY.md](SECURITY.md), [AGENT_RUNTIME.md](AGENT_RUNTIME.md), [TESTING.md](TESTING.md), this file, [MILESTONE.md](MILESTONE.md), [milestones/MILESTONE_C.md](milestones/MILESTONE_C.md), [milestones/MILESTONE_B.md](milestones/MILESTONE_B.md). The operator decides on a commit.
+
+## December 15, 2026 · Agent runtime direction change (documentation only)
+
+The operator adopted a tool-using agent runtime and a general workbench UI. Documentation only: no code changed, no model called, no tests run.
+
+* New: [AGENT_RUNTIME.md](AGENT_RUNTIME.md) and [milestones/MILESTONE_C5.md](milestones/MILESTONE_C5.md).
+* Rewritten: [milestones/MILESTONE_C.md](milestones/MILESTONE_C.md) (C0 stabilization, WSL2 worker, adapters with tool loop, exit gate).
+* Revised: MILESTONE.md (order C0 → C → C.5 → D → B.5; OD9–OD12), MILESTONE_B, B5 (trimmed, after D), D (correction rounds 2 on synthetic work), E, F, G (activation levels), SECURITY.md, PLATFORM_WORKFLOWS.md (§9, §13), DECISIONS.md, ORCHESTRATION.md, MULTI_PROJECT.md, AGENT_STANDARDS.md, PROVIDER_INTEGRATION.md.
+* The agent-design package is unchanged; GP-TOOL-3 is superseded per DECISIONS.md.
+* The existing uncommitted C code is unaffected; its `vf-edits` path becomes legacy restricted mode.
+* Note: the C section below reports 92 passing tests and built Tasks and Changes pages, while the reconciliation run above found no tests for the execution core and the pages disabled. The reconciliation is the later observation; C0 resolves the discrepancy. *Resolved by C0 (above): the reconciliation's test run predates the C session's test files; both counts were correct for their moment.*
+
+## December 15, 2026 · Roadmap reconciliation (documentation only)
+
+Created MILESTONE.md, PLATFORM_WORKFLOWS.md and milestone specs A, B, B.5, D–G, and restructured MILESTONE_C.md. No code was changed and no model was called. Evidence gathered:
+
+* `pytest backend/tests -q`: 55 passed, 1 failed. `test_acceptance_workflow` fails because the C work added `write_scope` and `read_hints` to `PlanTask`, and the v1 fixture comparison omits them.
+* `npm test --prefix frontend`: 6 passed. Alembic check, build and verify.py were not re-run.
+* Uncommitted Milestone C code exists: `execution.py`, `tasks.py`, `scope.py`, `gitsafe.py`, `secretscan.py`, migration `d410_execution` and the router wiring in `main.py`. No automated tests cover it. The Tasks and Changes pages are not built, and the chat UI still shows execution as disabled.
+
+## December 15, 2026
+
+### A · Foundation
+
+Verified the independent roots at D:/SoftwareEng/VoidFoundry, Game and ChampionsInsight under the same parent, plus the sibling VoidFoundryWorkspaces directory. The game index reported no tracked VoidFoundry path. No managed project baseline was taken. The original platform had an unborn main branch. Before edits, 76 nonignored source files were archived and compared byte for byte at ../VoidFoundryWorkspaces/foundation-before-chat.zip. Restore into a separate directory for comparison. A SQLite backup at var/pre-b210.db passed integrity_check before upgrade. Neither archive is a managed project backup. Git history changed independently during work. Inspect current status and compare with the archive before authorizing a checkpoint. Stage reviewed source only and exclude runtime data.
+
+The design inventory contains 10 top-level documents, one index and 13 profiles. The architecture, integration handoff and profile index govern this increment. The package's nested checkout description and historical game test counts cannot serve as current evidence. Reconcile the design with operator-owned configuration, the existing diagnostics and the requested project selector as follows.
+
+* Preserve the three legacy diagnostic roles and their historical configuration IDs. Specialist snapshots in backend/profiles.json contain the design cores and SHA-256 versions. Omit project addenda from the shared catalog. No specialist has runtime permissions. The profile hash detects accidental drift and does not authenticate the operator.
+* Use the existing projects.json catalog. Seven common roles plus project assignments yield 13 for Pawns and seven for ChampionsInsight. No proposed data roles have been silently created. The orchestrator is a profile only. No model or executable is selected by a proposal.
+* Conversation IDs belong to one project. Every request resolves the active catalog before reading history. Conversation revision numbers provide optimistic concurrency and message ordering. Archived conversations reject messages. Removing a registration hides its history and leaves disk files intact. Re-registering the same path reuses its ID. Never repurpose an old path for another project.
+* Keep the existing LangGraph diagnostic transition. The new schema is a restricted subset of COMMUNICATION_CONTRACTS. Explicit templates produce design and review proposals with human acceptance criteria. Unknown fields, cycles, duplicate nodes, invalid assignments and mismatched scopes are rejected. No workflow can dispatch. Zero corrections, no tools, no integration.
+
+~~~mermaid
+flowchart LR
+  UI[React Main Chat] -->|project ID and conversation ID| API[FastAPI]
+  Catalog[Operator catalog and profiles] --> API
+  API --> History[(SQLite conversations and messages)]
+  API --> Draft[Deterministic draft validation]
+  API --> Search[Per-project SQLite FTS5]
+  Search -->|read only| Sources[Explicit Markdown sources]
+  Diagnostics[Separate diagnostic harness] --> Mock[Mock provider]
+~~~
+
+### C · Supervised execution in disposable workspaces (December 15, 2026)
+
+The operator brief named `docs/milestones/MILESTONE_C.md` as the specification, but the file did not exist. [MILESTONE_C.md](milestones/MILESTONE_C.md) now holds a derived specification for operator review. It draws on the brief, gate C below and the agent-design package.
+
+**Phase 1 · Milestone B security fixes**
+
+* [secretscan.py](../backend/app/secretscan.py) rejects user messages that contain credential values (HTTP 422).
+* Outgoing orchestrator prompts and specialist prompts are scanned the same way and are not sent if they match.
+* Specialist-proposed file content is scanned the same way.
+* All Git runs through [gitsafe.py](../backend/app/gitsafe.py):
+  * no system or global config, and an empty hooks path;
+  * fsmonitor, external diff, ext protocol, ssh and credential helpers disabled;
+  * scrubbed environment, bounded output, and stderr never surfaced.
+* Scratch repositories are created with `--template=`, so no sample hooks are copied.
+* The health WebSocket origin list now comes from the same `origins()` as the HTTP API.
+* Plan approvals record a binding (base revision, execution-policy hash, role-profile version) and `decided_by`.
+
+**Phases 2–3 · Contracts, states, scheduling, approvals**
+
+* Per-project operator `execution` policy in the catalogue:
+  * at most 4 roles, never the orchestrator;
+  * named path classes (writable, read_only or denied) and role write classes;
+  * limits for files, bytes, prompt size, timeout, concurrency and attempts.
+* `Permissions.agent_execution` is now a real switch. It requires planning plus explicit roles and write classes. `apply_changes` stays `Literal[False]`.
+* Plan tasks may propose `write_scope` globs and `read_hints`. These can only narrow operator policy, and protected names are refused.
+* Empty scope fields are left out of fingerprints, so approvals recorded before this change stay valid.
+* `TaskContract` is an immutable snapshot stored with its SHA-256. It holds the approved task plus control-plane fields: write allow, task and deny globs, leases, base revision, policy hash, profile version, fingerprint and limits.
+* Migration `d410` adds `plan_runs`, `task_executions`, `task_events`, `patches` and `leases`, plus approval bindings.
+* `leases` has a partial unique index: one active lease per resource.
+* Approval states are approved, **stale** (same content but a different revision, policy or profile), invalidated or pending. Only approved dispatches.
+* Approvals are re-checked when a run is created, on every scheduler tick and at dispatch.
+* Scheduling is a dependency-ordered `TopologicalSorter` with per-project concurrency.
+* A failed upstream task blocks its dependents.
+* Revising the plan supersedes the active run and cancels its tasks.
+
+**Phases 4–6 · Workspaces, specialist execution, change collection** ([execution.py](../backend/app/execution.py))
+
+* Each attempt gets a fresh `git clone --no-hardlinks --template=` of the synthetic project at the bound base revision. It lives under `VoidFoundryWorkspaces/workspaces/<db-hash>/<execution>` and is always discarded.
+* Upstream patches are applied with `git apply --index` before the task runs.
+* The provider CLI still runs tool-less in an empty scratch repository. The specialist receives bounded file content, with writability marked, and replies with a strict `vf-edits` JSON block. Extra fields are rejected.
+* The gateway applies edits all or nothing:
+  * normalized relative paths, with traversal, anchors, ADS, devices and backslashes rejected;
+  * the role, task and deny globs, plus built-in protected names (AGENTS.md, CLAUDE.md, VCS, env, keys, executables);
+  * `checked()` on every existing component, plus `st_nlink == 1`;
+  * UTF-8 text with no NUL bytes;
+  * size and count limits and the credential scan.
+* The platform computes the patch with `git diff --cached`, relative to the tree after upstream patches. Each patch is therefore the task's own delta.
+* The patch gate re-checks every changed path. The manifest records added, modified and deleted files, blob IDs and line counts, and compares them with the agent's claimed files.
+* Patches are stored with their SHA-256 and status `proposed`. `POST /changes/{id}/apply` always returns 403.
+
+**Phases 7–9 · Main Chat, Tasks, Changes, lifecycle**
+
+* The plan card shows execution capability per role, the write scope, a **Run approved tasks** control (enabled only when the plan is approved), live task states, cancellation and resume.
+* Each finished task posts an execution notice to the conversation.
+* The Tasks page shows policy, runs, executions, the event log and the contract. The Changes page shows the manifest, unclaimed or unchanged claims, the diff and a disabled Apply.
+* Cancelling a run or a task stops the provider stream through its Event and releases leases.
+* On startup, `recover()` marks queued and running executions as `interrupted`, releases all leases, pauses active runs as `interrupted` (a human resumes them) and deletes orphaned workspaces in its own DB directory.
+* A resumed run retries interrupted tasks as new attempts, which count toward the limit.
+* The mock provider has a labelled mechanical specialist mode, so the whole pipeline runs without a model.
+
+**Results**
+
+* Automated: 92 backend tests passed, 36 of them new execution cases. They cover:
+  * a two-task end-to-end run, including upstream application;
+  * the mock pipeline;
+  * preconditions and refused escalations;
+  * revision- and policy-bound approvals;
+  * 23 gateway path attacks plus content, hardlink and junction checks;
+  * prompt-injection and out-of-scope edits;
+  * failure propagation, cancellation with lease release, lease uniqueness, crash recovery with resume, and plan-revision supersession.
+* Frontend: 9 tests passed (3 new), and the production build passed.
+* Migration d410: upgrade, `alembic check` (no drift), downgrade to c320 and re-upgrade passed on a disposable DB.
+* Every test asserts that the synthetic project's files, HEAD and status are unchanged, and that no workspace is left behind.
+* Browser, on the synthetic demo project with a fresh DB and the mock provider:
+  * permission badges, the plan card's write scopes and "can execute" roles, the disabled Run control before approval, and the Tasks and Changes pages were checked;
+  * plan approval and a live run were **not** clicked through by the agent, because approvals are a human decision.
+* No real model calls were made in Milestone C.
+* ChampionsInsight HEAD and status were unchanged. Pawns HEAD was unchanged. Its working-tree status changed during the session from concurrent edits outside Void Foundry (Godot resources, `Pipeline/`, `Docs/PROJECT_STATUS.md`, written between 17:01 and 17:28). Void Foundry only ran read-only `git rev-parse` and `git status` there.
+
+**Limitations**
+
+* Real-provider specialist execution is implemented but unverified. It needs operator-approved model calls.
+* Codex-side removal of tools during execution is still unverified at run time, as in B.
+* Specialists see only the content supplied in the prompt (60k characters by default). Large refactors and binary assets are out of scope.
+* Edits replace whole files.
+* No validation, test or command execution happens in workspaces (`GP-CMD`). Independent review and validation evidence belong to gate D.
+* There is no WebSocket event stream. The UI polls every second while a run is active.
+* Leases are per path class, not per file.
+* The scheduler is one in-process thread. Several server processes on one DB are not coordinated beyond the lease index.
+* Patches are never applied. Base-revision drift makes approvals stale, but proposed patches are not rebased.
+
+### B2 · Conversational orchestration (December 15, 2026)
+
+Main Chat now talks to the project orchestrator through the Claude Code or Codex CLI. Answers stream, are stored, cite stable sources and can produce validated, versioned development plans. Follow-up messages revise those plans, and approvals bound to fingerprints are invalidated when a task changes. See [ORCHESTRATION.md](ORCHESTRATION.md). Execution remains disabled and no managed project is enabled. Results:
+
+* Automated: 56 backend tests (10 new orchestration cases) and 6 frontend tests passed. The production build passed. Migration c320 passed upgrade, downgrade and re-upgrade with no drift on a disposable database.
+* Mock walkthrough in the browser, on a synthetic disposable project with ports 5174/8001, its own catalog and its own DB: the workflow and a full page refresh passed.
+* Real calls: the operator approved 3 Claude Code calls (claude-opus-5-5) and all 3 completed. The grounded answer cited [S1]–[S4]. Plan v1 had 7 validated tasks across Art Director, Gameplay, Animation, VFX and Code Reviewer, plus 7 unresolved decisions. The red and black follow-up produced v2 through a patch. Totals were about 16k cache-creation input tokens and 7.6k output tokens. **Defect found:** source numbering was per turn, so the model "corrected" valid citations and rewrote 4 tasks instead of the VFX pair. The fix gives stable conversation-wide source IDs and carries cited sections forward, with regression coverage. The operator then approved 2 more Claude calls to re-check the fix in a new conversation. Plan v1 had 8 validated tasks and cited S1–S5. The red and black follow-up kept the same source IDs and made no citation "corrections". It modified only the art brief (colour falls under the palette decision), the VFX task and the VFX review. Both gameplay tasks were preserved. The animation and QA tasks were marked affected only through their dependency on the brief. Usage was 4,322 + 6,986 cache-creation input tokens and 3,459 + 1,995 output tokens.
+* Demo project files and commit were byte-identical afterwards. The Pawns `git status` hash and HEAD were unchanged. No scratch repositories were left.
+
+### B · Earlier foundation status
+
+Main Chat opens on capable servers. Project selection persists in the browser. Create a conversation, save a message, select a workflow to see a draft, search titles, rename, archive or restore. Switching projects clears the current view and unsaved composer. Direct, review and planning modes record intent only. No message is sent or scheduled. No streamed assistant answers, Markdown rendering, task revision propagation, approvals or live events yet.
+
+For onboarding an unregistered disposable checkout, run the following from the platform root after [setup](../README.md).
+
+~~~powershell
+.\.venv\Scripts\python.exe -m backend.onboard D:\Examples\Sample README.md Sample
+~~~
+
+Review discovered names and edit backend/projects.json locally to approve a candidate. Preserve exactly one default. Remove an entry to unregister. Restart after catalog changes. The command refuses overlap with registered or reserved roots. Discovery is heuristic, excludes hidden entries and does not validate build or tool behavior. No automatic registration or configuration endpoint.
+
+Optional knowledge configuration per entry is `"knowledge": {"docs/architecture.md": "T3"}`. Only list reviewed, nonconfidential Markdown files. Both live catalogs start empty. Search from Main Chat with up to eight terms. Each project has an in-memory FTS5 database. Each query rereads up to 32 approved files of at most 256 KiB each, reindexes changed content by hash and evicts unavailable or filtered files. Restart rebuilds on demand. Results include at most five excerpts, heading, relative path, digest, operator tier and detected status words. T1 denotes requirements, T3 documentation, T4 notes. All are untrusted data. Labels do not settle rules. Conflict detection, directory-aware context composition, rule records, persistent indexes, versioned project overrides and configuration UI remain open.
+
+Optional role configuration example for a synthetic project
+
+~~~json
+{
+  "excluded_roles": ["performance_engineer"],
+  "preferences": {
+    "orchestrator": {"provider": "mock", "instructions": "Ask about ambiguous requirements."}
+  }
+}
+~~~
+
+Exclusions narrow the common team. The orchestrator remains mandatory. Other assignments must be present in the snapshot catalog. Preferences must reference assigned roles. Default display preferences are Claude for reviewer IDs and Codex otherwise. The separate diagnostic orchestrator still uses mock. Preferences and instructions grant no permissions and the chat API omits private instructions.
+
+### Security status
+
+| Control | Status |
+|---|---|
+| Host, chat request header, write origin, project ownership, active registration, revision, archive and schema checks | Technically enforced in application code |
+| Managed dispatch, model-selected tools, patch transfer and correction | No chat execution path. Disabled |
+| Markdown traversal, protected components, reparse points, hardlinks, nested checkouts, file limits | Checked before reading. Concurrent replacement remains possible |
+| Secret detection | Partial pattern filter before indexing. Operator review required |
+| Agent role boundaries and domain standards | Instruction-only until executable gates exist |
+| Windows job lifetime | Existing diagnostic control. No general filesystem or network isolation |
+| Post-execution patch inspection, tamper detection, validation integrity and leases | Unsupported |
+| Local access | Trusted single operator. Chat stored unencrypted. Custom headers deter browser requests, not other local programs |
+
+### Verification
+
+**Final regression run** — 46 backend tests passed in 70.94 seconds. Three frontend tests passed. Production build, Alembic drift check, fresh alternate startup, Git integrity and game-index exclusion checks passed. The server pair on the default ports was left running and may still serve an older build. No interactive browser walkthrough or end-to-end implementation task was performed. The design package was inventoried and reviewed by topic. A line-by-line audit remains open.
+
+**Baseline and intermediate findings**
+
+Original backend run under the sibling workspace passed 33 of 34. The synthetic repository overlapped the reserved directory. Tests now use a distinct simulated reserved root while retaining the production root rejection checks. Original frontend passed two tests on retry after worker timeout. Build, Alembic check and loopback verification passed. Codex 0.130.0 signed in. Claude Code 2.1.347 detected on retry with unknown authentication. No model smoke, provider session continuation or usage benchmark. Migration b210 upgraded and Alembic detected no pending operations. The first new search test exposed CRLF heading contamination.
+
+The search bug was fixed by normalizing decoded newlines while keeping the source digest over original bytes. Synthetic tests cover fresh and changed sections, removal after secret detection, project team and history isolation, restart persistence, inaccessible removed registrations, stale edits, origin rejection and invalid proposals. The first full post-change run passed 37 backend tests. Subsequent targeted runs passed six chat/onboarding cases and 33 provider cases. Three frontend tests and the production build passed. A port conflict exposed false-positive startup verification. Fresh alternate verification passed after adding port checks and a post-probe process check.
+
+The operator then authorized one model smoke per provider. Codex 0.130.0 started a session but timed out at 30 seconds with three verified audit events and no usage. No retry. Claude's first preflight stopped before a prompt. A status-only probe took 9.35 seconds, exceeding the previous eight-second timeout. Claude authentication now has a 20-second budget and requires a Claude.ai login without an indicated API key source. Both CLIs subsequently reported signed in. Claude Code 2.1.347 returned the expected fixed answer with a verified session, four audit rows and an empty working tree. Reported usage was 2 input, 1,771 cache creation input, 649 cache read input and 4 output tokens. This does not demonstrate project isolation, quality, session continuation or billing. No further model calls authorized.
+
+### C through G · Remaining acceptance gates
+
+These gates are now expanded in [milestones/](milestones/). B.5 was added before C's team-aware parts.
+
+1. C requires durable task contracts, graph scheduling, leases, revision-bound approvals, restart reconciliation, isolated workers, source manifests, change collection and a disposable implementation demonstration.
+2. D requires validation evidence, independent structured review, correction with replay and escalation, downstream revision invalidation, baseline-checked change approval and a complete disposable run. Keep automatic corrections at zero.
+3. E requires controlled previews, Three.js animation, registry adapters and tool inventory. Inspect the actual post-migration registry only after project clearance.
+4. F requires remaining navigation, settings, audit, recovery, adversarial evaluations and comparable benchmark series by role, provider and configuration version. No performance or quality claims.
+5. G requires independent verification of the entire acceptance scenario before activation.
+
+### Managed activation checklist
+
+- [ ] Obtain owner confirmation that concurrent refactoring has ended and explicit project approval.
+- [ ] Verify repository identity, history, backup, working state, asset registry, ignored dependency inventory and authoritative rules.
+- [ ] Approve role versions, command catalog, protection classes, credential boundaries, budget and validation profiles.
+- [ ] Measure fresh validation baselines and timeouts. Resolve unknown rules with the owner.
+- [ ] Prove worker filesystem and network isolation, cancellation, crash recovery, integrity checks and cross-project denials on disposable data.
+- [ ] Demonstrate exact approval invalidation and conflict-safe patch application, then obtain separate activation approval. No automatic merge.

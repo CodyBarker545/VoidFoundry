@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -7,7 +9,10 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    Index,
     String,
+    Text,
+    text,
     UniqueConstraint,
     create_engine,
     event,
@@ -35,6 +40,96 @@ class Project(Base):
     is_default = col(Boolean, default=False, nullable=False)
 
 
+class ProjectRecord(Base):
+    __abstract__ = True
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+
+
+class ProjectDocument(ProjectRecord):
+    __tablename__ = "project_documents"
+    source = col(String, nullable=False)
+    version = col(Integer, nullable=False)
+    body = col(Text)  # null for a live, approved repository reference
+    __table_args__ = (UniqueConstraint("project_id", "source", "version"),)
+
+
+class KnowledgeSection(ProjectRecord):
+    __tablename__ = "knowledge_sections"
+    anchor = col(String, nullable=False)
+    digest = col(String, nullable=False)
+    analyzed = col(String)
+    stale = col(Boolean, nullable=False)
+    __table_args__ = (UniqueConstraint("project_id", "anchor"),)
+
+
+class ProfileRevision(Base):
+    __tablename__ = "profile_revisions"
+    role = col(String, nullable=False)
+    fingerprint = col(String, nullable=False)
+    body = col(JSON, nullable=False)
+    __table_args__ = (UniqueConstraint("role", "fingerprint"),)
+
+
+class RequirementSet(ProjectRecord):
+    __tablename__ = "requirement_sets"
+    current_version = col(Integer, nullable=False)
+    __table_args__ = (UniqueConstraint("project_id"),)
+
+
+class Roadmap(ProjectRecord):
+    __tablename__ = "roadmaps"
+    current_version = col(Integer, nullable=False)
+    __table_args__ = (UniqueConstraint("project_id"),)
+
+
+class ConfigurationVersion(ProjectRecord):
+    __abstract__ = True
+    version = col(Integer, nullable=False)
+    body = col(JSON, nullable=False)
+    fingerprints = col(JSON, nullable=False)
+    changes = col(JSON, nullable=False)
+
+
+class RequirementVersion(ConfigurationVersion):
+    __tablename__ = "requirement_set_versions"
+    __table_args__ = (UniqueConstraint("project_id", "version"),)
+
+
+class TeamVersion(ConfigurationVersion):
+    __tablename__ = "project_team_versions"
+    __table_args__ = (UniqueConstraint("project_id", "version"),)
+
+
+class RoadmapVersion(ConfigurationVersion):
+    __tablename__ = "roadmap_versions"
+    __table_args__ = (UniqueConstraint("project_id", "version"),)
+
+
+class TraceLink(ProjectRecord):
+    __tablename__ = "trace_links"
+    roadmap_version = col(ForeignKey("roadmap_versions.id"), nullable=False)
+    item = col(String, nullable=False)
+    requirement = col(String)
+    plan_version = col(ForeignKey("plan_versions.id"))
+    task = col(String)
+
+
+class ConfigurationApproval(ProjectRecord):
+    __tablename__ = "configuration_approvals"
+    target = col(String, nullable=False)
+    fingerprint = col(String, nullable=False)
+    decision = col(String, nullable=False)
+
+
+class AnalysisJob(ProjectRecord):
+    __tablename__ = "analysis_jobs"
+    report = col(JSON)
+    kind = col(String, nullable=False)
+    provider = col(String, nullable=False)
+    state = col(String, nullable=False)
+    usage = col(JSON)
+
+
 class Conversation(Base):
     __tablename__ = "conversations"
     project_id = col(ForeignKey("projects.id"), nullable=False)
@@ -51,7 +146,163 @@ class Message(Base):
     request = col(JSON, nullable=False)
     route = col(String, nullable=False)
     proposal = col(JSON)
+    # user, assistant (model output) or system (deterministic application reply)
+    role = col(String, nullable=False, default="user", server_default="user")
+    content = col(Text, nullable=False, default="", server_default="")
+    # complete, streaming, failed, cancelled, interrupted
+    status = col(String, nullable=False, default="complete", server_default="complete")
+    meta = col(JSON)
     __table_args__ = (UniqueConstraint("conversation_id", "revision"),)
+
+
+class Plan(Base):
+    """One development plan per conversation. Proposals only; never dispatched."""
+    __tablename__ = "plans"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    conversation_id = col(ForeignKey("conversations.id"), nullable=False, unique=True)
+    current_version = col(Integer, nullable=False)
+
+
+class PlanVersion(Base):
+    __tablename__ = "plan_versions"
+    plan_id = col(ForeignKey("plans.id"), nullable=False)
+    version = col(Integer, nullable=False)
+    message_id = col(ForeignKey("messages.id"))
+    body = col(JSON, nullable=False)
+    changes = col(JSON, nullable=False)
+    __table_args__ = (UniqueConstraint("plan_id", "version"),)
+
+
+class PlanApproval(Base):
+    """Human approval bound to a content fingerprint. A changed task or upstream
+    dependency yields a new fingerprint, which invalidates the approval."""
+    __tablename__ = "plan_approvals"
+    plan_id = col(ForeignKey("plans.id"), nullable=False)
+    version = col(Integer, nullable=False)
+    target = col(String, nullable=False)
+    fingerprint = col(String, nullable=False)
+    # Base revision, execution policy hash and role profile version at decision time.
+    binding = col(JSON)
+    decided_by = col(String)
+
+
+class PlanRun(Base):
+    """A human request to execute approved tasks of one plan version."""
+    __tablename__ = "plan_runs"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    plan_id = col(ForeignKey("plans.id"), nullable=False)
+    plan_version = col(Integer, nullable=False)
+    # active, completed, failed, cancelled, interrupted, superseded
+    state = col(String, nullable=False)
+    selection = col(JSON, nullable=False)
+    requested_by = col(String, nullable=False)
+    detail = col(String)
+
+
+class TaskExecution(Base):
+    __tablename__ = "task_executions"
+    run_id = col(ForeignKey("plan_runs.id"), nullable=False)
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    plan_id = col(ForeignKey("plans.id"), nullable=False)
+    plan_version = col(Integer, nullable=False)
+    task_key = col(String, nullable=False)
+    attempt = col(Integer, nullable=False)
+    # queued, running, completed, failed, cancelled, interrupted, blocked
+    state = col(String, nullable=False)
+    contract = col(JSON, nullable=False)
+    contract_sha = col(String, nullable=False)
+    provider = col(String, nullable=False)
+    model = col(String)
+    workspace = col(String)
+    error = col(String)
+    usage = col(JSON)
+    output = col(JSON)
+    started_at = col(DateTime)
+    finished_at = col(DateTime)
+    heartbeat_at = col(DateTime)
+    __table_args__ = (UniqueConstraint("plan_id", "plan_version", "task_key", "attempt"),)
+
+
+class TaskEvent(Base):
+    __tablename__ = "task_events"
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    sequence = col(Integer, nullable=False)
+    kind = col(String, nullable=False)
+    summary = col(String)
+    data = col(JSON)
+    __table_args__ = (UniqueConstraint("execution_id", "sequence"),)
+
+
+class Patch(Base):
+    """Platform-computed change set. Proposed only: never applied to a project."""
+    __tablename__ = "patches"
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False, unique=True)
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    base_revision = col(String, nullable=False)
+    sha256 = col(String, nullable=False)
+    manifest = col(JSON, nullable=False)
+    diff = col(Text, nullable=False)
+    violations = col(JSON, nullable=False)
+    status = col(String, nullable=False, default="proposed")
+
+
+class Lease(Base):
+    __tablename__ = "leases"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    resource = col(String, nullable=False)
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    released = col(Boolean, nullable=False, default=False)
+    __table_args__ = (Index("uq_active_lease", "project_id", "resource", unique=True,
+                            sqlite_where=text("released = 0")),)
+
+
+class AgentSession(Base):
+    """An agent session in the worker (Milestone C runtime). driver is "task" (a task
+    contract answers approval requests) or "human" (the workbench, C.5)."""
+    __tablename__ = "agent_sessions"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    execution_id = col(ForeignKey("task_executions.id"))
+    driver = col(String, nullable=False)
+    provider = col(String, nullable=False)
+    model = col(String)
+    mode = col(String, nullable=False)
+    # starting, active, ended, failed, interrupted
+    state = col(String, nullable=False)
+    outcome = col(String)  # discarded, proposed, rejected
+    workspace = col(JSON)
+    base_revision = col(String, nullable=False)
+    start_tree = col(String)
+    policy_hash = col(String, nullable=False)
+    provider_session = col(String)
+    turns = col(Integer, nullable=False, default=0)
+    tool_calls = col(Integer, nullable=False, default=0)
+    denials = col(Integer, nullable=False, default=0)
+    usage = col(JSON)
+    error = col(String)
+    ended_at = col(DateTime)
+
+
+class SessionEvent(Base):
+    __tablename__ = "session_events"
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    sequence = col(Integer, nullable=False)
+    kind = col(String, nullable=False)
+    data = col(JSON, nullable=False)
+    __table_args__ = (UniqueConstraint("session_id", "sequence"),)
+
+
+class SessionApproval(Base):
+    """An agent's request and the decision. decided_by is the operator or the task
+    contract; nothing else can decide."""
+    __tablename__ = "session_approvals"
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    request_id = col(String, nullable=False)
+    kind = col(String, nullable=False)
+    details = col(JSON, nullable=False)
+    decision = col(String)
+    decided_by = col(String)
+    decided_at = col(DateTime)
+    __table_args__ = (UniqueConstraint("session_id", "request_id"),)
 
 
 class Agent(Base):
@@ -109,7 +360,9 @@ class Approval(Base):
     scope = col(String, nullable=False)
 
 
-def database(path=ROOT / "var/foundry.db"):
+def database(path=None):
+    """VF_DATABASE lets an operator point a disposable demonstration at its own file."""
+    path = path or Path(os.environ.get("VF_DATABASE") or ROOT / "var/foundry.db")
     path.parent.mkdir(exist_ok=True, parents=True)
     engine = create_engine("sqlite:///" + path.as_posix())
 

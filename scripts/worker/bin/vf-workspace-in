@@ -1,0 +1,21 @@
+#!/bin/bash
+# vf-workspace-in USER SESSION BASE < bundle   (root)
+# Creates the agent's workspace clone and the root-only gate repository used for diffs.
+. /opt/vf/lib/common.sh
+user=$(valid_user "${1-}"); sid=$(valid_sid "${2-}"); base=$(valid_rev "${3-}")
+ensure_user "$user"
+ws="/work/$user/$sid"; gate="$GATE/$user/$sid"; ub="$XFER/$sid.bundle"
+[ -e "$ws" ] || [ -e "$gate" ] || [ -e "$ub" ] && fail exists
+install -d -m 700 "$GATE/$user"
+trap 'rm -f "$ub"' EXIT
+head -c 536870912 > "$ub"
+chown "$user:$user" "$ub"; chmod 400 "$ub"
+vgit init -q --bare --template= "$gate"
+vgit --git-dir="$gate" fetch -q --no-tags "$ub" refs/vf/base:refs/vf/base
+[ "$(vgit --git-dir="$gate" rev-parse refs/vf/base)" = "$base" ] || fail base
+GIT_INDEX_FILE="$gate/vf-index" vgit --git-dir="$gate" read-tree refs/vf/base
+# The agent's clone is created by the project user itself (mkdir is atomic; no root writes
+# under a directory the agent controls).
+as_user "$user" /bin/bash -c 'set -eu; mkdir -m 700 "$1"; cd "$1"
+  git init -q --template=; git -c core.hooksPath=/dev/null fetch -q --no-tags "$2" refs/vf/base:refs/vf/base
+  git -c core.hooksPath=/dev/null checkout -q --detach refs/vf/base' _ "$ws" "$ub"

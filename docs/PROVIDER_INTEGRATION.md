@@ -30,3 +30,12 @@ Claude Code returned OK within the 30-second deadline. The audit contained start
 Codex startup was denied by the enclosing Windows sandbox three times before a session was emitted, including attempts with ephemeral sessions and narrower writable runtime paths. Once the CLI could initialize its normal home, a 30-second run emitted started, session and timed_out. A separate one-off 60-second diagnostic emitted started, session and failed with the protocol category. Both session UUIDs matched the corresponding execution records. Neither produced a verified message. No raw output or credentials were retained. The category alone cannot distinguish malformed data from unexpected event ordering or a missing terminal frame. Keep real project dispatch disabled. Next diagnostic should record bounded, allowlisted frame types and parse failure reasons without raw content, then add fixtures before another authorized model call.
 
 Automated verification passed 33 backend and 2 frontend tests. Migration check and production build passed. Controlled local child processes covered timeout, cancellation and descendant cleanup. No game task, model-driven tool grant or session continuation was requested.
+
+
+## Planned protocols for agent sessions (Milestone C)
+
+Adopted 2026-12-15 ([AGENT_RUNTIME.md §4](AGENT_RUNTIME.md#4-provider-adapters)). Both CLIs will be installed at pinned versions inside the `vf-worker` WSL2 distribution and signed in there by the operator.
+
+- **Claude Code**: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`, using the Agent SDK control protocol for interrupt, permission prompts and mode or model changes. Streaming input is how images are attached. Since June 15, 2026, Agent SDK and `claude -p` usage on subscription plans draws from a separate monthly Agent SDK credit. Native sandbox enabled with `failIfUnavailable`.
+- **Codex**: `codex app-server` over stdio JSONL (JSON-RPC 2.0 without the header), with server-to-client approval requests for commands and file changes. Generate the schema for the pinned version with `codex app-server generate-json-schema` and keep it with the adapter fixtures. Sandbox `workspace-write`.
+- The current flags above (tool-less `-p` and `exec --json`) remain for the planning chat and diagnostics.

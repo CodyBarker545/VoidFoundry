@@ -14,8 +14,8 @@ from backend.app.providers import Mock
 
 
 @pytest.fixture
-def engine(tmp_path):
-    engine = db.database(tmp_path / "test.db")
+def engine(empty_engine):
+    engine = empty_engine
     config = Config(str(db.ROOT / "alembic.ini"))
     config.attributes["engine"] = engine
     command.upgrade(config, "head")
@@ -23,7 +23,6 @@ def engine(tmp_path):
     yield engine
     command.downgrade(config, "base")
     assert not set(db.Base.metadata.tables) & set(inspect(engine).get_table_names())
-    engine.dispose()
 
 
 def test_api(engine):

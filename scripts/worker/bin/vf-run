@@ -1,0 +1,9 @@
+#!/bin/bash
+# vf-run SESSION -- PROGRAM ARGS...   (project user). Starts an allowed program in its own
+# session (process group) and records the session id so vf-kill can end the whole tree.
+. /opt/vf/lib/common.sh
+sid=$(valid_sid "${1-}"); [ "${2-}" = "--" ] || fail usage; shift 2
+case "${1-}" in claude|codex|/opt/vf/bin/vf-mock-write) ;; *) fail program ;; esac
+user=$(id -un); [[ "$user" =~ ^vf_[0-9a-f]{12}$ ]] || fail user
+exec setsid --wait env -i PATH="$PATH" LANG=C.UTF-8 HOME="/home/$user" USER="$user" \
+  /bin/bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "/work/$user/.run/$sid.sid" "$@"

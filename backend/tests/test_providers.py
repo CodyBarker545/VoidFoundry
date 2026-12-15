@@ -11,6 +11,32 @@ from backend.app.policy import ROOT, checked
 from backend.app.projects import index
 
 
+@pytest.mark.parametrize(("account", "expected"), [
+    ({"loggedIn": True, "authMethod": "claude.ai"}, "signed in"),
+    ({"loggedIn": True, "authMethod": "claude.ai", "apiKeySource": "environment"}, "unknown"),
+    ({"loggedIn": True}, "unknown"),
+    ({"loggedIn": False}, "signed out"),
+    ({"loggedIn": "true"}, "unknown"),
+    (None, "unknown"),
+])
+def test_claude_status(monkeypatch, tmp_path, account, expected):
+    cli = p.CLI("claude")
+    cli.exe = tmp_path / "dummy.exe"
+    cli.exe.touch()
+
+    def probe(argv, cwd, prompt, timeout, cancel, *, probe):
+        assert probe and not prompt
+        if argv[1:] == ["--version"]:
+            return ["2.1.347 (Claude Code)"]
+        assert argv[1:] == ["auth", "status", "--json"] and timeout == 20
+        if account is None:
+            raise TimeoutError
+        return [json.dumps(account)]
+
+    monkeypatch.setattr(p, "lines", probe)
+    assert cli.status().auth == expected
+
+
 @pytest.mark.parametrize("name", p.PROVIDERS)
 def test_contract(name, tmp_path):
     provider = p.PROVIDERS[name]

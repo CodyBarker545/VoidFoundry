@@ -1,0 +1,10 @@
+#!/bin/bash
+# vf-workspace-apply USER SESSION < diff   (root). Applies an upstream patch before the agent starts.
+. /opt/vf/lib/common.sh
+user=$(valid_user "${1-}"); sid=$(valid_sid "${2-}")
+ws="/work/$user/$sid"; gate="$GATE/$user/$sid"; patch="$XFER/$sid.patch"
+[ -d "$gate" ] || fail missing
+trap 'rm -f "$patch"' EXIT
+head -c 67108864 > "$patch"; chown "$user:$user" "$patch"; chmod 400 "$patch"
+GIT_INDEX_FILE="$gate/vf-index" vgit --git-dir="$gate" apply --cached --whitespace=nowarn "$patch"
+as_user "$user" /bin/bash -c 'set -eu; cd "$1"; git -c core.hooksPath=/dev/null apply --index --whitespace=nowarn "$2"' _ "$ws" "$patch"

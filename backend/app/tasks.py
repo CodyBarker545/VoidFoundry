@@ -1,0 +1,175 @@
+"""Tasks and Changes API: human controls for supervised execution.
+
+Every mutating route is a human decision from the local UI (origin and header checked).
+No route accepts provider output, and none applies a patch to a project.
+"""
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import database as db
+from .chat import guard
+from .execution import ACTIVE, ERRORS
+from .planning import Key, Strict
+
+
+class Start(Strict):
+    conversation_id: str = Field(min_length=1, max_length=64)
+    version: int
+    tasks: tuple[Key, ...] = Field(default=(), max_length=24)
+
+
+def execution_view(ex, patch=None, events=None):
+    contract = ex.contract
+    data = dict(id=ex.id, run_id=ex.run_id, plan_id=ex.plan_id, plan_version=ex.plan_version,
+                task_key=ex.task_key, attempt=ex.attempt, state=ex.state, role=contract["role"],
+                title=contract["title"], provider=ex.provider, model=ex.model,
+                error=ex.error, error_text=ERRORS.get(ex.error) if ex.error else None,
+                usage=ex.usage, output=ex.output, created_at=ex.created_at, started_at=ex.started_at,
+                finished_at=ex.finished_at, base_revision=contract["base_revision"],
+                patch=dict(id=patch.id, sha256=patch.sha256, files=len(patch.manifest["files"]),
+                           status=patch.status) if patch else None)
+    if events is not None:
+        data["contract"] = contract
+        data["contract_sha"] = ex.contract_sha
+        data["events"] = [dict(sequence=e.sequence, kind=e.kind, summary=e.summary, data=e.data,
+                               at=e.created_at) for e in events]
+    return data
+
+
+def run_view(run):
+    return dict(id=run.id, plan_id=run.plan_id, plan_version=run.plan_version, state=run.state,
+                tasks=run.selection["tasks"], base_revision=run.selection["base_revision"],
+                detail=run.detail, created_at=run.created_at, updated_at=run.updated_at)
+
+
+def router(engine):
+    api = APIRouter(prefix="/api/projects/{project_id}", dependencies=[Depends(guard)])
+
+    def project(request: Request, project_id: str):
+        spec = request.app.state.active.get(project_id)
+        if not spec:
+            raise HTTPException(404)
+        return spec
+
+    def patches_for(s, ids):
+        return {p.execution_id: p for p in s.scalars(select(db.Patch).where(db.Patch.execution_id.in_(ids)))}
+
+    @api.get("/tasks")
+    def listing(project_id: str, conversation_id: str | None = None, spec=Depends(project)):
+        with Session(engine) as s:
+            q = select(db.TaskExecution).filter_by(project_id=project_id)
+            rq = select(db.PlanRun).filter_by(project_id=project_id)
+            if conversation_id:
+                plan = s.scalar(select(db.Plan).filter_by(project_id=project_id, conversation_id=conversation_id))
+                if plan is None:
+                    return dict(executions=[], runs=[], policy=policy(spec))
+                q, rq = q.filter_by(plan_id=plan.id), rq.filter_by(plan_id=plan.id)
+            rows = s.scalars(q.order_by(db.TaskExecution.created_at.desc()).limit(200)).all()
+            runs = s.scalars(rq.order_by(db.PlanRun.created_at.desc()).limit(50)).all()
+            plans = {p.id: p.conversation_id for p in s.scalars(select(db.Plan).filter_by(project_id=project_id))}
+            patches = patches_for(s, [r.id for r in rows])
+            return dict(executions=[dict(execution_view(r, patches.get(r.id)), conversation_id=plans.get(r.plan_id))
+                                    for r in rows],
+                        runs=[dict(run_view(r), conversation_id=plans.get(r.plan_id)) for r in runs],
+                        policy=policy(spec))
+
+    def policy(spec):
+        pol = spec.execution
+        return dict(agent_execution=spec.permissions.agent_execution, apply_changes=False,
+                    roles=list(pol.roles), role_write={r: list(c) for r, c in pol.role_write.items()},
+                    path_classes={k: v.model_dump(mode="json") for k, v in pol.path_classes.items()},
+                    concurrency=pol.concurrency, max_attempts=pol.max_attempts, timeout=pol.timeout)
+
+    @api.get("/tasks/{execution_id}")
+    def detail(project_id: str, execution_id: str, spec=Depends(project)):
+        with Session(engine) as s:
+            ex = s.get(db.TaskExecution, execution_id)
+            if ex is None or ex.project_id != project_id:
+                raise HTTPException(404)
+            events = s.scalars(select(db.TaskEvent).filter_by(execution_id=ex.id)
+                               .order_by(db.TaskEvent.sequence)).all()
+            return execution_view(ex, s.scalar(select(db.Patch).filter_by(execution_id=ex.id)), events)
+
+    @api.post("/runs", status_code=201)
+    def start(request: Request, project_id: str, data: Start, spec=Depends(project)):
+        try:
+            run_id = request.app.state.executor.create_run(project_id, data.conversation_id, data.version,
+                                                          list(data.tasks))
+        except LookupError:
+            raise HTTPException(404, "No plan in this conversation") from None
+        except ValueError as exc:
+            problems = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [str(exc)]
+            raise HTTPException(409, dict(problems=problems)) from None
+        with Session(engine) as s:
+            return run_view(s.get(db.PlanRun, run_id))
+
+    def own_run(s, project_id, run_id):
+        run = s.get(db.PlanRun, run_id)
+        if run is None or run.project_id != project_id:
+            raise HTTPException(404)
+        return run
+
+    @api.post("/runs/{run_id}/cancel")
+    def cancel_run(request: Request, project_id: str, run_id: str, spec=Depends(project)):
+        with Session(engine) as s:
+            own_run(s, project_id, run_id)
+        if not request.app.state.executor.cancel_run(run_id):
+            raise HTTPException(409, "Run is not active")
+        with Session(engine) as s:
+            return run_view(s.get(db.PlanRun, run_id))
+
+    @api.post("/runs/{run_id}/resume")
+    def resume_run(request: Request, project_id: str, run_id: str, spec=Depends(project)):
+        if not spec.permissions.agent_execution:
+            raise HTTPException(403, "Agent execution is disabled for this project")
+        with Session(engine) as s:
+            own_run(s, project_id, run_id)
+        if not request.app.state.executor.resume_run(run_id):
+            raise HTTPException(409, "Only an interrupted run without another active run can resume")
+        with Session(engine) as s:
+            return run_view(s.get(db.PlanRun, run_id))
+
+    @api.post("/tasks/{execution_id}/cancel")
+    def cancel_task(request: Request, project_id: str, execution_id: str, spec=Depends(project)):
+        with Session(engine) as s:
+            ex = s.get(db.TaskExecution, execution_id)
+            if ex is None or ex.project_id != project_id:
+                raise HTTPException(404)
+            if ex.state not in ACTIVE:
+                raise HTTPException(409, "Task is not running")
+        request.app.state.executor.cancel_execution(execution_id)
+        return dict(id=execution_id, cancelling=True)
+
+    @api.get("/changes")
+    def changes(project_id: str, spec=Depends(project)):
+        with Session(engine) as s:
+            rows = s.execute(select(db.Patch, db.TaskExecution).join(
+                db.TaskExecution, db.TaskExecution.id == db.Patch.execution_id)
+                .where(db.Patch.project_id == project_id)
+                .order_by(db.Patch.created_at.desc()).limit(200)).all()
+            return dict(apply_enabled=False, apply_note="Applying patches to a project is disabled until Milestone D.",
+                        changes=[dict(id=p.id, sha256=p.sha256, status=p.status, base_revision=p.base_revision,
+                                      files=p.manifest["files"], unclaimed=p.manifest["unclaimed"],
+                                      claimed_unchanged=p.manifest["claimed_unchanged"],
+                                      created_at=p.created_at, execution=execution_view(ex))
+                                 for p, ex in rows])
+
+    @api.get("/changes/{patch_id}")
+    def change(project_id: str, patch_id: str, spec=Depends(project)):
+        with Session(engine) as s:
+            p = s.get(db.Patch, patch_id)
+            if p is None or p.project_id != project_id:
+                raise HTTPException(404)
+            ex = s.get(db.TaskExecution, p.execution_id)
+            return dict(id=p.id, sha256=p.sha256, status=p.status, base_revision=p.base_revision,
+                        manifest=p.manifest, diff=p.diff, violations=p.violations, apply_enabled=False,
+                        execution=execution_view(ex))
+
+    @api.post("/changes/{patch_id}/apply")
+    def apply(project_id: str, patch_id: str, spec=Depends(project)):
+        # Deliberately unavailable: authoritative application arrives with Milestone D.
+        raise HTTPException(403, "Applying changes is disabled until Milestone D")
+
+    return api

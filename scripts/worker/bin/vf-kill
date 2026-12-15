@@ -1,0 +1,8 @@
+#!/bin/bash
+# vf-kill USER SESSION   (root). Kills the recorded process session, limited to that user.
+. /opt/vf/lib/common.sh
+user=$(valid_user "${1-}"); sid=$(valid_sid "${2-}")
+f="/work/$user/.run/$sid.sid"
+[ -f "$f" ] && [ ! -L "$f" ] || exit 0
+s=$(head -c 16 "$f"); [[ "$s" =~ ^[0-9]+$ ]] || fail sid
+pkill -KILL -U "$user" -s "$s" || true

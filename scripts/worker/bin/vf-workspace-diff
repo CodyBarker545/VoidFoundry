@@ -1,0 +1,18 @@
+#!/bin/bash
+# vf-workspace-diff USER SESSION START_TREE   (root). Prints {"raw","numstat","diff"} as base64.
+# Uses the root-owned gate repository and a throwaway index, so the agent's .git (hooks,
+# config, filters, index) never influences what the exit gate sees. Symlinks are recorded
+# as links (never followed) and rejected by the gate.
+. /opt/vf/lib/common.sh
+user=$(valid_user "${1-}"); sid=$(valid_sid "${2-}"); start=$(valid_rev "${3-}")
+ws="/work/$user/$sid"; gate="$GATE/$user/$sid"
+[ -d "$gate" ] && [ -d "$ws" ] || fail missing
+idx=$(mktemp "$GATE/$user/.idx.XXXXXX"); trap 'rm -f "$idx"' EXIT
+cp "$gate/vf-index" "$idx"
+G() { GIT_INDEX_FILE="$idx" vgit --git-dir="$gate" --work-tree="$ws" "$@"; }
+G add -A -- .
+c=(--cached --no-renames "$start")
+printf '{"raw":"%s","numstat":"%s","diff":"%s"}\n' \
+  "$(G diff --raw --no-abbrev -z "${c[@]}" | base64 -w0)" \
+  "$(G diff --numstat -z "${c[@]}" | base64 -w0)" \
+  "$(G diff --binary --no-color --no-ext-diff --no-textconv "${c[@]}" | base64 -w0)"

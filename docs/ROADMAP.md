@@ -1,5 +1,7 @@
 # Roadmap
 
+**Superseded.** The authoritative platform roadmap is [MILESTONE.md](MILESTONE.md), with specifications in [milestones/](milestones/). Verification evidence is in [IMPLEMENTATION.md](IMPLEMENTATION.md). The original Phase 2 proposal follows for historical context. Its items map as follows: 1 → A and F (provider verification), 2 → C and G (workspaces, worker isolation), 3 → B, C and B.5 (bound approvals, knowledge), 4 → C and D (human-dispatched task, validation, review). Its deferrals (autonomous scheduling, model evaluation, asset previews, MCP execution) are now scheduled in C, F and E.
+
 Phase 1 ends at local inspection, provider contracts and mock diagnostics.
 
 ## Phase 2 proposal requiring approval

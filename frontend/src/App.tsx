@@ -1,5 +1,7 @@
 import { useState } from "react";
 import Chat from "./Chat";
+import Projects from "./Projects";
+import { ChangesPage, TasksPage } from "./Execution";
 import { useQuery } from "@tanstack/react-query";
 import {
   LayoutDashboard,
@@ -145,7 +147,7 @@ export default function App() {
         <nav>
           {nav.map(([label, Icon], i) => {
             const planned = !["Overview", "Projects", "Agents"].includes(label)
-              && !(label === "Main Chat" && workspace.data?.chat_available && active);
+              && !(["Main Chat", "Tasks", "Changes"].includes(label) && workspace.data?.chat_available && active);
             return (
               <div key={label}>
                 {[0, 4, 8].includes(i) && (
@@ -222,7 +224,15 @@ export default function App() {
           ) : (
             <>
               {page === "Main Chat" && active && <Chat key={active.id} project={active} />}
-              {(overview || page === "Projects") &&
+              {page === "Tasks" && active && <TasksPage key={active.id} projectId={active.id} />}
+              {page === "Changes" && active && <ChangesPage key={active.id} projectId={active.id} />}
+              {page === "Projects" && active && workspace.data?.chat_available &&
+                <Projects key={active.id} project={active} select={id => {
+                  localStorage.setItem("vf.project", id);
+                  selectProject(id);
+                  void workspace.refetch();
+                }} />}
+              {(overview || (page === "Projects" && !workspace.data?.chat_available)) &&
                 projects
                   .filter((p) => !overview || p === active)
                   .map((p) => (

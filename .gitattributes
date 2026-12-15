@@ -1,0 +1,2 @@
+scripts/worker/** text eol=lf
+scripts/worker/setup.ps1 text eol=crlf

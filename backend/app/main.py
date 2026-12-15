@@ -1,20 +1,30 @@
 import asyncio
 import json
+import os
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, WebSocket
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import database as db
-from . import chat
+from . import chat, tasks
+from .execution import Executor
+from .adapters.claude import ClaudeAdapter
+from .adapters.codex import CodexAdapter
+from .adapters.mock import MockAdapter
+from .sessions import SessionManager
+from .worker import WslWorker
 from .profiles import profiles
-from .knowledge import Index
+from . import intelligence, onboarding
+from .registry import seed_profiles
 from .agents import registry
 from .policy import ROOT
 from .projects import GLOBAL_PROFILES, catalog, register
 from .providers import PROVIDERS
+from .orchestration import Budget, ChatMock, Runs
 
 
 def seed(engine, specs=None):
@@ -38,7 +48,11 @@ def seed(engine, specs=None):
     return agents
 
 
-def create(engine, providers):
+def create(engine, providers, chat_providers=None, *, worker=None, adapters=None, restricted_mode=False):
+    """chat_providers serve Main Chat. The mock is always the labelled ChatMock."""
+    if chat_providers is None:
+        chat_providers = {**{k: v for k, v in providers.items() if k != "mock"}, "mock": ChatMock()}
+
     @asynccontextmanager
     async def lifespan(app):
         app.state.projects = catalog()
@@ -47,10 +61,31 @@ def create(engine, providers):
         with Session(engine) as s:
             ids = {p.path: p.id for p in s.scalars(select(db.Project))}
             app.state.active = {ids[str(p.root)]: p for p in app.state.projects}
-        app.state.indexes = {pid: Index(spec) for pid, spec in app.state.active.items()}
+        app.state.review_lock = threading.Lock()
+        with Session(engine) as s, s.begin():
+            seed_profiles(s, app.state.profiles)
+            s.execute(update(db.AnalysisJob).where(db.AnalysisJob.state == "running").values(state="interrupted"))
+            app.state.indexes = {pid: onboarding.index_for(s, pid, spec)
+                                 for pid, spec in app.state.active.items()}
+        app.state.providers = chat_providers
+        app.state.runs = Runs()
+        app.state.budget = Budget(int(os.environ.get("VF_MODEL_CALL_BUDGET", "0") or 0))
+        with Session(engine) as s, s.begin():
+            # A restart cannot resume a provider stream.
+            s.execute(update(db.Message).where(db.Message.status == "streaming").values(
+                status="interrupted", meta=func.json_set(func.coalesce(db.Message.meta, "{}"),
+                                                         "$.error", "interrupted")))
+        factories = {"mock": MockAdapter, "claude": ClaudeAdapter, "codex": CodexAdapter}
+        app.state.sessions = SessionManager(engine, worker or WslWorker(),
+                                            factories if adapters is None else adapters, app.state.budget)
+        app.state.executor = Executor(engine, app, sessions=None if restricted_mode else app.state.sessions)
+        app.state.executor.recover()
+        if os.environ.get("VF_SCHEDULER", "1") != "0":
+            app.state.executor.start()
         try:
             yield
         finally:
+            app.state.executor.stop()
             for index in app.state.indexes.values():
                 index.conn.close()
             engine.dispose()
@@ -58,6 +93,8 @@ def create(engine, providers):
     api = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     api.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     api.include_router(chat.router(engine))
+    api.include_router(intelligence.router(engine))
+    api.include_router(tasks.router(engine))
 
     @api.get("/api/health")
     def health():
@@ -78,7 +115,7 @@ def create(engine, providers):
             projects = [
                 dict(
                     spec.model_dump(
-                        mode="json", exclude={"root", "marker", "sections", "knowledge"}
+                        mode="json", exclude={"root", "marker", "sections", "knowledge", "preferences"}
                     ),
                     id=rows[str(spec.root)].id,
                     path=str(spec.root),
@@ -103,10 +140,7 @@ def create(engine, providers):
 
     @api.websocket("/api/health/live")
     async def live(socket: WebSocket):
-        if socket.headers.get("origin") not in {
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-        }:
+        if socket.headers.get("origin") not in chat.origins() - {None}:
             await socket.close(code=1008)
             return
         await socket.accept()
