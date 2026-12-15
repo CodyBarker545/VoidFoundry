@@ -1,30 +1,14 @@
 """Local project notebook. No provider or execution entry point."""
-from hashlib import sha256
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import TypeAdapter, StrictBool
+from pydantic import StrictBool
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.exc import IntegrityError
 
 from . import database as db
-from .planning import Label, Strict, Turn, Key
-from .projects import GLOBAL_PROFILES, ROOT
-
-
-class Profile(Strict):
-    name: Label
-    mission: str
-    instructions: str
-    version: str
-
-
-def profiles():
-    items = TypeAdapter(dict[Key, Profile]).validate_json((ROOT / "backend/profiles.json").read_bytes())
-    for item in items.values():
-        if sha256(item.instructions.encode()).hexdigest() != item.version:
-            raise ValueError("profile checksum mismatch")
-    return items
+from .planning import Label, Strict, Turn
+from .projects import GLOBAL_PROFILES
 
 
 class Title(Strict):
@@ -92,6 +76,13 @@ def router(engine):
             row = db.Conversation(project_id=project_id, title=data.title)
             s.add(row)
             return save(s, row)
+
+    @api.post("/knowledge/search")
+    def search(request: Request, project_id: str, data: Title, team=Depends(scope)):
+        try:
+            return request.app.state.indexes[project_id].search(data.title)
+        except OSError:
+            raise HTTPException(409, "Project unavailable") from None
 
     @api.get("/{cid}")
     def read(project_id: str, cid: str, team=Depends(scope)):

@@ -81,6 +81,7 @@ export default function Chat({ project }: { project: Project }) {
       {directory.isPending && <p>Loading conversations…</p>}
       {directory.data?.conversations.filter(t => t.archived === archived && t.title.toLowerCase().includes(filter.toLowerCase()))
         .map(t => <button key={t.id} disabled={busy} aria-pressed={id === t.id} onClick={() => switchTo(t.id)}>{t.title}</button>)}
+      <Knowledge base={base} />
       <details><summary>Project team · {team.length}</summary>
         {team.map(([key,p]) => <details key={key}><summary>{p.name}</summary><small>{p.mission}</small></details>)}
       </details>
@@ -119,4 +120,35 @@ export default function Chat({ project }: { project: Project }) {
       </>}
     </section>
   </div>;
+}
+
+type Hit = { source: string; heading: string; authority: string; digest: string; excerpt: string; labels: string[] };
+function Knowledge({ base }: { base: string }) {
+  const [term, change] = useState("");
+  const [query, run] = useState("");
+  const search = useQuery({
+    queryKey: [base, "knowledge", query], enabled: !!query, retry: false, gcTime: 0,
+    queryFn: () => api<{ configured: number; skipped: number; results: Hit[] }>(
+      base + "/knowledge/search", "POST", { title: query }),
+  });
+  return <details><summary>Project knowledge</summary>
+    <form onSubmit={e => {
+      e.preventDefault();
+      if (query === term.trim()) void search.refetch();
+      else run(term.trim());
+    }}>
+      <input aria-label="Search Markdown" placeholder="Search Markdown" maxLength={120}
+        value={term} onChange={e => change(e.target.value)} />
+      <button disabled={search.isFetching || !term.trim()}>Search</button>
+    </form>
+    {search.isFetching ? <small>Checking sources…</small> : search.isError ? <small>Search unavailable</small>
+      : search.data && <>
+        <small>{search.data.configured ? search.data.results.length + " matches · " + search.data.skipped + " skipped" : "No approved sources"}</small>
+        {search.data.results.map((hit, i) => <div key={i}>
+          <strong>{hit.heading}</strong>
+          <small>{hit.source} · {hit.digest.slice(0, 10)} · {hit.authority} {hit.labels.join(" ")}</small>
+          <p>{hit.excerpt}</p>
+        </div>)}
+      </>}
+  </details>;
 }

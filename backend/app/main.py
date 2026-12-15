@@ -9,6 +9,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import database as db
 from . import chat
+from .profiles import profiles
+from .knowledge import Index
 from .agents import registry
 from .policy import ROOT
 from .projects import GLOBAL_PROFILES, catalog, register
@@ -41,12 +43,17 @@ def create(engine, providers):
     async def lifespan(app):
         app.state.projects = catalog()
         app.state.agents = seed(engine, app.state.projects)
-        app.state.profiles = chat.profiles()
+        app.state.profiles = profiles()
         with Session(engine) as s:
             ids = {p.path: p.id for p in s.scalars(select(db.Project))}
             app.state.active = {ids[str(p.root)]: p for p in app.state.projects}
-        yield
-        engine.dispose()
+        app.state.indexes = {pid: Index(spec) for pid, spec in app.state.active.items()}
+        try:
+            yield
+        finally:
+            for index in app.state.indexes.values():
+                index.conn.close()
+            engine.dispose()
 
     api = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     api.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -71,7 +78,7 @@ def create(engine, providers):
             projects = [
                 dict(
                     spec.model_dump(
-                        mode="json", exclude={"root", "marker", "sections"}
+                        mode="json", exclude={"root", "marker", "sections", "knowledge"}
                     ),
                     id=rows[str(spec.root)].id,
                     path=str(spec.root),

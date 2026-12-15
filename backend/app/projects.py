@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import select
 
 from . import database as db
+from .profiles import profiles
 from .policy import ROOT, WORKSPACES, checked
 
 GLOBAL_PROFILES = (
@@ -31,6 +32,7 @@ class ProjectSpec(BaseModel):
     sections: tuple[str, ...] = ()
     specialties: tuple[str, ...] = ()
     profiles: tuple[str, ...] = ()
+    knowledge: dict[str, Literal["T1", "T3", "T4", "untrusted"]] = Field(default_factory=dict, max_length=32)
     execution_enabled: Literal[False] = False
 
 
@@ -66,7 +68,6 @@ def catalog():
     )
     if sum(p.default for p in specs) != 1:
         raise ValueError("exactly one default project is required")
-    from .chat import profiles
     known = profiles().keys()
     if not set(GLOBAL_PROFILES) <= known:
         raise ValueError("missing global design profile")

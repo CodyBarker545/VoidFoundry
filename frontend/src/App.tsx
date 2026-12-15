@@ -115,13 +115,14 @@ function Mesh() {
   );
 }
 export default function App() {
-  const [page, set] = useState("Overview"),
+  const [requested, set] = useState(""),
     [open, toggle] = useState("");
   const health = useData<{ status: string; database: string }>("health", 15000);
   const workspace = useData<{ agents: Agent[]; projects: Project[]; chat_available?: boolean }>(
     "workspace",
   );
   const providers = useData<Provider[]>("providers");
+  const page = requested || (workspace.data?.chat_available ? "Main Chat" : "Overview");
   const [selection, selectProject] = useState(() => localStorage.getItem("vf.project") ?? "");
   const projects = workspace.data?.projects ?? [];
   const active =

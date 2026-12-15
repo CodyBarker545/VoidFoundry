@@ -10,9 +10,10 @@ def test_history(tmp_path, monkeypatch):
     for i in range(2):
         root = tmp_path / str(i)
         (root / ".git").mkdir(parents=True)
-        (root / "README.md").write_text(str(i))
+        (root / "README.md").write_text(f"# CONFIRMED\nunique{i}")
         specs.append(projects.ProjectSpec(name=str(i), root=root, marker="README.md",
-                     default=i == 0, profiles=("animation_engineer",) if not i else ()))
+                     default=i == 0, knowledge={"README.md": "T1"},
+                     profiles=("animation_engineer",) if not i else ()))
     monkeypatch.setattr(main, "catalog", lambda: specs)
     engine = db.database(tmp_path / "chat.db")
     db.Base.metadata.create_all(engine)
@@ -26,6 +27,14 @@ def test_history(tmp_path, monkeypatch):
                 for p in c.get("/api/workspace").json()["projects"]]
         assert "animation_engineer" in c.get(a).json()["team"]
         assert "animation_engineer" not in c.get(b).json()["team"]
+        def search(base):
+            return c.post(base + "/knowledge/search", json={"title": "unique0"}).json()
+        assert search(a)["results"][0]["labels"] == ["CONFIRMED"]
+        assert not search(b)["results"]
+        (specs[0].root / "README.md").write_text("unique0 password=synthetic")
+        assert search(a) == {"configured": 1, "skipped": 1, "results": []}
+        (specs[0].root / "README.md").write_text("# revised\nunique0")
+        assert search(a)["results"][0]["heading"] == "# revised"
         assert c.post(a, json={"title":"t"}, headers={"origin":"https://evil.test"}).status_code == 403
         cid = "/" + c.post(a, json={"title":"First"}).json()["id"]
         assert c.get(b + cid).status_code == 404
