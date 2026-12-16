@@ -3,6 +3,8 @@ import Chat from "./Chat";
 import Projects from "./Projects";
 import { ValidationPage } from "./Validation";
 import { AnalyticsPage } from "./Analytics";
+import { SettingsPage } from "./Settings";
+import { KnowledgePage } from "./Knowledge";
 import { ChangesPage, TasksPage } from "./Execution";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -148,8 +150,8 @@ export default function App() {
         </div>
         <nav>
           {nav.map(([label, Icon], i) => {
-            const planned = !["Overview", "Projects", "Agents"].includes(label)
-              && !(["Main Chat", "Tasks", "Changes", "Validation", "Analytics"].includes(label) && workspace.data?.chat_available && active);
+            const planned = !["Overview", "Projects", "Agents", "Settings"].includes(label)
+              && !(["Main Chat", "Tasks", "Changes", "Validation", "Analytics", "Knowledge"].includes(label) && workspace.data?.chat_available && active);
             return (
               <div key={label}>
                 {[0, 4, 8].includes(i) && (
@@ -229,6 +231,8 @@ export default function App() {
               {page === "Tasks" && active && <TasksPage key={active.id} projectId={active.id} />}
               {page === "Validation" && active && <ValidationPage key={active.id} projectId={active.id} />}
               {page === "Analytics" && active && <AnalyticsPage key={active.id} projectId={active.id} />}
+              {page === "Knowledge" && active && <KnowledgePage key={active.id} projectId={active.id} />}
+              {page === "Settings" && <SettingsPage key={active?.id ?? ""} projectId={active?.id} />}
               {page === "Changes" && active && <ChangesPage key={active.id} projectId={active.id} />}
               {page === "Projects" && active && workspace.data?.chat_available &&
                 <Projects key={active.id} project={active} select={id => {

@@ -14,10 +14,10 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 ## Functional requirements
 | Status | Requirement |
 |---|---|
-| `[ ]` | Complete remaining pages (Knowledge, Analytics, Settings and any still disabled) |
+| `[ ]` | Complete remaining pages (Knowledge, Analytics, Settings and any still disabled) 2026-12-16: Knowledge search, read-only Settings and first-slice Analytics are in place (mock-tested); Overview-level and management pages remain open. |
 | `[ ]` | Agent management (registry, revisions, proposals, team versions; read-only for authority fields) |
 | `[ ]` | Project configuration management (operator workflow; permission changes separately gated) |
-| `[ ]` | Settings |
+| `[ ]` | Settings 2026-12-16: read-only first slice (workspace, providers, project execution policy, secret-like fields shown as hidden). The tasks policy does not report validation profile, correction rounds or review policy, so those rows appear only if a backend adds them; no editing exists by design. |
 | `[ ]` | Provider management, including Codex real streaming verification |
 | `[ ]` | Resource monitoring (disk use of workspaces, running processes) |
 | `[ ]` | Token usage analytics per call, task, project, provider and role 2026-12-16: first frontend slice only (sessions per project, provider and model from the existing listing, mock-tested); per call, task and role analytics and the backend `analytics.py` remain open. |

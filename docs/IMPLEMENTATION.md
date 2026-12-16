@@ -2,6 +2,12 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Settings and Knowledge pages (frontend)
+
+New read-only Settings page (`frontend/src/Settings.tsx`, secret masking in `frontend/src/settings/redact.ts`) shows workspace info from `GET /api/workspace`, providers (version, sign-in state) from `GET /api/providers`, and the active project's execution policy from the `policy` object of `GET /api/projects/{pid}/tasks`. Any field whose name suggests a credential (token, key, secret, password) renders as "hidden". There are no edit controls; a line says the operator changes settings in the catalog files. The tasks policy does not include validation profile, correction rounds or review policy, so those rows show only if the backend adds them. New Knowledge page (`frontend/src/Knowledge.tsx`) submits a query to `POST /api/projects/{pid}/chat/knowledge/search` on form submit only (one call per submit, trimmed to the 120-character backend limit) and shows source, heading, excerpt as text and score if present, with idle, loading, empty and error-with-retry states. The route returns no score today. Settings is always enabled; Knowledge needs an active project. Intelligence data is not listed in this slice.
+
+**Verification (mock).** `npx vitest run tests/settings.test.tsx tests/knowledge.test.tsx` passed 8 tests; `npm test --prefix frontend` passed 74 tests in 10 files; `npm run build --prefix frontend` passed. No live backend or browser walkthrough.
+
 ## December 16, 2026 · Analytics page, first slice (frontend)
 
 New Analytics page (`frontend/src/Analytics.tsx`, aggregation in `frontend/src/analytics/aggregate.ts`) reads `GET /api/projects/{pid}/sessions` and aggregates client-side: totals, per-provider and per-provider-and-model breakdowns of sessions, turns, tokens and CLI cost, and a session table sortable by date, provider and tokens. The listing carries `turns` and normalized `telemetry` but no `tool_calls` or `denials`, so those columns read "unavailable" (they are used if a later backend adds them). Tokens are input plus output and are unavailable unless both are reported. Metrics a provider does not report show "unavailable", never 0; partial totals say how many sessions reported. The Analytics nav item is enabled with an active project. Text-only rendering, read-only GETs with the X-Void-Foundry header. Task and run usage is not included in this slice.
