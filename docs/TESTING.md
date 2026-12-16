@@ -74,6 +74,16 @@ git -C ../Game ls-files VoidFoundry
 
 The last command should print nothing. The startup check uses ports 5173 and 8000, tests the HTML, transformed module and proxied health, registry, project and real provider probes, then terminates the servers. Automated tests use temporary SQLite databases, fixtures and local Python child processes. If Windows denies junction creation the test examines an existing profile junction with lstat only. Vitest renders the app against mocked responses.
 
+## One-command candidate check (`scripts/check.ps1`)
+
+`scripts/check.ps1 [-Path <worktree>] [-Workers 4] [-Workspaces <root>]` runs the whole candidate check on one tree: the backend suite (`TEMP` and `TMP` inside the workspaces root, `VF_MODEL_CALL_BUDGET=0`, `-p no:cacheprovider`, `-n <Workers>`), `alembic heads` (fails unless exactly one head), `npm test --prefix frontend` and `npm run build --prefix frontend`. It first prints the tree fingerprint (HEAD sha plus a hash of the uncommitted diff and untracked files), then writes `<root>\runs\check-<sha>-<hash>-<time>.json` with the fingerprint, per-part status, counts, failed test names and wall time, and one log per part. It exits non-zero if any part fails. A green summary counts only for the exact fingerprint it names. The interpreter is `<Path>\.venv` or else the platform checkout's `.venv` (override with `-Python`); `-SkipBackend` and `-SkipFrontend` run a subset and the summary then says `passed_partial`.
+
+Run it through the job runner so it has a deadline and a record:
+
+~~~powershell
+.\scripts\run-job.ps1 -RunId check-<id> -Ticket <id> -Minutes 15 -Command powershell `
+  -Arguments '-NoProfile -File scripts\check.ps1 -Path D:\SoftwareEng\VoidFoundry-ui'
+~~~
 ## Optional model use
 
 ### B.5 mock checks

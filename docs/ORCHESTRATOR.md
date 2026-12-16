@@ -49,7 +49,7 @@ Rules:
 
 Every builder job and test run goes through the runner and is tracked there, not in chat and not by polling.
 
-- Each job has a **run ID, status, log path, deadline and exit code**, recorded in `D:\SoftwareEng\VoidFoundryWorkspaces\runs\<run-id>.json` by the runner (`scripts/run-job.ps1`, ticket T-TOOL-1; until it exists, the orchestrator records these fields on the ticket by hand).
+- Each job has a **run ID, status, log path, deadline and exit code**, recorded in `D:\SoftwareEng\VoidFoundryWorkspaces\runs\<run-id>.json` by the runner, `scripts/run-job.ps1 -RunId <id> -Ticket <id> -Minutes <n> -Command <exe> [-Arguments <string>] [-StdinFile <path>] [-WorkingDirectory <path>] [-RunsDir <path>]`. Status is `running`, `passed`, `failed`, `timeout` or `launch_failed`; the record never contains environment values. The runner resolves `.cmd` and `.ps1` shims (such as `npm` and `codex`), kills the whole process tree at the deadline, refuses a RunId that already has a record (exit 125), and exits with the job's exit code (124 on timeout, 126 if the job could not be launched).
 - A job runs with a deadline. Wait for the job's own exit (a background process with a timeout), never an unbounded loop on a `.done` file. A `.done` file, a commit or an agent's summary is not proof of success or failure; the exit code and the rerun check are.
 - **On failure, timeout or budget limit:** stop that lane, mark the ticket `failed` or `blocked` with the reason, and report it. Do not relaunch. Unrelated work in the other lane continues.
 - Codex specifics: the brief starts with a worktree-authorization block; the run is visible in a Terminal tab; read only the `-o` report, never the raw log; never pass `--dangerously-bypass-approvals-and-sandbox`. Codex cannot run pytest or `git commit` in its sandbox on this machine, so the orchestrator runs its backend checks and commits.
@@ -62,7 +62,7 @@ An independent reviewer is used only for risky tickets: session execution, permi
 
 1. Builders run only the affected checks for their ticket.
 2. The orchestrator reruns the ticket's check on the exact tree before committing it.
-3. When a set of tickets forms a candidate, merge the lanes into a combined candidate and run the **full suite once** with the test runner (backend suite, Alembic single head, frontend tests and build). A green run must be for the exact commit to be merged; any later change invalidates it.
+3. When a set of tickets forms a candidate, merge the lanes into a combined candidate and run the **full suite once** with the test runner (backend suite, Alembic single head, frontend tests and build). The one command is `scripts/check.ps1 -Path <worktree>`, started through `scripts/run-job.ps1`; it prints the tree fingerprint and writes one summary file next to the run records (see [Verification](TESTING.md)). A green run must be for the exact commit to be merged; any later change invalidates it.
 4. Report: candidate commit, diff summary, exact checks and outcomes, anything unverified.
 5. **Merge into `main` and push only with the human's explicit yes**, each time. Then fast-forward the lane branches to `main`.
 
