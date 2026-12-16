@@ -1,6 +1,6 @@
 # Milestone C — Agent runtime and parallel task execution
 
-Status: `[~]` Runtime core and trusted local mode done. Done (2026-12-15): C1, C2, C3, C5, C8, C9, C10, C11, C18, C19, C20, C21, C23, C24, C25. Real Claude Code run passed in local mode; Codex starts in local mode but its turns fail on the model set in the operator's Codex configuration (rejected for ChatGPT sign-in). C20–C25 and the token telemetry are committed on `c-local` (`d2c86f9`); C18–C19, C10, C2 and C25 work is on `c-local`, uncommitted. Open: C6, C7, C22 (real-run evidence), C12–C17; isolated mode (C4) only when a project needs it. Token benchmark: [BENCHMARKS.md](../BENCHMARKS.md). [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md](../AGENT_RUNTIME.md). Architecture: [PLATFORM_WORKFLOWS.md §8–9](../PLATFORM_WORKFLOWS.md).
+Status: `[~]` Runtime core and trusted local mode done. Done (2026-12-15): C1, C2, C3, C5, C8, C9, C10, C11, C18, C19, C20, C21, C23, C24, C25. Real Claude Code run passed in local mode; Codex starts in local mode but its turns fail on the model set in the operator's Codex configuration (rejected for ChatGPT sign-in). C20–C25 and the token telemetry are committed on `c-local` (`d2c86f9`); C18–C19, C10, C2 and C25 work is on `c-local`, uncommitted. C15 passed synthetic replay on 2026-12-16. Open: C6, C7, C22 (real-run evidence), C12–C14, C16–C17; isolated mode (C4) only when a project needs it. Token benchmark: [BENCHMARKS.md](../BENCHMARKS.md). [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md](../AGENT_RUNTIME.md). Architecture: [PLATFORM_WORKFLOWS.md §8–9](../PLATFORM_WORKFLOWS.md).
 
 > Revised 2026-12-15 (later): the default is now **trusted local mode**: agents run directly on Windows in Git worktrees, one branch per agent, using the operator's own Claude Code and Codex setup including MCP servers. The `vf-worker` isolation is kept as an **optional isolated mode** (C4), not a prerequisite. See [AGENT_RUNTIME.md §2](../AGENT_RUNTIME.md#2-architecture-and-execution-modes) and [DECISIONS.md](../DECISIONS.md).
 
@@ -57,7 +57,7 @@ Additional agents and local models (after C0–C11 are verified with Claude Code
 
 | Status | ID | Requirement |
 |---|---|---|
-| `[ ]` | C15 | Generic ACP adapter (`adapters/acp.py`): sessions, prompts with images, streamed updates, tool calls, edits, plans, permission requests, cancellation mapped to normalized events; fixture tests |
+| `[x]` mock | C15 | Generic ACP v1 adapter (`adapters/acp.py`) maps sessions, text and image prompts, streamed updates, tools, edits, plans, permissions, usage, and cancellation to existing events. The requested ACP, Claude, and Codex replay suites passed (79 tests). Real agent verification and activation remain with C16. |
 | `[ ]` | C16 | Operator-owned agent registry (`backend/worker_agents.json`): adapter, command (Windows executable in local mode, pinned package in isolated mode), models, verified features, egress (isolated mode), enabled flag; new entries disabled; add/enable procedure with adapter tests and one approved smoke |
 | `[ ]` | C17 | Local model servers: operator-registered loopback endpoints, used directly in local mode and through the egress proxy in isolated mode; project restriction to local-only agents; one local agent demonstrated end to end on a synthetic project |
 

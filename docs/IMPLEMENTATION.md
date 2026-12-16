@@ -2,6 +2,20 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · C15 ACP adapter on `c15-acp`
+
+`backend/app/adapters/acp.py` implements ACP v1 over the shared worker JSONL transport. It creates and resumes sessions via the advertised `session/resume` or `session/load` capability. It sends text and capability-gated images and maps streamed text and thoughts, tool activity, edit diffs, plans, and reported token counts to existing events. Cancellation sends `session/cancel`, replies to pending approvals with the ACP cancellation outcome, and ends the process through the worker. Unknown messages retain a fixed category and omit provider strings and payloads. [ACP v1 session setup](https://agentclientprotocol.com/protocol/v1/session-setup), [ACP v1 prompt turns](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+
+The adapter uses operator-supplied argv, version, and mode IDs. It requires a reported mode within the ceiling before sending a prompt and fails on unsolicited mode changes. ACP approval requests go through `SessionContext.decide` and grants are one-time. The adapter declines pushes, unbound operations, and permissions outside the selected mode. Full access stays disabled because ACP cannot enforce push approval in a bypass mode. Client-side filesystem and terminal capabilities stay disabled. [`session/request_permission` and tool updates](https://agentclientprotocol.com/protocol/v1/tool-calls)
+
+The C16 registry and launcher allowlists still control activation. Agent-specific launch flags, sandbox and approval enforcement, real sessions, and optional worker operation require verification against a pinned agent before activation. The adapter checks a requested model against the agent's reported configuration, so model selection remains a launch or agent configuration concern. `sessions.py` and `events.py` needed no changes.
+
+**Verification.** `pytest backend/tests/test_acp.py backend/tests/test_adapters.py -q -p no:cacheprovider` passed all 79 tests with `VF_MODEL_CALL_BUDGET=0` and temp files under `VoidFoundryWorkspaces`. The fake ACP process replayed synthetic frames and covered both approval outcomes, push denial, invalid frames, mismatched permission IDs, cancellation, an image round trip, and enforcement of the mode ceiling. Git's object check passed and reported dangling objects. No real agent or model was started.
+
+All 13 frontend tests, the production build, and Alembic's schema check on a fresh disposable database passed. Vite reported ignored React Query `use client` directives. The startup diagnostic was skipped because it probes installed providers.
+
+Backend regression with the zero model-call budget enforced passed 386 tests and skipped 15 opt-in worker escape checks. The initial broader run was stopped after identifying nonzero budget overrides in legacy fake-provider fixtures. The completed run used `--ignore=backend/tests/test_execution.py --ignore=backend/tests/test_orchestration.py` to exclude those fixtures.
+
 ## December 15, 2026 · C2 task mode, C10 merge target, C25 assets (mock only, branch `c-local`)
 
 No model was called (`VF_MODEL_CALL_BUDGET=0`); synthetic repositories only. Uncommitted. No schema change (contracts are stored as JSON; older contracts default to Ask).
