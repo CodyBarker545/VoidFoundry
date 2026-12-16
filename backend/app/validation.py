@@ -91,6 +91,7 @@ class FlakeSignature(Strict):
 
 
 class ValidationProfile(Strict):
+    name: str = Field(default="default", pattern=NAME, exclude_if=lambda value: value == "default")
     checks: tuple[Check, ...] = Field(min_length=1, max_length=16)
     flakes: tuple[FlakeSignature, ...] = Field(default=(), max_length=64)
 

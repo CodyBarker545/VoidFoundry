@@ -185,7 +185,7 @@ def router(engine):
         except (SessionError, GitError, ValueError, PermissionError) as exc:
             fail(exc)
         # Milestone D: post-integration validation of the merge commit, in the background.
-        request.app.state.integrations.validate_later(result.get("integration_id"), spec)
+        request.app.state.integrations.validate_later(result.get("integration_id"), request.app.state.active[project_id])
         return result
 
     @api.post("/sessions/{session_id}/discard")
@@ -204,11 +204,14 @@ def router(engine):
                 raise HTTPException(404)
             body = PlanBody.model_validate(s.scalar(select(db.PlanVersion.body).filter_by(
                 plan_id=run.plan_id, version=run.plan_version)))
-            selected = set(run.selection["tasks"])
+            retained = run.selection.get("retained_executions", {})
+            selected = set(run.selection["tasks"]) | retained.keys()
             deps = {t.key: [d for d in t.dependencies if d in selected] for t in body.tasks if t.key in selected}
             rows = s.scalars(select(db.TaskExecution).filter_by(run_id=run_id)
                              .order_by(db.TaskExecution.attempt)).all()
-            latest = {r.task_key: r for r in rows}
+            kept = s.scalars(select(db.TaskExecution).where(db.TaskExecution.project_id == project_id,
+                             db.TaskExecution.id.in_(retained.values()))).all() if retained else []
+            latest = {r.task_key: r for r in (*kept, *rows)}
             sids = []
             for key in TopologicalSorter(deps).static_order():
                 ex = latest.get(key)
@@ -224,7 +227,7 @@ def router(engine):
                 confirm=data.confirm, spec=spec, profiles=request.app.state.profiles, run_id=run_id)
         except (SessionError, GitError, ValueError, PermissionError) as exc:
             fail(exc)
-        request.app.state.integrations.validate_later(result.get("integration_id"), spec)
+        request.app.state.integrations.validate_later(result.get("integration_id"), request.app.state.active[project_id])
         return result
 
     return api

@@ -66,6 +66,7 @@ def view(row, operation=None):
     branch = (row.workspace or {}).get("branch") if row.state == "active" or row.outcome in KEPT else None
     return dict(id=row.id, provider=row.provider, model=row.model, effort=row.effort, mode=row.mode,
                 state=row.state, outcome=row.outcome, branch=branch, turns=row.turns, error=row.error,
+                tool_calls=row.tool_calls, denials=row.denials,
                 running=operation is not None and operation.initial_turns is not None,
                 interruptible=operation is not None and operation.interruptible(row.turns),
                 telemetry=normalize(row.provider, row.usage), created_at=row.created_at, ended_at=row.ended_at)

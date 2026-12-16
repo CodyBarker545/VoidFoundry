@@ -246,7 +246,7 @@ def test_protected_paths_need_a_cross_provider_review(review_rig):
 
 def test_review_off_keeps_validation_only(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)]], [[reply(finding())]],
-                       review=projects.ReviewPolicy(mode="off"))
+                       review=projects.ReviewPolicy(mode="off", opt_out_reason="Synthetic validation-only test"))
     assert r["out"]["validation"] == dict(status="passed", attempts=1, rounds=0)
     assert not rows(review_rig.engine, db.ReviewRun) and not review_rig.seen.reviews
 
@@ -259,7 +259,7 @@ def test_failing_validation_is_not_reviewed(review_rig):
 
 # ---------------------------------------------------------------- units
 
-def test_review_policy_enters_the_policy_hash_only_when_set(review_rig):
+def test_effective_review_policy_enters_the_policy_hash(review_rig):
     plain = review_rig.make_spec(review=None)
     assert "review" not in plain.validation.model_dump(mode="json")
     legacy = ex.digest(dict(permissions=plain.permissions.model_dump(mode="json"),
@@ -267,10 +267,36 @@ def test_review_policy_enters_the_policy_hash_only_when_set(review_rig):
                                        if ex.RUNTIME_DEFAULTS.get(k, object()) != val},
                             validation=dict(profile=plain.validation.profile.model_dump(mode="json"),
                                             correction=plain.validation.correction.model_dump(mode="json"))))
-    assert ex.policy_hash(plain) == legacy
+    assert ex.policy_hash(plain) != legacy
     on = review_rig.make_spec()
-    off = review_rig.make_spec(review=projects.ReviewPolicy(mode="off"))
+    off = review_rig.make_spec(review=projects.ReviewPolicy(mode="off", opt_out_reason="Synthetic test"))
     assert len({ex.policy_hash(plain), ex.policy_hash(on), ex.policy_hash(off)}) == 3
+
+
+def test_platform_cross_provider_defaults_and_opt_out():
+    effective = projects.ReviewPolicy().effective()
+    for path in ("backend/migrations/revisions/a.py", "src/auth/tokens.py", "pkg/AGENTS.md",
+                 "package-lock.json", ".github/workflows/ci.yml", "pkg/Makefile"):
+        assert rv.needs_cross_provider(effective, [path], 1)
+    assert rv.needs_cross_provider(effective, ["src/main.py"], 501)
+    assert not rv.needs_cross_provider(effective, ["src/main.py"], 500)
+    tighter = projects.ReviewPolicy(require_cross_provider=("src/**",), cross_provider_lines=100).effective()
+    assert rv.needs_cross_provider(tighter, ["src/main.py"], 1)
+    assert rv.needs_cross_provider(tighter, ["docs/notes.md"], 101)
+    assert rv.needs_cross_provider(tighter, ["AGENTS.md"], 1)
+    with pytest.raises(ValueError):
+        projects.ReviewPolicy(mode="off", opt_out_reason="  ")
+    waived = projects.ReviewPolicy(opt_out_reason="Second provider unavailable for this synthetic project").effective()
+    assert not rv.needs_cross_provider(waived, ["AGENTS.md"], 1000)
+
+
+def test_default_large_patch_is_held_without_another_provider(review_rig):
+    large = ADDED + "\n# synthetic change\n" * 510
+    result = review_rig.run([[edit("src/calc.py", large)]], providers=("mock",), review=None)
+    out = result["out"]
+    assert out["status"] == "blocked"
+    assert "another provider" in out["validation"]["escalation"]["reason"]
+    assert not review_rig.seen.reviews
 
 
 @pytest.mark.parametrize("text", [

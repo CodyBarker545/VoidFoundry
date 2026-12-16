@@ -6,7 +6,7 @@ After a local task session's turn completes, and only when the project has a val
   2. validation.validate runs the operator's checks on a fresh checkout of that commit (never the
      agent's worktree) and classifies failures against the base revision; integrity.review and
      count_floor look for weakened tests;
-  3. review (when the validation section sets `review: on`): once validation, integrity and the
+  3. review (when the effective review policy requires it): once validation, integrity and the
      exit gate are clean, review.run reviews the commit in a separate read-only session, on a
      different provider when one is available. Blocking findings join the attempt as open items;
      a review that fails closed escalates (trigger `review`), and so does a blocking finding
@@ -26,7 +26,7 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from . import correction, integrity, review, validation
+from . import baselines, correction, integrity, review, validation
 from . import database as db
 from .scope import writable
 from .execution import Cancelled, Failed
@@ -65,7 +65,7 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
     history: list[correction.Attempt] = []
     corrected: tuple[str, ...] = ()
     denials = 0
-    policy = setup.review if setup.review is not None and setup.review.mode == "on" else None
+    policy = setup.review_policy()
     reviews = 0
     implementer = manager.row(sid)
     while True:
@@ -74,6 +74,7 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
         number = len(history) + 1
         point = manager.checkpoint(sid)
         report = validation.validate(root, point["revision"], setup.profile, base_revision=point["base_revision"])
+        regression = baselines.assess(executor.engine, contract.project_id, report)
         findings = integrity.review(root, point["base_revision"], point["revision"], listed=set(listed))
         findings += integrity.count_floor(_base_count(root, point["base_revision"], setup.profile),
                                           report.test_count())
@@ -83,9 +84,12 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
             passed=report.passed and not findings and not point["violations"], checks=_checks(report),
             failures=[dict(f.model_dump(), signature=f.signature) for f in report.failures],
             integrity=findings, gate=point["violations"][:50], patch_lines=point["patch_lines"],
+            regression=regression.model_dump(mode="json") if regression else None,
             seconds=round(report.seconds)))
         reviewed = None
-        if policy is not None and not report.failures and not findings and not point["violations"]:
+        needs_review = policy.mode == "on" and (setup.review is not None or
+            review.needs_cross_provider(policy, point["paths"], point["patch_lines"]))
+        if needs_review and report.passed and not findings and not point["violations"]:
             reviewed = review.run(manager, spec, contract, policy=policy, task_sid=sid,
                                   branch=manager.live[sid].ctx.ref.branch, revision=point["revision"],
                                   base=point["base_revision"], implementer=implementer.provider,
@@ -122,6 +126,10 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
                             integrity=len(findings), seconds=report.seconds))
         extra = dict(review=_summary(reviewed, reviews)) if reviewed is not None else {}
         if decision.action == "pass":
+            if regression and regression.findings:
+                return _escalate(executor, execution_id, sid, history, correction.Decision(
+                    action="escalate", trigger="regression", reason="Measured regressions need operator approval",
+                    rounds_used=number - 1), **extra)
             return dict(status="passed", attempts=number, rounds=decision.rounds_used, **extra)
         if decision.action == "escalate":
             return _escalate(executor, execution_id, sid, history, decision, **extra)

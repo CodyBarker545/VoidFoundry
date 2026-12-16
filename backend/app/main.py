@@ -19,7 +19,7 @@ from .sessions import SessionManager
 from .worker import WslWorker
 from .worker_agents import load_registry
 from .local import LocalWorker
-from . import branches, integration
+from . import baselines, branches, candidates, integration, readiness, validation_requirements
 from .profiles import profiles
 from . import intelligence, onboarding
 from .registry import seed_profiles
@@ -66,6 +66,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
         with Session(engine) as s:
             ids = {p.path: p.id for p in s.scalars(select(db.Project))}
             app.state.active = {ids[str(p.root)]: p for p in app.state.projects}
+            validation_requirements.load_approved(s, app.state.active)
         app.state.review_lock = threading.Lock()
         with Session(engine) as s, s.begin():
             seed_profiles(s, app.state.profiles)
@@ -91,7 +92,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
         local.roots.update({pid: spec.root for pid, spec in app.state.active.items()})
         app.state.sessions = SessionManager(engine, worker or WslWorker(),
                                             factories if adapters is None else adapters, app.state.budget,
-                                            local=local, runtime_agents=runtime_agents)
+                                            local=local, runtime_agents=runtime_agents, projects=app.state.active)
         app.state.integrations = integration.Integrations(engine, app.state.sessions)
         app.state.executor = Executor(engine, app, sessions=None if restricted_mode else app.state.sessions)
         app.state.executor.recover()
@@ -113,6 +114,10 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
     api.include_router(tasks.router(engine))
     api.include_router(branches.router(engine))
     api.include_router(integration.router(engine))
+    api.include_router(readiness.router(engine))
+    api.include_router(validation_requirements.router(engine))
+    api.include_router(baselines.router(engine))
+    api.include_router(candidates.router(engine))
     api.include_router(__import__("backend.app.workbench", fromlist=("router",)).router(engine))
 
     @api.get("/api/health")

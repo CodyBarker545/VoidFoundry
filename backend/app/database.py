@@ -257,6 +257,14 @@ class Lease(Base):
 
 
 
+class ValidationBaseline(Base):
+    __tablename__ = "validation_baselines"
+    project_id = col(ForeignKey("projects.id"), nullable=False, index=True)
+    revision = col(String, nullable=False)
+    profile = col(String, nullable=False)
+    checks = col(JSON, nullable=False)
+
+
 class ValidationRun(Base):
     """Platform validation of one attempt of a task branch (Milestone D), or post-integration
     validation of a merge commit (integration_id set, execution_id null; session_id null for a
@@ -276,6 +284,7 @@ class ValidationRun(Base):
     integrity = col(JSON, nullable=False)       # integrity.review and count_floor findings
     gate = col(JSON, nullable=False)            # exit-gate violations of this attempt
     patch_lines = col(Integer, nullable=False)
+    regression = col(JSON)
     seconds = col(Integer, nullable=False)
     __table_args__ = (UniqueConstraint("execution_id", "attempt"),)
 
@@ -376,6 +385,31 @@ class Integration(Base):
     reverted_by = col(String)                           # the operator, or "platform" (revert_on_failure)
     reverted_at = col(DateTime)
     validated_at = col(DateTime)
+
+
+class ValidationRequirement(Base):
+    __tablename__ = "validation_requirements"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    key = col(String, nullable=False)
+    label = col(String, nullable=False)
+    kind = col(String, nullable=False)
+    state = col(String, nullable=False)
+    check = col(JSON)
+    decided_by = col(String)
+    decided_at = col(DateTime)
+    __table_args__ = (UniqueConstraint("project_id", "key"),)
+
+
+class Activation(Base):
+    """A human decision to turn a project on at one level (Milestone G). It records the decision
+    and the hash of the settings it was taken against; it never changes a switch."""
+    __tablename__ = "activations"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    level = col(Integer, nullable=False)
+    settings_hash = col(String, nullable=False)
+    approved_by = col(String, nullable=False)
+    note = col(Text)
+    __table_args__ = (Index("ix_activations_project_level", "project_id", "level"),)
 
 
 class AgentSession(Base):

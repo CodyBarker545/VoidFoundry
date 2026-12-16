@@ -43,7 +43,7 @@ Action = Literal["pass", "correct", "escalate"]
 Trigger = Literal["rounds_exhausted", "repeated_failure", "ineffective_correction", "oscillation",
                   "scope_expansion", "denied_requests", "test_weakening", "environment", "gate",
                   "limits",  # limits: the task's turn, time or model-call limit stopped a round
-                  "review"]  # review: the independent review failed closed or needs a human
+                  "review", "regression"]  # review or measured regression needs a human
 
 
 class CorrectionPolicy(Strict):

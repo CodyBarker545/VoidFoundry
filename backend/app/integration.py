@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from . import database as db
 from . import local as localmode
-from . import validation
+from . import baselines, validation
 from .gitsafe import GitError, git
 
 State = Literal["merged", "validated", "validation_failed", "reverted", "revert_failed"]
@@ -87,6 +87,7 @@ class ValidationRunOut(Out):
     checks: list[CheckOut]
     failures: list[FailureOut]
     created_at: datetime
+    regression: baselines.Regression | None
 
 
 class ValidationOut(Out):
@@ -144,7 +145,7 @@ def view(s, row: db.Integration, spec=None) -> IntegrationOut:
             required=setup is not None, revert_on_failure=bool(setup and setup.revert_on_failure),
             runs=[ValidationRunOut(
                 id=r.id, attempt=r.attempt, passed=r.passed, revision=r.revision, base_revision=r.base_revision,
-                seconds=r.seconds, created_at=r.created_at,
+                seconds=r.seconds, created_at=r.created_at, regression=r.regression,
                 checks=[CheckOut(name=c["name"], kind=c["kind"], exit_code=c["exit_code"], total=c["total"],
                                  timed_out=c["timed_out"], missing=c["missing"],
                                  evidence=c["output"][-2000:] if c["exit_code"] != 0 else None) for c in r.checks],
@@ -228,18 +229,21 @@ class Integrations:
             self._event(sid, code="post_integration_validation", state="validation_failed", reason="validation_error")
             return self._after_failure(iid, project_id, root, setup)
         from .validation_loop import _checks  # lazy: validation_loop imports the session manager
+        regression = baselines.assess(self.engine, project_id, report)
+        passed = report.passed and not (regression and regression.findings)
         with Session(self.engine) as s, s.begin():
             s.add(db.ValidationRun(
                 execution_id=None, session_id=sid, integration_id=iid, attempt=attempt, revision=commit,
-                base_revision=before, profile=report.profile, passed=report.passed, checks=_checks(report),
+                base_revision=before, profile=report.profile, passed=passed, checks=_checks(report),
                 failures=[dict(f.model_dump(), signature=f.signature) for f in report.failures],
                 integrity=[], gate=[], patch_lines=_patch_lines(root, before, commit),
-                seconds=round(report.seconds)))
-        state = "validated" if report.passed else "validation_failed"
-        self._set(iid, ("merged",), state=state, reason=None if report.passed else "checks_failed",
+                seconds=round(report.seconds), regression=regression.model_dump(mode="json") if regression else None))
+        state = "validated" if passed else "validation_failed"
+        reason = ("regressions" if report.passed and not passed else "checks_failed") if not passed else None
+        self._set(iid, ("merged",), state=state, reason=reason,
                   validated_at=db.now())
         self._event(sid, code="post_integration_validation", state=state)
-        if report.passed:
+        if passed:
             return state
         return self._after_failure(iid, project_id, root, setup)
 
