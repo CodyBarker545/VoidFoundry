@@ -165,7 +165,7 @@ def drive(c, run_id, timeout=60):
     deadline = time.monotonic() + timeout
     while True:
         c.app.state.executor.tick()
-        settle(c)
+        settle(c, timeout=max(0.0, deadline - time.monotonic()))  # the caller's budget, not a fixed 20 s
         run = run_row(c.app.state.executor.engine, run_id)
         if run.state != "active":
             return run
