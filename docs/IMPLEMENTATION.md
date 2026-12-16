@@ -15,6 +15,10 @@ Projects without a profile, and isolated mode, are unchanged. A profile enters t
 
 **Verification.** `test_validation_loop.py`, 8 tests: passes first time; fixed in round 2 in the same session (2 turns, the request is the second prompt, the branch holds the fix); fails twice and escalates `ineffective_correction` with the merge refused until confirmed; 0 rounds escalates `rounds_exhausted`; test weakening during a correction escalates `test_weakening`; a missing tool escalates `environment` without a correction; no profile is unchanged; the policy hash binds the profile only when set. Frontend: a run-view test for an escalated task (16 Vitest tests pass), type check and build. Backend suite with `-n 4`: 553 passed, 15 skipped in 3 min 56 s. `alembic check` on a disposable database: no differences; `h540` downgrades and upgrades. No model ran (budget 0). Not verified: a real Claude Code or Codex correction round.
 
+## December 16, 2026 · C.5 Codex UI lane
+
+Added session filters, review findings, per-file diff sections and timeline markers. Diff content is rendered as text; backend limits and withholding remain authoritative. Mock fixtures cover finding fields, file diff variants and counts, timeline markers, filters and supported help commands. Review fixes keep non-file diff notices visible, label timeline events, handle missing findings and cover quoted paths and hunk counts. Frontend: 25 tests passed across 5 files; production build passed (1,725 modules). Full repository checks and real provider verification remain open.
+
 ## December 16, 2026 · C.5 workbench follow-up on c5-ui
 
 The existing Plan card opens a read-only task session timeline from the shared events feed. The workbench adds a committed branch diff against the session base alongside the existing review summary, and a bounded, deny-filtered Git tree for inserting text mentions. Both new routes require a local session ref owned by the project. They use gitsafe and omit protected paths. The diff withholds detected credential values.

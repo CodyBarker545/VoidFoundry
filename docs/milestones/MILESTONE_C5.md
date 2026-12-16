@@ -23,18 +23,18 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 |---|---|
 | `[x]` mock | Session creation per project with provider, model, effort and mode, within the operator ceiling. Main Chat opens the workbench picker. |
 | `[x]` mock | Streaming assistant text and collapsed reasoning summaries from the existing incremental events feed. |
-| `[~]` mock | Tool timeline displays reported call kind, output, exit code and inline file diffs. Shell, edit and diff rendering are covered by mocks. Full provider-specific event parity remains open. |
+| `[~]` mock | Tool timeline displays reported call kind, output, exit code and inline file diffs. Shell, edit and diff rendering are covered by mocks. 2026-12-16: session, usage, attachment and checkpoint markers and collapsed provider/CLI events covered by mock tests; full provider-specific event parity remains open. |
 | `[ ]` | Image input: paste, drag-and-drop and file picker; preview thumbnails; validation, metadata stripping and size limits ([AGENT_RUNTIME.md §9](../AGENT_RUNTIME.md#9-attachments)) |
 | `[~]` mock | Committed-file and folder mentions support autocomplete. Text attachments remain open. |
 | `[~]` mock | Interrupt the current turn. One turn per session is accepted at a time. Queued steering is later work. |
 | `[ ]` | Mode switch (Plan, Ask, Auto in sandbox); agent requests to change mode shown as approvals |
 | `[x]` mock | Inline Allow once, Allow for session and Deny controls use the runtime approval store. Future requests covered by a session grant are recorded by the runtime. |
 | `[x]` mock | Agent todo list rendered from `plan.updated`. |
-| `[~]` mock | Per-project session list and event replay after browser refresh. Backend restart resume, rename, archive and fork remain open. |
+| `[~]` mock | Per-project session list and event replay after browser refresh. 2026-12-16: state, provider and text filters covered by mock tests. Backend restart resume, rename, archive and fork remain open. |
 | `[ ]` | Checkpoints per turn and rewind (workspace and conversation) |
 | `[ ]` | Context meter and compaction |
-| `[~]` mock | The workbench supports /help, /diff, /cost and view-only /clear. Other commands remain open. |
-| `[~]` mock | The session diff panel shows committed branch changes and the existing review summary. Keep branch and Discard remain available. |
+| `[~]` mock | The workbench supports /help, /diff, /cost and view-only /clear. 2026-12-16: help lists these supported commands only; other commands remain open. |
+| `[~]` mock | 2026-12-16: the session diff panel shows review findings and text-only per-file committed diffs with counts, covered by mock fixtures. Keep branch and Discard remain available. |
 | `[ ]` | `/review`: a read-only review session over the current diff |
 | `[ ]` | Terminal panel for operator-allowed commands run by the platform in the workspace |
 | `[~]` mock | Open session tabs keep separate drafts and panels. Runtime tests verify independent turns on separate worktrees. |

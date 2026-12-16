@@ -14,7 +14,7 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
   const row = { id: "session", state: "active", outcome: null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
@@ -25,7 +25,7 @@ function fake(events: EventData[] = [], running = false) {
     const method = init?.method ?? "GET";
     const data = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ path: target, method, data });
-    if (target === base && method === "GET") return result({  sessions: [row, { ...row, id: "second", branch: "vf/second", model: "another" }], enabled: true,
+    if (target === base && method === "GET") return result({  sessions: [row, { ...row, id: "second", branch: "vf/second", model: "another", provider: "other", state: "ended" }], enabled: true,
       providers: [{ id: "mock", name: "Mock", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }] });
     if (target === base + "/second") return result({ ...row, id: "second" });
     if (target === base + "/second/events") return result({ events: [] });
@@ -35,8 +35,8 @@ function fake(events: EventData[] = [], running = false) {
       return result({ events: events.filter(e => e.sequence > after) });
     }
     if (target === path + "/tree") return result({ entries: [{ path: "src/test.py", folder: false }] });
-    if (target === path + "/review") return result({ findings: [] });
-    if (target === path + "/diff") return result({ diff: "+synthetic committed diff" });
+    if (target === path + "/review") return result({ ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true });
+    if (target === path + "/diff") return result({ diff: fixtures.patch ?? "+synthetic committed diff" });
     if (target === path + "/messages") {
       row.turns = 1;
       events.push(
@@ -135,7 +135,7 @@ test("open sessions preserve separate drafts and hidden-tab notifications are op
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   const first = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(first, { target: { value: "first draft" } });
-  fireEvent.click(await screen.findByRole("button", { name: /mock.*another/ }));
+  fireEvent.click(await screen.findByText("other \u00b7 another", { exact: true }));
   const second = await screen.findByRole("textbox", { name: "Message" });
   expect((second as HTMLTextAreaElement).value).toBe("");
   fireEvent.change(second, { target: { value: "second draft" } });
@@ -164,4 +164,110 @@ test("existing plan-card timeline reads task-session events without mutation con
   expect(fetchMock.mock.calls).toHaveLength(1);
   expect(fetchMock).toHaveBeenCalledWith("/api/projects/synthetic/sessions/task-session/events?after=0", expect.anything());
   expect(screen.queryByRole("button")).toBeNull();
+});
+
+
+test("shows session markers and filters sessions", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const kinds = ["session.started", "session.resumed", "session.ended", "context.usage", "attachment.added", "checkpoint.created", "provider.other", "session.cli", "unknown.future"];
+  fake(kinds.map((kind, index) => ({ sequence: index + 1, kind, data: kind === "context.usage" ? { compacted: true, tokens: 42 } : kind === "attachment.added" ? { name: "fixture.png" } : kind === "checkpoint.created" ? { id: "cp1" } : kind === "provider.other" ? { text: "provider payload" } : {} })));
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Context compacted ? tokens: 42");
+  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added ? name: fixture.png", "Checkpoint created ? id: cp1", "provider.other", "session.cli"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
+  expect(screen.queryByText("unknown.future")).toBeNull();
+  fireEvent.click(screen.getByText("provider.other"));
+  expect(screen.getByText(/provider payload/)).toBeTruthy();
+  expect(screen.getByText("provider.other").parentElement?.hasAttribute("open")).toBe(true);
+  fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "another" } });
+  expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
+  expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Filter state"), { target: { value: "ended" } });
+  fireEvent.change(screen.getByLabelText("Filter provider"), { target: { value: "other" } });
+  expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
+});
+
+
+test("review findings and per-file patches handle varied fields and file changes", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const patch = [
+    "diff --git a/one b/one\n--- a/one\n+++ b/one\n@@ -1 +1,2 @@\n-old\n+new\n+more",
+    "diff --git a/old b/renamed\nsimilarity index 100%\nrename from old\nrename to renamed",
+    "diff --git a/image b/image\nBinary files a/image and b/image differ",
+    "diff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+created",
+    "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed"
+  ].join("\n");
+  fake([], false, { patch, findings: [
+    { severity: "high", path: "one", line: 12, message: "problem", evidence: "proof" },
+    { severity: "low", path: "new", message: "minimal" },
+    { severity: "medium", path: "gone", future: { value: true } }
+  ] });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  const panel = await screen.findByRole("region", { name: "Session diff" });
+  await within(panel).findByText("proof");
+  for (const value of ["high", "low", "medium", "problem", "minimal"]) expect(within(panel).getByText(value)).toBeTruthy();
+  expect(panel.textContent).toContain("one:12");
+  for (const value of ["one +2 -1", "renamed +0 -0", "image +0 -0", "new +1 -0", "gone +0 -1"]) expect(within(panel).getByText(value)).toBeTruthy();
+  expect(panel.textContent).toContain("Binary files a/image and b/image differ");
+});
+
+test("session filters work independently and together", async () => {
+  fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("other \u00b7 another", { exact: true });
+  const state = screen.getByLabelText("Filter state");
+  const provider = screen.getByLabelText("Filter provider");
+  const search = screen.getByLabelText("Search sessions");
+  fireEvent.change(state, { target: { value: "ended" } });
+  expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
+  fireEvent.change(state, { target: { value: "" } });
+  fireEvent.change(provider, { target: { value: "mock" } });
+  expect(screen.queryByText("other \u00b7 another", { exact: true })).toBeNull();
+  fireEvent.change(provider, { target: { value: "" } });
+  fireEvent.change(search, { target: { value: "another" } });
+  expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
+  fireEvent.change(state, { target: { value: "ended" } });
+  fireEvent.change(provider, { target: { value: "other" } });
+  expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
+  fireEvent.change(provider, { target: { value: "mock" } });
+  expect(screen.queryByText("other \u00b7 another", { exact: true })).toBeNull();
+});
+
+test("timeline handles uncompacted usage and collapses CLI events", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "context.usage", data: {} }, { sequence: 2, kind: "session.cli", data: {} }, { sequence: 3, kind: "unknown.future", data: {} }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Context usage");
+  expect(screen.getByText("session.cli").parentElement?.hasAttribute("open")).toBe(false);
+});
+
+test("help lists the supported commands only", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const composer = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(composer, { target: { value: "/help" } });
+  fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
+  const help = screen.getByText(/Ctrl\+Enter sends/).textContent ?? "";
+  expect(help.match(/\/[a-z]+/g)).toEqual(["/help", "/diff", "/cost", "/clear"]);
+});
+
+
+test("withheld and truncated patches remain visible, and missing findings are safe", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([], false, { patch: "[Diff withheld because it contains a credential]", missingFindings: true });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  expect((await screen.findByText("[Diff withheld because it contains a credential]")).closest("details")).toBeNull();
+  expect(screen.getByText("0 review findings")).toBeTruthy();
+});
+
+test("truncated patches preserve file names and hunk counts", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([], false, { patch: 'Preamble\ndiff --git "a/x y.txt" "b/x y.txt"\n--- "a/x y.txt"\n+++ "b/x y.txt"\n@@ -1 +1 @@\n--old\n++new\n\\ No newline at end of file\n[Diff truncated]' });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  expect(await screen.findByText("x y.txt +1 -1")).toBeTruthy();
+  expect(screen.getByText("[Diff truncated]").closest("details")).toBeNull();
+  expect(screen.getByText("Preamble")).toBeTruthy();
 });
