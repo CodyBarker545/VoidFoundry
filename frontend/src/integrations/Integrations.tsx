@@ -11,7 +11,7 @@ export type Integration = {
   merge_commit: string; patch_sha256: string | null; approval_id: string | null;
   members: { session_id: string; branch: string; revision: string; patch_sha256: string | null; approval_id: string | null }[];
   revert_commit: string | null; reverted_by: string | null; reverted_at: string | null; validated_at: string | null;
-  can_revert: boolean;
+  can_revert: boolean; revert_reason?: string | null;
   validation: { required: boolean; revert_on_failure: boolean; runs: ValidationRun[] };
   created_at: string; updated_at: string };
 
@@ -108,6 +108,7 @@ export function IntegrationDetail({ base, id, pollMs, maxPolls }: { base: string
     {(i.revert_commit || i.reverted_at) && <p>Reverted{i.reverted_by ? ` by ${i.reverted_by}` : ""}
       {i.revert_commit ? <> as <code>{short(i.revert_commit)}</code></> : null}
       {i.reverted_at ? <> at <time dateTime={i.reverted_at}>{i.reverted_at}</time></> : null}.</p>}
+    {i.revert_reason && <p className="error">Last revert refused: {revertMessages[i.revert_reason] ?? i.revert_reason.replaceAll("_", " ")}</p>}
     {i.members.length > 0 && <><h5>Members</h5><ul aria-label="Integration members">{i.members.map(m =>
       <li key={m.session_id + m.revision}><code>{m.branch}</code> · revision <code>{short(m.revision)}</code>
         {m.patch_sha256 ? <> · patch <code>{short(m.patch_sha256)}</code></> : null}</li>)}</ul></>}

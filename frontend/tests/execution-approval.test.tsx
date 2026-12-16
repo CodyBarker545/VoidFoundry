@@ -154,3 +154,50 @@ it("keeps a review during refresh and ignores a late response from a previous UR
   await act(async () => finish(response({ ...makeReview(), outcome: "obsolete" })));
   expect(screen.getByText("second")).toBeTruthy();
 });
+
+const recordFailed = { detail: { code: "integration_record_failed", detail: "main moved to abc1234; no record saved" } };
+
+it("a merge whose integration record was not saved is an operator-action alert and refreshes", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async url =>
+    String(url).endsWith("/review") ? response({ ...makeReview(), approval: null }) : response(recordFailed, 409));
+  const onDone = vi.fn();
+  render(<BranchActions base="/project" sessionId="s" branch="vf/s" findings={[]} targets={{ current: "main", branches: ["main"] }} onDone={onDone} />);
+  await screen.findByText("Approval: Not required");
+  fireEvent.click(screen.getByText("Merge into main"));
+  const alert = await screen.findByRole("alert");
+  expect(alert.querySelector("strong")?.textContent).toBe("Operator action needed.");
+  expect(alert.textContent).toContain("main moved to abc1234; no record saved");
+  await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
+});
+
+it("an integrate whose integration record was not saved is an operator-action alert and refetches the run", async () => {
+  const review = makeReview(); review.approval!.state = "approved"; review.approval!.approved = true;
+  const entries = ["one", "two"].map(id => ({ task_key: id, session: { id, outcome: "proposed", live: false, branch: "vf/" + id } }));
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async url => {
+    switch (String(url).split("/").at(-1)) {
+      case "run": return response({ id: "run", mode: "local", state: "completed", entries });
+      case "branches": return response({ current: "main", branches: ["main"] });
+      case "review": return response(structuredClone(review));
+      case "integrate": return response(recordFailed, 409);
+      default: throw new Error("Unexpected request");
+    }
+  });
+  const onChange = vi.fn();
+  render(<QueryClientProvider client={new QueryClient()}><RunPanel projectId="p" runId="run" onChange={onChange} /></QueryClientProvider>);
+  const integrate = await screen.findByText("Build integration branch") as HTMLButtonElement;
+  await waitFor(() => expect(integrate.disabled).toBe(false));
+  const runReads = () => fetcher.mock.calls.filter(([url]) => String(url).endsWith("/run")).length;
+  const before = runReads();
+  fireEvent.click(integrate);
+  const alert = await screen.findByRole("alert");
+  expect(alert.querySelector("strong")?.textContent).toBe("Operator action needed.");
+  expect(alert.textContent).toContain("no record saved");
+  await waitFor(() => expect(runReads()).toBeGreaterThan(before));
+  expect(onChange).toHaveBeenCalled();
+});
+
+it("conflictMessage (used by the Workbench merge via ApprovalError) carries the integration_record_failed detail", () => {
+  const text = conflictMessage(recordFailed);
+  expect(text.startsWith("Operator action needed.")).toBe(true);
+  expect(text).toContain("main moved to abc1234; no record saved");
+});

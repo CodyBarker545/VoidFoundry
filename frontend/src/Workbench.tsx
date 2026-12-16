@@ -1,6 +1,6 @@
 import { EscalationPanel } from "./escalation/EscalationPanel";
 import { IntegrationLink } from "./integrations/Integrations";
-import { ApprovalError, ChangeApproval, type MergeResult, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
+import { ApprovalError, ChangeApproval, type MergeResult, OPERATOR_PREFIX, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import "./workbench.css";
@@ -61,7 +61,7 @@ function DiffApproval({ url, refreshVersion, refreshSession }: { url: string; re
       onResolved={() => { void approval.refresh(); refreshSession(); }} />}
     {reason && <p>{reason}</p>}
     {approval.error && <p role="alert">{approval.error}</p>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert">{error.startsWith(OPERATOR_PREFIX) ? <><strong>{OPERATOR_PREFIX}</strong>{error.slice(OPERATOR_PREFIX.length)}</> : error}</p>}
     {findingsFor === binding
       ? <button disabled={disabled} onClick={() => void merge(true)}>Merge anyway</button>
       : <button disabled={disabled} onClick={() => void merge(false)}>Merge</button>}

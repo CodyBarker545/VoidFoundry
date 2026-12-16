@@ -215,3 +215,10 @@ test("a 409 with a plain string detail shows that string", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Revert this merge" }));
   expect((await screen.findByRole("alert")).textContent).toContain("an agent execution is running");
 });
+
+test("revert_reason shows the last refusal with the mapped message and keeps the Revert button", async () => {
+  route(() => ({ body: integ({ state: "validation_failed", reason: "tests failed", revert_reason: "conflict", can_revert: true }) }));
+  render(<IntegrationDetail base={base} id="i1" />);
+  await screen.findByText(/Last revert refused: The revert conflicts with later changes/);
+  expect(screen.getByRole("button", { name: "Revert this merge" })).toBeTruthy();
+});

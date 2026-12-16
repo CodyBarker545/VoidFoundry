@@ -2,7 +2,7 @@ import { ValidationPanel, type Validation } from "./validation/ValidationPanel";
 import { ChangeValidation } from "./validation/RunValidation";
 import { runDetailQuery } from "./validation/runDetails";
 export { ValidationPanel, type Validation } from "./validation/ValidationPanel";
-import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, useChangeApproval } from "./workbench/approval";
+import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, OPERATOR_PREFIX, useChangeApproval } from "./workbench/approval";
 import { IntegrationLink, IntegrationsList } from "./integrations/Integrations";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -102,7 +102,8 @@ export function BranchActions({ base, sessionId, branch, findings, held = false,
   const [result, setResult] = useState<MergeResult | null>(null);
   async function act(fn: () => Promise<unknown>) {
     setBusy(true); setError("");
-    try { await fn(); onDone(); } catch (e) { setReceipt(null); setError((e as Error).message); void approval.refresh(); } finally { setBusy(false); }
+    try { await fn(); onDone(); } catch (e) { setReceipt(null); setError((e as Error).message); void approval.refresh();
+      if (isOperatorAction((e as Error).message)) onDone();  /* the merge did happen */ } finally { setBusy(false); }
   }
   // Held without gate findings: a validation escalation the operator must confirm.
   const blocked = findings.length > 0 || held;
@@ -136,10 +137,17 @@ export function BranchActions({ base, sessionId, branch, findings, held = false,
       ? <><small>{result.already ? "Already merged." : <>Merged as <code>{short(result.commit)}</code>.</>}</small>
         <IntegrationLink base={base} id={result.integration_id} /></>
       : <p className="error" role="alert">Merge stopped on conflicts, nothing was changed: {result.conflicts.join(", ")}</p>)}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <ErrorLine error={error} />}
   </div>;
 }
 
+const isOperatorAction = (message: string) => message.startsWith(OPERATOR_PREFIX);
+/** An error line; an operator-action refusal is shown prominently. */
+function ErrorLine({ error }: { error: string }) {
+  return isOperatorAction(error)
+    ? <p className="error" role="alert"><strong>{OPERATOR_PREFIX}</strong>{error.slice(OPERATOR_PREFIX.length)}</p>
+    : <p className="error" role="alert">{error}</p>;
+}
 const ACTIVE = ["queued", "running"];
 const tokens = (t?: Telemetry) => {
   if (!t) return "";
@@ -232,7 +240,7 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
   async function integrate() {
     setError(""); setIntegrated(null);
     try { setIntegrated(await branchCall<IntegrateResult>(`${base}/runs/${runId}/integrate`, { confirm: anyBlocked && confirmAll })); }
-    catch (e) { setError((e as Error).message); }
+    catch (e) { setError((e as Error).message); if (isOperatorAction((e as Error).message)) { void run.refetch(); onChange(); } }
   }
   return <div className="run-panel" aria-label="Run view">
     <div className="exec-bar">
@@ -241,7 +249,7 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
       {data.state === "active" && <button className="ghost" onClick={() => void cancel(`${base}/runs/${data.id}/cancel`)}>Cancel all</button>}
     </div>
     {data.detail && <small>{data.detail}</small>}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <ErrorLine error={error} />}
     <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a, validation: v }) => <li key={task_key}>
       <span className={"state " + (e?.state ?? "waiting")}>{e?.state ?? "waiting"}</span> <b>{task_key}</b>
       {e && <> · {e.provider}{e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}</>}

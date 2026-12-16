@@ -3,7 +3,8 @@
 export type ReviewFinding = { severity: string; path: string | null; line: number | null; rule: string | null; evidence: string | null };
 export type Review = { escalation?: import("../escalation/EscalationPanel").Escalation | null; outcome: string | null; findings?: ReviewFinding[]; reviews: { attempt: number; status: string; reason: string | null; provider: string; model: string | null; same_provider: boolean; revision: string | null; seconds: number | null; telemetry: unknown; findings: ReviewFinding[] }[] | null; approval: { required: boolean; state: string; stale: boolean | string[]; patch_sha256: string; revision: string; target: string; approved: boolean } | null };
 export type Conflict = { code: string; detail: unknown };
-const messages: Record<string, string> = { approval_missing: "Approval is required before merging.", approval_stale: "Approval is stale. Review the updated change and approve it again.", approval_revoked: "Approval was revoked. Approve the change again.", changed: "The change has changed. Refresh the review.", target: "The target branch is invalid or has changed.", state: "The session is not ready for this action.", findings: "Confirm the review findings first.", empty: "There are no changes to integrate.", dirty_target: "The target branch has uncommitted changes.", exists: "The integration branch already exists.", git: "Git refused the operation." };
+const messages: Record<string, string> = { approval_missing: "Approval is required before merging.", approval_stale: "Approval is stale. Review the updated change and approve it again.", approval_revoked: "Approval was revoked. Approve the change again.", changed: "The change has changed. Refresh the review.", target: "The target branch is invalid or has changed.", state: "The session is not ready for this action.", findings: "Confirm the review findings first.", empty: "There are no changes to integrate.", dirty_target: "The target branch has uncommitted changes.", exists: "The integration branch already exists.", git: "Git refused the operation.", integration_record_failed: "Operator action needed. The change was written to the repository, but no integration record was saved, so post-merge validation and Revert are unavailable here. Inspect the target branch in the repository." };
+export const OPERATOR_PREFIX = "Operator action needed.";
 function parseConflict(body: unknown) {
   const obj = (body && typeof body === "object" ? body : {}) as Partial<Conflict>;
   const nested = obj.detail && typeof obj.detail === "object" ? obj.detail as Partial<Conflict> : {};
@@ -14,7 +15,7 @@ function parseConflict(body: unknown) {
 export function conflictMessage(body: unknown): string {
   const { code, detail, fallback } = parseConflict(body);
   const suffix = detail == null ? "" : typeof detail === "string" ? detail : JSON.stringify(detail);
-  return (messages[code] || fallback) + (code === "approval_stale" && suffix ? " " + suffix : "");
+  return (messages[code] || fallback) + ((code === "approval_stale" || code === "integration_record_failed") && suffix ? " " + suffix : "");
 }
 export class ApprovalError extends Error {
   constructor(readonly status: number, readonly code: string, body: unknown) {
