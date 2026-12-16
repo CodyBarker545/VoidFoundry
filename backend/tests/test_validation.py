@@ -92,7 +92,8 @@ def test_passing_and_failing_revisions_are_classified(repo):
     assert details == {"tests/test_calc.py::test_add": "test_regression",
                        "tests/test_calc.py::test_add_zero": "new_test_failure"}
     assert not report.passed and len(report.for_agent) == 2
-    assert v.validate(root, base, profile, base_revision=base).passed
+    # The cached base run passed everything it collected.
+    assert all(r.ok for r in v.base_runs(root, base, profile, runner=lambda *_: pytest.fail("base not cached")))
     # The checkout is temporary and separate; nothing is left in the project.
     assert git(["worktree", "list", "--porcelain"], cwd=root).count("worktree ") == 1
     assert not list((v.VALIDATIONS).iterdir())

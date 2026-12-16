@@ -34,8 +34,10 @@ Execution core tests (`backend/tests/test_execution_core.py`, Milestone C0) cove
 
 The fixture refuses to run unless the pytest temp folder is inside `VoidFoundryWorkspaces`.
 
+**Speed (2026-12-16).** The suite runs in parallel with `pytest-xdist` (`-n 4` on the spinning `D:` drive, where 4 workers beat 8: 2 min 48 s against 3 min 17 s; `-n auto` on an SSD; each worker has its own temporary folders and its own copy of the schema). The full database schema is built once per worker and copied for each test (`schema_template` and `schema_copy` in `backend/tests/conftest.py`); test engines skip disk flushes and keep the rollback journal in memory. `pytest.ini` keeps temporary folders only for failed tests. Most remaining time is real Git and child processes writing small files: on a spinning disk (`D:` on the development machine) a `git add` plus `git commit` takes about 0.5 s, against about 0.1 s on an SSD, so the workspace drive dominates the run time.
+
 ~~~powershell
-.\.venv\Scripts\python.exe -m pytest backend/tests -q
+.\.venv\Scripts\python.exe -m pytest backend/tests -q -n 4
 .\.venv\Scripts\python.exe -m alembic check
 npm test --prefix frontend
 npm run build --prefix frontend
