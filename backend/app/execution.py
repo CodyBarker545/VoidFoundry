@@ -143,16 +143,61 @@ def policy_hash(spec) -> str:
     return digest(bound)
 
 
-def current_bindings(spec, profiles, body: PlanBody) -> dict:
-    """Binding each approval target must match to authorize execution right now."""
+def approved_assignment(spec, task, fingerprint, approvals) -> dict | None:
+    """The operator's provider/model choice from the latest approval of this exact task content.
+    It only counts while the provider is still permitted and no catalog binding fixes the role,
+    so an assignment can never widen permissions or override a binding."""
+    rows = [(a.created_at, i, a) for i, a in enumerate(approvals)
+            if a.target == task.key and a.fingerprint == fingerprint]
+    if not rows:
+        return None
+    chosen = ((max(rows, key=lambda r: r[:2])[2].binding) or {}).get("assignment")
+    if (not isinstance(chosen, dict) or chosen.get("provider") not in spec.permissions.providers
+            or task.role in spec.execution.agent_bindings):
+        return None
+    return dict(provider=chosen["provider"], model=chosen.get("model"))
+
+
+def current_bindings(spec, profiles, body: PlanBody, approvals=()) -> dict:
+    """Binding each approval target must match to authorize execution right now.
+    A task's chosen agent and model (T-RT-1) is part of its binding, so changing it makes
+    earlier approvals stale like any other binding change."""
     try:
         base = head(spec.root)
     except (GitError, OSError, ValueError):
         base = None
     shared = dict(base_revision=base, policy_hash=policy_hash(spec))
-    result = {t.key: dict(shared, profile_version=profiles[t.role].version) for t in body.tasks}
+    prints = fingerprints(body) if approvals else {}
+    result = {}
+    for t in body.tasks:
+        result[t.key] = dict(shared, profile_version=profiles[t.role].version)
+        chosen = approved_assignment(spec, t, prints[t.key], approvals) if approvals else None
+        if chosen is not None:
+            result[t.key]["assignment"] = chosen
     result["plan"] = dict(shared, profile_version=None)
     return result
+
+
+def allowed_providers(spec, available) -> list[str]:
+    """Permitted providers that exist right now, in permission order."""
+    return [p for p in spec.permissions.providers if p in available]
+
+
+def select_assignment(spec, role, available, approved=None) -> dict:
+    """The one place that decides which provider and model a task runs on:
+    catalog binding, then the operator's approved choice, then preference, then default."""
+    binding = spec.execution.agent_bindings.get(role)
+    if binding is not None:
+        return dict(provider=binding.agent, model=binding.model, source="binding", editable=False)
+    allowed = allowed_providers(spec, available)
+    if approved and approved.get("provider") in allowed:
+        return dict(provider=approved["provider"], model=approved.get("model"), source="approved", editable=True)
+    pref = spec.preferences.get(role)
+    default = "claude" if role.endswith("_reviewer") else "codex"
+    wanted = pref.provider if pref else default
+    name = wanted if wanted in allowed else (allowed[0] if allowed else "mock")
+    return dict(provider=name, model=pref.model if pref and pref.provider == name else None,
+                source="preference" if pref and pref.provider == name else "default", editable=True)
 
 
 def valid_approvals(body: PlanBody, approvals, bindings) -> dict[str, str]:
@@ -499,7 +544,7 @@ class Executor:
             return None, ["Agent execution is disabled for this project"]
         if self.sessions is not None and spec.execution.mode_ceiling == "plan":
             return None, ["A writable task session needs an Ask or Auto ceiling"]
-        bindings = current_bindings(spec, self.app.state.profiles, body)
+        bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
         base = bindings["plan"]["base_revision"]
         if base is None:
             return None, ["Project has no committed base revision"]
@@ -704,7 +749,7 @@ class Executor:
                 run.detail = ("Did not complete: " + ", ".join(failed)) if failed else "All selected tasks completed"
                 return
             approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
-            bindings = current_bindings(spec, self.app.state.profiles, body)
+            bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
             state = valid_approvals(body, approvals, bindings)
             if bindings["plan"]["base_revision"] != base or state["plan"] != "approved":
                 run.state, run.detail = "failed", "Plan approval or base revision changed during the run"
@@ -735,13 +780,14 @@ class Executor:
                         plan_id=plan.id, version=run.plan_version)))
                     task = next(t for t in body.tasks if t.key == key)
                     approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
-                    bindings = current_bindings(spec, self.app.state.profiles, body)
+                    bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
                     state = valid_approvals(body, approvals, bindings)
                     attempt = (s.scalar(select(func.max(db.TaskExecution.attempt)).filter_by(
                         plan_id=plan.id, plan_version=run.plan_version, task_key=key)) or 0) + 1
                     contract = build_contract(spec, self.app.state.profiles, plan, run.plan_version, task,
                                               run.selection["base_revision"], fingerprints(body)[key])
-                    provider = self.provider_for(spec, task.role)
+                    chosen = select_assignment(spec, task.role, self.available(), bindings[key].get("assignment"))
+                    provider = (chosen["provider"], chosen["model"])
                     # Write-scope lease (C18): parallel tasks never edit the same files, even on
                     # separate branches, so their branches merge cleanly.
                     holder = self.scope_holder(s, run.project_id, contract.write_task)
@@ -782,6 +828,9 @@ class Executor:
                     else:
                         ex.state, ex.started_at, ex.heartbeat_at = "running", db.now(), db.now()
                         self._event(s, ex.id, "lease", "Acquired " + ", ".join(contract.resources))
+                        self._event(s, ex.id, "assignment",
+                                    f"{provider[0]} / {provider[1] or 'default'} ({chosen['source']})",
+                                    dict(provider=provider[0], model=provider[1], source=chosen["source"]))
                         execution_id = ex.id
             except IntegrityError:
                 return  # resources busy; the scheduler retries on its next tick
@@ -799,17 +848,12 @@ class Executor:
         else:
             self.wake.set()
 
-    def provider_for(self, spec, role):
-        binding = spec.execution.agent_bindings.get(role)
-        if binding is not None:
-            return binding.agent, binding.model
-        available = self.sessions.adapters if self.sessions is not None else self.app.state.providers
-        allowed = [p for p in spec.permissions.providers if p in available]
-        pref = spec.preferences.get(role)
-        default = "claude" if role.endswith("_reviewer") else "codex"
-        wanted = pref.provider if pref else default
-        name = wanted if wanted in allowed else (allowed[0] if allowed else "mock")
-        return name, pref.model if pref and pref.provider == name else None
+    def available(self):
+        return self.sessions.adapters if self.sessions is not None else self.app.state.providers
+
+    def provider_for(self, spec, role, approved=None):
+        chosen = select_assignment(spec, role, self.available(), approved)
+        return chosen["provider"], chosen["model"]
 
     # -- the worker
     def work(self, execution_id, cancel):

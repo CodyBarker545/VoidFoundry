@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 
 from . import database as db
 from . import validation_loop
-from .execution import Cancelled, Failed, TaskContract, policy_hash
-from .plans import digest
+from .execution import Cancelled, Failed, TaskContract, current_bindings, policy_hash
+from .plans import PlanBody, digest
 from .secretscan import find_secret
 from .sessions import SessionError, SessionManager
 
@@ -42,11 +42,18 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
         spec = executor.spec(row.project_id)
         provider, model = row.provider, row.model
         profile = executor.app.state.profiles[contract.role]
+        # The operator's choice comes from the plan's current approvals, the same source the
+        # dispatcher used, never from this execution's own row or events.
+        body = PlanBody.model_validate(s.scalar(select(db.PlanVersion.body).filter_by(
+            plan_id=row.plan_id, version=row.plan_version)))
+        approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=row.plan_id)).all()
+        bindings = current_bindings(spec, executor.app.state.profiles, body, approvals)
+        approved = bindings.get(contract.task_key, {}).get("assignment")
         if (row.contract_sha != digest(row.contract) or contract.project_id != row.project_id
                 or contract.task_key != row.task_key or contract.plan_id != row.plan_id
                 or contract.plan_version != row.plan_version or contract.policy_hash != policy_hash(spec)
                 or contract.profile_version != profile.version or contract.role not in spec.execution.roles
-                or (provider, model) != executor.provider_for(spec, contract.role)):
+                or (provider, model) != executor.provider_for(spec, contract.role, approved)):
             raise Failed("approval")
         upstream = executor.upstream(s, row.plan_id, row.plan_version, contract)
     prompt = prompt_for(contract, profile, upstream)

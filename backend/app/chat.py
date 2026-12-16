@@ -31,7 +31,7 @@ from .plans import (MANDATORY_APPROVALS, PlanBody, PlanPatch, PlanRejected, appl
 from .projects import Preference
 from .providers import Request as ProviderRequest
 from .secretscan import find_secret
-from .execution import OPERATOR, current_bindings, valid_approvals
+from .execution import OPERATOR, allowed_providers, current_bindings, select_assignment, valid_approvals
 
 logger = logging.getLogger("void_foundry.chat")
 DEFAULT_TITLE = "New conversation"
@@ -60,15 +60,24 @@ class Send(Strict):
     agent: Key | None = None
 
 
+class Assignment(Strict):
+    """The operator's agent and model for one task (T-RT-1). Checked against the permitted
+    providers and any catalog binding; it never changes scope, mode or permissions."""
+    provider: str = Field(min_length=1, max_length=40)
+    model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+
+
 class Approve(Strict):
     version: int
     target: Key
+    assignment: Assignment | None = None
 
 
 class ApproveAll(Strict):
     """One action for the plan, every task and optionally the run (C18)."""
     version: int
     run: bool = False
+    assignments: dict[Key, Assignment] | None = None
 
 
 def summary(row):
@@ -191,16 +200,39 @@ def router(engine):
         versions = s.scalars(select(db.PlanVersion).filter_by(plan_id=plan.id)
                              .order_by(db.PlanVersion.version.desc()).limit(20)).all()
         approvals = approvals_of(s, plan)
-        bindings = current_bindings(spec, request.app.state.profiles, body)
+        bindings = current_bindings(spec, request.app.state.profiles, body, approvals)
+        available = request.app.state.executor.available()
+        assignments = {t.key: select_assignment(spec, t.role, available, bindings[t.key].get("assignment"))
+                       for t in body.tasks}
         return dict(id=plan.id, current_version=plan.current_version,
+                    allowed_providers=allowed_providers(spec, available),
                     approvals=valid_approvals(body, approvals, bindings),
                     base_revision=bindings["plan"]["base_revision"],
                     mandatory_approvals=list(orch_mandatory()),
                     execution_enabled=spec.permissions.agent_execution,
                     executable_roles=list(spec.execution.roles) if spec.permissions.agent_execution else [],
-                    versions=[dict(version=v.version, body=v.body, changes=v.changes,
+                    versions=[dict(version=v.version, body=with_assignments(v.body, assignments)
+                                   if v.version == plan.current_version else v.body, changes=v.changes,
                                    message_id=v.message_id, created_at=v.created_at)
                               for v in reversed(versions)])
+
+    def with_assignments(stored, assignments):
+        return {**stored, "tasks": [{**t, "assignment": assignments[t["key"]]} if t.get("key") in assignments else t
+                                    for t in stored.get("tasks", [])]}
+
+    def checked_assignment(request, spec, body, target, data):
+        """Validate an operator's choice for a task; returns the binding fragment to store or None."""
+        task = next((t for t in body.tasks if t.key == target), None)
+        if task is None:
+            raise HTTPException(422, "Assignment needs a task target")
+        if data.provider not in allowed_providers(spec, request.app.state.executor.available()):
+            raise HTTPException(422, "Provider not allowed")
+        fixed = spec.execution.agent_bindings.get(task.role)
+        if fixed is not None:
+            if (data.provider, data.model) != (fixed.agent, fixed.model):
+                raise HTTPException(409, "Assignment fixed by operator binding")
+            return None  # equals the binding: nothing to store
+        return dict(provider=data.provider, model=data.model)
 
     def orch_mandatory():
         return MANDATORY_APPROVALS
@@ -569,6 +601,10 @@ def router(engine):
             # Bound to content and to the base revision, execution policy and role profile
             # version now; any later change makes the approval stale for execution.
             binding = current_bindings(spec, request.app.state.profiles, body)[data.target]
+            if data.assignment is not None:
+                chosen = checked_assignment(request, spec, body, data.target, data.assignment)
+                if chosen is not None:
+                    binding = dict(binding, assignment=chosen)
             s.add(db.PlanApproval(plan_id=plan.id, version=plan.current_version, target=data.target,
                                   fingerprint=prints[data.target], binding=binding, decided_by=OPERATOR))
             s.commit()
@@ -589,15 +625,25 @@ def router(engine):
             if data.version != plan.current_version:
                 raise HTTPException(409, "Plan changed")
             prints = fingerprints(body)
-            bindings = current_bindings(spec, request.app.state.profiles, body)
             existing = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
+            bindings = current_bindings(spec, request.app.state.profiles, body, existing)
             state = valid_approvals(body, existing, bindings)
+            chosen = {}
+            for target, given in (data.assignments or {}).items():
+                if target == "plan" or target not in prints:
+                    raise HTTPException(422, "Unknown task")
+                chosen[target] = checked_assignment(request, spec, body, target, given)
             # Each target is approved exactly as by a separate click: bound to its content,
-            # base revision, policy and profile version.
+            # base revision, policy and profile version. A task keeps its earlier choice unless
+            # this request gives a new one.
             for target, fingerprint in prints.items():
-                if state.get(target) != "approved":
+                binding = {k: v for k, v in bindings[target].items() if k != "assignment"}
+                wanted = chosen[target] if target in chosen else bindings[target].get("assignment")
+                if wanted is not None:
+                    binding["assignment"] = wanted
+                if state.get(target) != "approved" or binding != bindings[target]:
                     s.add(db.PlanApproval(plan_id=plan.id, version=plan.current_version, target=target,
-                                          fingerprint=fingerprint, binding=bindings[target], decided_by=OPERATOR))
+                                          fingerprint=fingerprint, binding=binding, decided_by=OPERATOR))
             s.commit()
         run_id, problems = None, []
         if data.run:

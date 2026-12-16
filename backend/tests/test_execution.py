@@ -173,7 +173,7 @@ def test_end_to_end_execution(env):
         assert {e["state"] for e in done.values()} == {"completed"}
         first = c.get(f"/api/projects/{pid}/tasks/{done['cooldown']['id']}").json()
         kinds = [e["kind"] for e in first["events"]]
-        assert kinds[:3] == ["queued", "lease", "started"] and kinds[-1] == "completed"
+        assert [k for k in kinds if k != "assignment"][:3] == ["queued", "lease", "started"] and kinds[-1] == "completed"
         assert "patch" in kinds and first["contract"]["write_task"] == ["src/**"]
         assert first["contract"]["base_revision"] == before[1].strip()
         later = c.get(f"/api/projects/{pid}/tasks/{done['cooldown_tests']['id']}").json()

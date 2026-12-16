@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 - T-RT-1 per-task agent and model at plan approval
+
+The plan view returns `allowed_providers` and a per-task `assignment` (binding, approved, preference or default). Approve and approve-all accept an optional assignment with the contract's 422 and 409 checks. The choice is stored in the approval's binding JSON, so no migration is needed (head stays `n600`); a changed choice makes earlier approvals stale like any binding change. Execution and the plan view share one selection function and the execution emits one `assignment` event. `task_driver.perform()` re-derives the approved choice from the stored approval binding and still rejects a row whose provider or model differs, before any adapter launches.
+
 ## December 16, 2026 ? Sprint 1 backend lane
 
 7. **Session counters and effective policy.** Session listings expose tool calls and denials. Task listings expose the configured validation profile name, effective correction rounds and review defaults.
