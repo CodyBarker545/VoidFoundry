@@ -13,6 +13,8 @@ from .planning import Key, Label, Strict
 from .policy import ROOT, WORKSPACES, checked
 from .scope import valid_glob
 from .worker_agents import AgentBinding
+from .correction import CorrectionPolicy
+from .validation import ValidationProfile
 
 GLOBAL_PROFILES = (
     "orchestrator",
@@ -145,6 +147,13 @@ class Assets(Strict):
         return self
 
 
+class ValidationSetup(Strict):
+    """Platform validation of task branches (Milestone D), operator-owned: which checks run on a
+    fresh checkout after each task session, and how many correction rounds the agent gets."""
+    profile: ValidationProfile
+    correction: CorrectionPolicy = CorrectionPolicy()
+
+
 class ProjectSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     root: Path
@@ -163,6 +172,8 @@ class ProjectSpec(BaseModel):
     permissions: Permissions = Field(default_factory=Permissions)
     execution: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
     assets: Assets = Field(default_factory=Assets)
+    # None: no platform validation, exactly the behaviour before Milestone D.
+    validation: ValidationSetup | None = None
     execution_enabled: Literal[False] = False  # legacy flag: the real tree is never written
 
     @property

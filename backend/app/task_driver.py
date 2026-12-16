@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import database as db
+from . import validation_loop
 from .execution import Cancelled, Failed, TaskContract, policy_hash
 from .plans import digest
 from .secretscan import find_secret
@@ -77,7 +78,13 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
             if (cancel.is_set() or run.state != "active" or
                     s.get(db.Plan, row.plan_id).current_version != contract.plan_version):
                 raise Cancelled
-        changes = manager.end(sid, "propose")
+        # Milestone D: platform validation and bounded correction in this same session (local
+        # mode, projects with a validation profile only; others behave as before).
+        checked = None
+        if local and spec.validation is not None:
+            checked = validation_loop.run(executor, manager, spec, contract, execution_id, sid, cancel)
+        escalated = bool(checked and checked["status"] == "escalated")
+        changes = manager.end(sid, "propose", hold=escalated)
         if changes["violations"]:
             for violation in changes["violations"][:20]:
                 executor.event(execution_id, "tool_denied", violation["rule"], violation)
@@ -89,11 +96,18 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
             executor.event(execution_id, "patch", f"{count} file(s) · {manifest['patch_sha256'][:12]}")
         if local:
             # The branch is kept for review; findings block its merge until confirmed (C23).
-            status = "blocked" if changes["violations"] else ("proposed" if count else "no_change_needed")
-            return dict(session_id=sid, status=status, branch=changes.get("branch"),
-                        findings=changes["violations"][:20],
-                        summary=f"Task branch {changes.get('branch')} has {count} file change(s)"
-                                + (f" and {len(changes['violations'])} review finding(s)." if changes["violations"] else "."))
+            status = ("blocked" if changes["violations"] or (escalated and count)
+                      else ("proposed" if count else "no_change_needed"))
+            summary = (f"Task branch {changes.get('branch')} has {count} file change(s)"
+                       + (f" and {len(changes['violations'])} review finding(s)." if changes["violations"] else "."))
+            if checked:
+                summary += (f" Validation passed after {checked['attempts']} attempt(s)." if not escalated else
+                            f" Validation escalated: {checked['escalation']['reason']}.")
+            out = dict(session_id=sid, status=status, branch=changes.get("branch"),
+                       findings=changes["violations"][:20], summary=summary)
+            if checked:
+                out["validation"] = checked
+            return out
         return dict(session_id=sid, status="proposed" if count else "no_change_needed",
                     summary=f"Task session proposed {count} file change(s).")
     finally:

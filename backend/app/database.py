@@ -256,6 +256,49 @@ class Lease(Base):
                             sqlite_where=text("released = 0")),)
 
 
+
+class ValidationRun(Base):
+    """Platform validation of one attempt of a task branch (Milestone D)."""
+    __tablename__ = "validation_runs"
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    attempt = col(Integer, nullable=False)
+    revision = col(String, nullable=False)
+    base_revision = col(String, nullable=False)
+    profile = col(String, nullable=False)       # profile digest
+    passed = col(Boolean, nullable=False)
+    checks = col(JSON, nullable=False)          # per check: exit code, timing, counts, bounded evidence
+    failures = col(JSON, nullable=False)        # classified failures with their routes
+    integrity = col(JSON, nullable=False)       # integrity.review and count_floor findings
+    gate = col(JSON, nullable=False)            # exit-gate violations of this attempt
+    patch_lines = col(Integer, nullable=False)
+    seconds = col(Integer, nullable=False)
+    __table_args__ = (UniqueConstraint("execution_id", "attempt"),)
+
+
+class CorrectionRequest(Base):
+    """A correction round sent into the same agent session."""
+    __tablename__ = "correction_requests"
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    round = col(Integer, nullable=False)
+    items = col(JSON, nullable=False)
+    reason = col(String, nullable=False)
+    message = col(Text, nullable=False)
+    __table_args__ = (UniqueConstraint("execution_id", "round"),)
+
+
+class Escalation(Base):
+    """The correction loop stopped: a human decides (SELF_CORRECTION.md §5)."""
+    __tablename__ = "escalations"
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    trigger = col(String, nullable=False)
+    reason = col(String, nullable=False)
+    package = col(JSON, nullable=False)
+    resolution = col(String)                    # set when a human acts on it
+
+
 class AgentSession(Base):
     """An agent session in the worker (Milestone C runtime). driver is "task" (a task
     contract answers approval requests) or "human" (the workbench, C.5)."""

@@ -451,9 +451,36 @@ class SessionManager:
         deny = tuple(g for c in pol.path_classes.values() if c.protection != "writable" for g in c.globs)
         return allow, allow, deny
 
+    def _gate(self, live, row, claimed=()):
+        """Exit-gate review of everything the session changed since its start tree."""
+        raw, numstat, diff = live.ctx.worker.changes(live.ctx.ref, row.start_tree)
+        allow, task, deny = self._scope(live)
+        limits = live.contract.limits if live.contract else live.spec.execution
+        return exitgate.review(raw, numstat, diff, allow=allow, task=task, deny=deny,
+                               max_files=limits.max_files, max_file_bytes=limits.max_file_bytes,
+                               claimed=claimed, base_revision=row.base_revision,
+                               start_tree=row.start_tree), numstat
+
+    # ------------------------------------------------------------ validation checkpoints (D)
+    def checkpoint(self, sid: str) -> dict:
+        """Commit a local task session's current attempt to its branch and re-run the exit gate,
+        keeping the session live so a correction turn can follow. Platform validation then runs
+        on the returned commit in a separate checkout, never in this worktree."""
+        live = self.live.get(sid)
+        if live is None or live.driver != "task" or not live.ctx.local:
+            raise SessionError("state", "only a live local task session has a branch to validate")
+        row = self.row(sid)
+        revision = live.ctx.worker.commit_all(live.ctx.ref)
+        result, numstat = self._gate(live, row)
+        lines = sum(added + removed for added, removed, _ in exitgate.parse_numstat(numstat).values())
+        return dict(revision=revision, violations=result["violations"], files=len(result["manifest"]["files"]),
+                    patch_sha256=result["manifest"]["patch_sha256"], patch_lines=lines,
+                    denials=row.denials, base_revision=row.base_revision)
+
     # ------------------------------------------------------------ end
-    def end(self, sid: str, outcome: str, *, claimed=(), error: str | None = None) -> dict | None:
-        """Discard, or Propose through the exit gate. The workspace is always deleted."""
+    def end(self, sid: str, outcome: str, *, claimed=(), error: str | None = None, hold: bool = False) -> dict | None:
+        """Discard, or Propose through the exit gate. The workspace is always deleted. `hold`
+        (local mode): keep the branch blocked for a human, as after a validation escalation."""
         if outcome not in ("discard", "propose"):
             raise ValueError("outcome")
         with self.lock:
@@ -475,20 +502,13 @@ class SessionManager:
                 raise SessionError("failed_turn")
             if outcome == "propose" and error is None:
                 row = self.row(sid)
-                raw, numstat, diff = worker.changes(live.ctx.ref, row.start_tree)
-                allow, task, deny = self._scope(live)
-                pol = live.spec.execution
-                limits = live.contract.limits if live.contract else pol
-                result = exitgate.review(raw, numstat, diff, allow=allow, task=task, deny=deny,
-                                         max_files=limits.max_files, max_file_bytes=limits.max_file_bytes,
-                                         claimed=claimed, base_revision=row.base_revision,
-                                         start_tree=row.start_tree)
+                result, _ = self._gate(live, row, claimed)
                 final = "rejected" if result["violations"] else "proposed"
                 if live.ctx.local:
                     # Review gate (C23): findings travel with the branch; out-of-scope or protected
                     # changes block the merge until the operator confirms them.
                     keep = bool(result["manifest"]["files"])
-                    final = ("blocked" if result["violations"] else "proposed") if keep else "no_changes"
+                    final = ("blocked" if result["violations"] or hold else "proposed") if keep else "no_changes"
                     result["branch"] = live.ctx.ref.branch
                     result["findings"] = result["violations"]
                     result["manifest"]["branch"] = live.ctx.ref.branch

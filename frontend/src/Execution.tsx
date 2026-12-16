@@ -27,7 +27,18 @@ export type LiveSession = { id: string; state: string; outcome: string | null; l
   model: string | null; mode: string; turns: number; tool_calls: number; denials: number; waiting_approvals: number;
   branch: string | null; error: string | null; last_event: { sequence: number; kind: string; at: string } | null;
   telemetry: Telemetry };
-type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null };
+/** Milestone D: platform validation, correction rounds and escalation for one task attempt. */
+type ValidationFailure = { check: string; cls: string; detail: string; test: string | null; route: string };
+type IntegrityFinding = { rule: string; path: string; detail: string; test?: string | null };
+type ValidationAttempt = {
+  attempt: number; passed: boolean; revision: string; seconds: number; patch_lines: number; gate: number;
+  checks: { name: string; kind: string; exit_code: number | null; total: number | null; timed_out: boolean;
+            missing: boolean; evidence: string | null }[];
+  failures: ValidationFailure[]; integrity: IntegrityFinding[] };
+export type Validation = {
+  attempts: ValidationAttempt[]; corrections: { round: number; reason: string; items: number }[];
+  escalation: { trigger: string; reason: string; options: string[]; resolution: string | null } | null };
+type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null; validation?: Validation | null };
 export type RunDetail = Run & { entries: RunEntry[]; concurrency: number; mode: string };
 type SessionEvent = { sequence: number; kind: string; data: Record<string, unknown>; at: string };
 type FileChange = { path: string; change: string; lines_added: number; lines_removed: number };
@@ -76,8 +87,9 @@ type IntegrateResult = { branch: string; merged: string[]; failed: string | null
 /** Review findings and the merge or discard decision for one task branch (C23, C24 UI). */
 type Targets = { current: string | null; branches: string[] };
 
-function BranchActions({ base, sessionId, branch, findings, targets, onDone }: {
-  base: string; sessionId: string; branch: string; findings: Finding[]; targets?: Targets; onDone: () => void }) {
+function BranchActions({ base, sessionId, branch, findings, held = false, targets, onDone }: {
+  base: string; sessionId: string; branch: string; findings: Finding[]; held?: boolean; targets?: Targets;
+  onDone: () => void }) {
   const [confirmed, setConfirmed] = useState(false);
   const [target, setTarget] = useState("");
   const into = target || targets?.current || "";
@@ -88,12 +100,13 @@ function BranchActions({ base, sessionId, branch, findings, targets, onDone }: {
     setBusy(true); setError("");
     try { await fn(); onDone(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   }
-  const blocked = findings.length > 0;
+  // Held without gate findings: a validation escalation the operator must confirm.
+  const blocked = findings.length > 0 || held;
   return <div className="branch-actions" aria-label={`Branch ${branch}`}>
     {blocked && <ul className="findings" aria-label="Review findings">{findings.map((f, i) =>
       <li key={i}><span className="warn">{f.rule}</span>{f.path ? <> · <code>{f.path}</code></> : null}{f.detail ? ` · ${f.detail}` : ""}</li>)}</ul>}
     {blocked && <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
-      {" "}I reviewed these findings and want to merge anyway</label>}
+      {" "}I reviewed {findings.length ? "these findings" : "the escalation"} and want to merge anyway</label>}
     <div className="exec-bar">
       {targets && (targets.branches?.length ?? 0) > 1 && <select aria-label={`Merge ${branch} into`} value={into}
         onChange={e => setTarget(e.target.value)}>
@@ -113,6 +126,39 @@ function BranchActions({ base, sessionId, branch, findings, targets, onDone }: {
       ? <small>{result.already ? "Already merged." : <>Merged as <code>{short(result.commit)}</code>.</>}</small>
       : <p className="error" role="alert">Merge stopped on conflicts, nothing was changed: {result.conflicts.join(", ")}</p>)}
     {error && <p className="error" role="alert">{error}</p>}
+  </div>;
+}
+
+const ROUTE: Record<string, string> = { agent: "sent to the agent", operator: "needs you", none: "not blocking" };
+
+/** Validation attempts, failures routed to the agent, correction rounds and any escalation. */
+export function ValidationPanel({ v }: { v: Validation }) {
+  const last = v.attempts[v.attempts.length - 1];
+  return <div className="validation" aria-label="Validation">
+    <div className="exec-bar">
+      <b>Validation</b>
+      <span className={last?.passed ? "state completed" : v.escalation ? "state failed" : "state running"}>
+        {last?.passed ? "passed" : v.escalation ? "escalated" : "failing"}</span>
+      <small>{v.attempts.length} attempt(s) · {v.corrections.length} correction round(s)</small>
+    </div>
+    <ol className="attempts">{v.attempts.map(a => <li key={a.attempt}>
+      Attempt {a.attempt} · <code>{a.revision}</code> · {a.passed ? "passed" : `${a.failures.length} failure(s)`}
+      {a.integrity.length > 0 && <> · <span className="warn">{a.integrity.length} test-integrity finding(s)</span></>}
+      {a.gate > 0 && <> · <span className="warn">{a.gate} gate violation(s)</span></>} · {a.seconds}s
+      {a.failures.length > 0 && <ul aria-label={`Attempt ${a.attempt} failures`}>{a.failures.map((f, i) =>
+        <li key={i}><span className={f.route === "none" ? "" : "warn"}>{f.cls}</span> · {f.detail.replaceAll("_", " ")}
+          {f.test ? <> · <code>{f.test}</code></> : <> · check <code>{f.check}</code></>} · {ROUTE[f.route] ?? f.route}</li>)}</ul>}
+      {a.integrity.length > 0 && <ul aria-label={`Attempt ${a.attempt} integrity`}>{a.integrity.map((f, i) =>
+        <li key={i}><span className="warn">{f.rule}</span> · <code>{f.path}</code>{f.test ? <> · <code>{f.test}</code></> : null} · {f.detail}</li>)}</ul>}
+      {a.checks.filter(c => c.evidence).map(c => <details key={c.name}><summary>Evidence from {c.name}</summary>
+        <pre>{c.evidence}</pre></details>)}
+    </li>)}</ol>
+    {v.corrections.length > 0 && <ul className="corrections" aria-label="Correction rounds">{v.corrections.map(c =>
+      <li key={c.round}>Round {c.round}: {c.items} item(s) sent back to the same session ({c.reason})</li>)}</ul>}
+    {v.escalation && <div className="escalation" role="alert">
+      <b>Escalated</b> ({v.escalation.trigger.replaceAll("_", " ")}): {v.escalation.reason}
+      <small> Options: {v.escalation.options.join(" · ")}</small>
+    </div>}
   </div>;
 }
 
@@ -213,20 +259,24 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
     </div>
     {data.detail && <small>{data.detail}</small>}
     {error && <p className="error" role="alert">{error}</p>}
-    <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a }) => <li key={task_key}>
+    <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a, validation: v }) => <li key={task_key}>
       <span className={"state " + (e?.state ?? "waiting")}>{e?.state ?? "waiting"}</span> <b>{task_key}</b>
       {e && <> · {e.provider}{e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}</>}
       {a && <> · {a.live ? `turn ${a.turns} · ${a.tool_calls} tool calls` : a.outcome ?? a.state}
         {a.waiting_approvals > 0 && <> · <span className="warn">waiting for approval</span></>}
         {a.branch && (a.live || a.outcome === "proposed" || a.outcome === "blocked") && <> · <code>{a.branch}</code></>}
         {tokens(a.telemetry) && <> · {tokens(a.telemetry)}</>}</>}
-      {e?.output?.status === "blocked" && <> · <span className="warn">review gate: {findingsOf(e).length} finding(s)</span></>}
+      {e?.output?.status === "blocked" && findingsOf(e).length > 0 &&
+        <> · <span className="warn">review gate: {findingsOf(e).length} finding(s)</span></>}
+      {v?.escalation && <> · <span className="warn">validation escalated</span></>}
       {e?.error_text && <> · {e.error_text}</>}
       {a && <button className="ghost" onClick={() => setOpen(open === a.id ? "" : a.id)}>{open === a.id ? "Close" : "Open"}</button>}
       {e && ACTIVE.includes(e.state) && <button className="ghost" onClick={() => void cancel(`${base}/tasks/${e.id}/cancel`)}>Cancel</button>}
       {a && open === a.id && <SessionTimeline projectId={projectId} sessionId={a.id} />}
+      {v && <ValidationPanel v={v} />}
       {a && a.branch && data.mode === "local" && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") &&
         <BranchActions base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
+          held={a.outcome === "blocked"}
           targets={targets.data}
           onDone={() => { void run.refetch(); onChange(); }} />}
     </li>)}</ul>

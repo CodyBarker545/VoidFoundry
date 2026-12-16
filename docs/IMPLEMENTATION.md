@@ -2,6 +2,19 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Milestone D wired into task runs (mock only, branch `c-local`)
+
+**What runs.** A project may set an optional `validation` section in the catalog (`ValidationSetup`: a `ValidationProfile` and a `CorrectionPolicy`, 2 rounds by default). After a local task session's turn completes, `validation_loop.run`:
+1. calls `SessionManager.checkpoint`, which commits the attempt to the session branch and re-runs the exit gate while the session stays live;
+2. runs `validation.validate` on a fresh checkout of that commit (never the agent's worktree), plus `integrity.review` and the test-count floor against the base revision;
+3. records a `validation_runs` row and calls `correction.decide`. Pass keeps the branch proposed. Correct records a `correction_requests` row and sends `correction.request` into the same session through `send_task`, so the turn, time and model-call limits apply (a limit reached before the round escalates with the new trigger `limits`). Escalate records an `escalations` row with the package and ends the session with `hold=True`, so the branch is `blocked` and merging needs the operator's confirm, as with review-gate findings.
+
+Projects without a profile, and isolated mode, are unchanged. A profile enters the policy hash only when set: existing approvals stay valid, and changing the checks or the round limit invalidates them. `GET /runs/{id}` adds a `validation` entry per task (attempts, failures with routes, integrity findings, evidence tails of failing checks, rounds, escalation), and the run view shows it. A branch held only by an escalation asks to confirm the escalation before merging. The exit-gate step of `SessionManager.end` moved into `_gate`, shared with `checkpoint`.
+
+**Files.** `backend/app/validation_loop.py` (new), `sessions.py` (`checkpoint`, `_gate`, `end(hold=...)`), `task_driver.py`, `projects.py` (`ValidationSetup`, `ProjectSpec.validation`), `execution.py` (policy hash, escalation message), `correction.py` (trigger `limits`), `database.py` and `migrations/versions/h540_validation.py`, `tasks.py` (`validation_view`), `frontend/src/Execution.tsx` and `chat.css`.
+
+**Verification.** `test_validation_loop.py`, 8 tests: passes first time; fixed in round 2 in the same session (2 turns, the request is the second prompt, the branch holds the fix); fails twice and escalates `ineffective_correction` with the merge refused until confirmed; 0 rounds escalates `rounds_exhausted`; test weakening during a correction escalates `test_weakening`; a missing tool escalates `environment` without a correction; no profile is unchanged; the policy hash binds the profile only when set. Frontend: a run-view test for an escalated task (16 Vitest tests pass), type check and build. Backend suite with `-n 4`: 553 passed, 15 skipped in 3 min 56 s. `alembic check` on a disposable database: no differences; `h540` downgrades and upgrades. No model ran (budget 0). Not verified: a real Claude Code or Codex correction round.
+
 ## December 16, 2026 · C.5 workbench first slice on c5-ui
 
 Main Chat opens a per-project workbench for interactive sessions. The router reuses the project and origin guards, filters provider and model choices to the operator configuration, and calls SessionManager for effort, mode, approvals, cancellation and ending. It reserves each session for one turn or end operation at a time. Keep branch proposes through the existing review gate. The runtime removes branches with no changes.

@@ -39,6 +39,32 @@ def execution_view(ex, patch=None, events=None):
     return data
 
 
+def validation_view(s, execution_id: str):
+    """Milestone D record of one task attempt: validation attempts, correction rounds and any
+    escalation. Evidence tails only for failing checks, bounded."""
+    runs = s.scalars(select(db.ValidationRun).filter_by(execution_id=execution_id)
+                     .order_by(db.ValidationRun.attempt)).all()
+    if not runs:
+        return None
+    rounds = s.scalars(select(db.CorrectionRequest).filter_by(execution_id=execution_id)
+                       .order_by(db.CorrectionRequest.round)).all()
+    escalation = s.scalar(select(db.Escalation).filter_by(execution_id=execution_id)
+                          .order_by(db.Escalation.created_at.desc()))
+    return dict(
+        attempts=[dict(attempt=r.attempt, passed=r.passed, revision=r.revision[:12], seconds=r.seconds,
+                       patch_lines=r.patch_lines, gate=len(r.gate),
+                       checks=[dict(name=c["name"], kind=c["kind"], exit_code=c["exit_code"], total=c["total"],
+                                    timed_out=c["timed_out"], missing=c["missing"],
+                                    evidence=c["output"][-2000:] if c["exit_code"] != 0 else None)
+                               for c in r.checks],
+                       failures=[{k: f[k] for k in ("check", "cls", "detail", "test", "route")} for f in r.failures],
+                       integrity=[{k: f.get(k) for k in ("rule", "path", "detail", "test")} for f in r.integrity])
+                  for r in runs],
+        corrections=[dict(round=c.round, reason=c.reason, items=len(c.items)) for c in rounds],
+        escalation=dict(trigger=escalation.trigger, reason=escalation.reason, options=escalation.package["options"],
+                        resolution=escalation.resolution) if escalation else None)
+
+
 def run_view(run):
     return dict(id=run.id, plan_id=run.plan_id, plan_version=run.plan_version, state=run.state,
                 tasks=run.selection["tasks"], base_revision=run.selection["base_revision"],
@@ -146,7 +172,8 @@ def router(engine):
                 ex = latest.get(key)
                 agent = sessions.get(ex.id) if ex else None
                 entries.append(dict(task_key=key, execution=execution_view(ex, patches.get(ex.id)) if ex else None,
-                                    session=session_view(s, agent) if agent else None))
+                                    session=session_view(s, agent) if agent else None,
+                                    validation=validation_view(s, ex.id) if ex else None))
             return dict(run_view(run), entries=entries, concurrency=spec.execution.concurrency,
                         mode=spec.execution.mode)
 

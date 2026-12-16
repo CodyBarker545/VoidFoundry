@@ -32,7 +32,8 @@ MUST_NOT = (
 
 Action = Literal["pass", "correct", "escalate"]
 Trigger = Literal["rounds_exhausted", "repeated_failure", "ineffective_correction", "oscillation",
-                  "scope_expansion", "denied_requests", "test_weakening", "environment", "gate"]
+                  "scope_expansion", "denied_requests", "test_weakening", "environment", "gate",
+                  "limits"]  # limits: the task's turn, time or model-call limit stopped a round
 
 
 class CorrectionPolicy(Strict):

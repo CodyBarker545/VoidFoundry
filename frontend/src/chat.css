@@ -147,3 +147,9 @@
 .branch-actions .findings { margin: 0; padding-left: 18px; }
 .branch-actions label, .run-panel label { font-size: 12.5px; }
 .full-access { font-size: 12.5px; margin: 4px 0; }
+
+/* Milestone D validation in the run view */
+.validation { border-left: 2px solid var(--line, #333); margin: 6px 0 6px 4px; padding-left: 10px; }
+.validation .attempts, .validation .corrections { margin: 4px 0; padding-left: 18px; }
+.validation pre { max-height: 220px; overflow: auto; font-size: 12px; white-space: pre-wrap; }
+.validation .escalation { margin-top: 6px; }
