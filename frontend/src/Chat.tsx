@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Markdown from "./Markdown";
 import Workbench from "./Workbench";
 import { PlanActivity } from "./Execution";
+import Assignment, { AssignmentSummary, assignmentProblem, type AssignmentChoice, type TaskAssignment } from "./plan/Assignment";
 import "./chat.css";
 
 type Project = { id: string; name: string; path: string };
@@ -28,12 +29,18 @@ type Meta = {
 };
 type Message = { id: string; role: "user" | "assistant" | "system"; content: string; status: string; meta: Meta };
 type Task = { key: string; role: string; title: string; description: string; dependencies: string[];
-  deliverables: string[]; acceptance: string[]; validation: string[]; write_scope?: string[]; read_hints?: string[] };
+  deliverables: string[]; acceptance: string[]; validation: string[]; write_scope?: string[]; read_hints?: string[];
+  assignment?: TaskAssignment };
 type Body = { objective: string; tasks: Task[]; unresolved_decisions: string[]; required_approvals: string[] };
 type Version = { version: number; body: Body; changes: Changes; message_id: string | null };
 type Plan = { id: string; current_version: number; approvals: Record<string, string>;
   mandatory_approvals: string[]; versions: Version[]; execution_enabled?: boolean; executable_roles?: string[];
-  base_revision?: string | null };
+  base_revision?: string | null; allowed_providers?: string[] };
+type ApprovalRequest = { version: number } & (
+  { target: string; assignment?: AssignmentChoice } |
+  { run: boolean; assignments?: Record<string, AssignmentChoice> }
+);
+type ApprovePlan = (request: ApprovalRequest, inline: boolean) => Promise<{ approved: boolean; detail?: string }>;
 type Exec = { projectId: string; conversationId: string; refresh: () => void };
 type Detail = Thread & { messages: Message[]; plan: Plan | null; active: string | null };
 type Live = { id: string; text: string; status: string; provider?: string; model?: string | null };
@@ -48,9 +55,11 @@ async function api<T>(url: string, method = "GET", data?: unknown): Promise<T> {
     body: data === undefined ? undefined : JSON.stringify(data), cache: "no-store",
   });
   if (!response.ok) {
-    let detail = "";
-    try { detail = (await response.json()).detail ?? ""; } catch { /* no body */ }
-    throw new HttpError(response.status, typeof detail === "string" ? detail : "");
+    let detail: unknown;
+    try { detail = (await response.json()).detail; } catch { /* no body */ }
+    const messages = Array.isArray(detail) ? detail.flatMap(item =>
+      typeof item?.msg === "string" ? [item.msg] : []) : [];
+    throw new HttpError(response.status, typeof detail === "string" ? detail : messages.join(" "));
   }
   return response.json();
 }
@@ -92,6 +101,7 @@ export default function Chat({ project }: { project: Project }) {
   const [live, setLive] = useState<Live | null>(null);
   const reader = useRef<AbortController | null>(null);
   const bottom = useRef<HTMLDivElement | null>(null);
+  const queryClient = useQueryClient();
 
   const directory = useQuery({ queryKey: [base], queryFn: () => api<Directory>(base), retry: false });
   const url = base + "/" + id;
@@ -223,27 +233,32 @@ export default function Chat({ project }: { project: Project }) {
     catch (e) { report(explain(e)); }
   }
 
-  async function approveAll(version: number, run: boolean) {
+  const approve: ApprovePlan = async (request, inline) => {
+    lock(true);
     report("");
     try {
-      const result = await api(url + "/plan/approve-all", "POST", { version, run }) as { problems?: string[] };
+      const result = "run" in request
+        ? await api<{ plan: Plan; problems?: string[] }>(url + "/plan/approve-all", "POST", request)
+        : { plan: await api<Plan>(url + "/plan/approve", "POST", request) };
+      await queryClient.cancelQueries({ queryKey: [url], exact: true });
+      queryClient.setQueryData<Detail>([url], detail => detail && { ...detail, plan: result.plan });
       if (result.problems?.length) report("Approved, but the run did not start: " + result.problems.join(" · "));
+      if ("run" in request && request.run) {
+        void queryClient.invalidateQueries({
+          queryKey: [`/api/projects/${project.id}/tasks?conversation_id=${id}`],
+        });
+      }
+      return { approved: true };
     } catch (e) {
-      report(explain(e));
-    }
-    await history.refetch();
-  }
-
-  async function approve(version: number, target: string) {
-    report("");
-    try {
-      await api(url + "/plan/approve", "POST", { version, target });
-      await history.refetch();
-    } catch (e) {
+      if (inline && e instanceof HttpError && (e.status === 409 || e.status === 422)) {
+        if (e.status === 409 && e.detail === "Plan changed") void history.refetch();
+        return { approved: false, detail: e.detail || "Approval was rejected. Review the task and retry." };
+      }
       report(explain(e));
       await history.refetch();
-    }
-  }
+      return { approved: false };
+    } finally { lock(false); }
+  };
 
   const streaming = !!live;
   const conversations = (directory.data?.conversations ?? [])
@@ -312,9 +327,9 @@ export default function Chat({ project }: { project: Project }) {
             <code> /analyze</code>, <code>/roadmap</code> or <code>/revise</code>. Review in Projects.</small></p>
         </div> : !row ? <p className="empty">Loading history…</p> : <>
           {row.messages.length === 0 && !live && <div className="empty"><p>No messages yet.</p></div>}
-          {row.messages.map(m => <Bubble key={m.id} message={m} team={team} live={live?.id === m.id ? live : null}
+          {row.messages.map(m => <Bubble key={row.id + ":" + m.id} message={m} team={team} live={live?.id === m.id ? live : null}
             plan={row.plan} version={m.meta.plan ? versions.get(m.meta.plan.version) : undefined}
-            onApprove={approve} onApproveAll={approveAll} planning={!!perms?.planning}
+            onApprove={approve} planning={!!perms?.planning} busy={busy}
             exec={{ projectId: project.id, conversationId: row.id, refresh: () => void history.refetch() }} />)}
           <div ref={bottom} />
         </>}
@@ -355,10 +370,9 @@ function Badge({ on, label }: { on: boolean; label: string }) {
   return <span className={"badge " + (on ? "on" : "off")}>{on ? "●" : "○"} {label} {on ? "on" : "off"}</span>;
 }
 
-function Bubble({ message: m, team, live, plan, version, onApprove, onApproveAll, planning, exec }: {
+function Bubble({ message: m, team, live, plan, version, onApprove, planning, busy, exec }: {
   message: Message; team: Record<string, Member>; live: Live | null; plan: Plan | null;
-  version?: Version; onApprove: (v: number, t: string) => void; onApproveAll: (v: number, run: boolean) => void;
-  planning: boolean; exec?: Exec }) {
+  version?: Version; onApprove: ApprovePlan; planning: boolean; busy: boolean; exec?: Exec }) {
   const meta = m.meta ?? {};
   if (m.role === "user") return <div className="msg user">
     <div className="who">You{meta.intent && meta.intent !== "auto" ? " · " + (meta.intent === "ask" ? "ask only" : "plan") : ""}
@@ -383,8 +397,8 @@ function Bubble({ message: m, team, live, plan, version, onApprove, onApproveAll
         <b>{s.id}</b> {s.source}{s.heading && s.heading !== s.source ? " · " + s.heading.replace(/^#+\s*/, "") : ""}
         <span className="kind">{s.kind === "instructions" ? "instructions" : s.authority}</span></span>)}
     </div>}
-    {version && plan && <PlanCard plan={plan} version={version} changes={meta.plan?.changes ?? null}
-      team={team} onApprove={onApprove} onApproveAll={onApproveAll} planning={planning} exec={exec} />}
+    {version && plan && <PlanCard key={plan.id + ":" + plan.current_version} plan={plan} version={version}
+      changes={meta.plan?.changes ?? null} team={team} onApprove={onApprove} planning={planning} busy={busy} exec={exec} />}
     {(usage || meta.context) && <div className="usage">
       {usage && <span>{usage}</span>}
       {meta.context && <span>context {meta.context.characters.toLocaleString()} chars · {meta.context.sources} sources · {meta.context.history_turns} prior turns</span>}
@@ -392,13 +406,61 @@ function Bubble({ message: m, team, live, plan, version, onApprove, onApproveAll
   </div>;
 }
 
-function PlanCard({ plan, version, changes, team, onApprove, onApproveAll, planning, exec }: {
+function PlanCard({ plan, version, changes, team, onApprove, planning, busy, exec }: {
   plan: Plan; version: Version; changes: Changes; team: Record<string, Member>;
-  onApprove: (v: number, t: string) => void; onApproveAll: (v: number, run: boolean) => void;
-  planning: boolean; exec?: Exec }) {
+  onApprove: ApprovePlan; planning: boolean; busy: boolean; exec?: Exec }) {
+  const [drafts, setDrafts] = useState(new Map<string, AssignmentChoice>());
+  const [approvalError, setApprovalError] = useState<{ keys: string[]; detail: string }>();
+  const [announcement, announce] = useState("");
   const executable = new Set(plan.executable_roles ?? []);
   const current = version.version === plan.current_version;
   const body = version.body;
+  const allowedProviders = plan.allowed_providers;
+  const changed = new Map<string, AssignmentChoice>();
+  for (const task of body.tasks) {
+    const assignment = task.assignment;
+    const draft = drafts.get(task.key);
+    if (current && allowedProviders && assignment?.editable && assignment.source !== "binding" && draft
+        && (draft.provider !== assignment.provider || draft.model !== assignment.model)) {
+      changed.set(task.key, draft);
+    }
+  }
+
+  function editAssignment(key: string, draft?: AssignmentChoice) {
+    setDrafts(previous => {
+      const next = new Map(previous);
+      if (draft) next.set(key, draft);
+      else next.delete(key);
+      return next;
+    });
+    if (approvalError?.keys.includes(key)) setApprovalError(undefined);
+  }
+
+  async function submit(target?: string, run = false) {
+    const submitted = target === undefined ? changed : new Map([...changed].filter(([key]) => key === target));
+    if (allowedProviders && [...submitted.values()].some(draft => assignmentProblem(draft, allowedProviders))) return;
+
+    // Batch error details do not always identify a task. Show them on the affected rows.
+    const errorKeys = allowedProviders ? body.tasks.filter(task => task.assignment &&
+      (target === undefined ? (changed.size ? changed.has(task.key) : status(task.key) !== "approved") : task.key === target))
+      .map(task => task.key) : [];
+    setApprovalError(undefined);
+    announce("");
+    const choice = target === undefined ? undefined : submitted.get(target);
+    const result = await onApprove(target === undefined
+      ? { version: version.version, run, ...(submitted.size ? { assignments: Object.fromEntries(submitted) } : {}) }
+      : { version: version.version, target, ...(choice ? { assignment: choice } : {}) }, errorKeys.length > 0);
+    if (!result.approved) {
+      if (result.detail) setApprovalError({ keys: errorKeys, detail: result.detail });
+      return;
+    }
+    if (target === undefined) setDrafts(new Map());
+    else editAssignment(target);
+    if (submitted.size) {
+      const titles = body.tasks.filter(task => submitted.has(task.key)).map(task => task.title);
+      announce(`Assignment changes approved for ${titles.join(", ")}.`);
+    }
+  }
   const status = (key: string) => current ? plan.approvals[key] ?? "pending" : "superseded";
   const byRole = new Map<string, Task[]>();
   body.tasks.forEach(t => byRole.set(t.role, [...(byRole.get(t.role) ?? []), t]));
@@ -432,6 +494,8 @@ function PlanCard({ plan, version, changes, team, onApprove, onApproveAll, plann
           <span className="title">{t.title}</span>
           {mark(t.key) && <span className="tag">{mark(t.key)}</span>}
           <span className={"state " + status(t.key)}>{status(t.key)}</span>
+          {allowedProviders && t.assignment && <AssignmentSummary assignment={t.assignment}
+            error={approvalError?.keys.includes(t.key) ? approvalError.detail : undefined} />}
         </summary>
         <p>{t.description}</p>
         {t.dependencies.length > 0 && <p className="deps">After {t.dependencies.join(", ")}</p>}
@@ -440,23 +504,27 @@ function PlanCard({ plan, version, changes, team, onApprove, onApproveAll, plann
         <List title="Validation" items={t.validation} />
         {!!t.write_scope?.length && <List title="Write scope" items={t.write_scope} />}
         {!!t.read_hints?.length && <List title="Reads" items={t.read_hints} />}
-        {current && planning && status(t.key) !== "approved" &&
-          <button className="ghost" onClick={() => onApprove(version.version, t.key)}>Approve task</button>}
+        {current && planning && allowedProviders && t.assignment &&
+          <Assignment title={t.title} assignment={t.assignment} allowedProviders={allowedProviders}
+            draft={drafts.get(t.key)} disabled={busy} onChange={draft => editAssignment(t.key, draft)} />}
+        {current && planning && (status(t.key) !== "approved" || changed.has(t.key)) &&
+          <button className="ghost" disabled={busy} onClick={() => void submit(t.key)}>Approve task</button>}
       </details>)}
     </div>
     <List title="Unresolved decisions" items={body.unresolved_decisions} />
     <List title="Required approvals" items={[...plan.mandatory_approvals, ...body.required_approvals]} />
     {current && planning && <div className="plan-foot">
       <span className={"state " + status("plan")}>Plan {status("plan")}</span>
-      {status("plan") !== "approved" && <button className="ghost" onClick={() => onApprove(version.version, "plan")}>Approve plan v{version.version}</button>}
-      {body.tasks.some(t => status(t.key) !== "approved") || status("plan") !== "approved"
+      {status("plan") !== "approved" && <button className="ghost" disabled={busy} onClick={() => void submit("plan")}>Approve plan v{version.version}</button>}
+      {changed.size > 0 || body.tasks.some(t => status(t.key) !== "approved") || status("plan") !== "approved"
         ? plan.execution_enabled && exec
-          ? <button className="primary" onClick={() => onApproveAll(version.version, true)}>Approve all and run</button>
-          : <button className="ghost" onClick={() => onApproveAll(version.version, false)}>Approve plan and all tasks</button>
+          ? <button className="primary" disabled={busy} onClick={() => void submit(undefined, true)}>Approve all and run</button>
+          : <button className="ghost" disabled={busy} onClick={() => void submit()}>Approve plan and all tasks</button>
         : null}
       <small>{plan.execution_enabled ? "Approvals are bound to this content, base revision, policy and profiles."
         : "Approval records intent only. Nothing is scheduled or executed."}</small>
     </div>}
+    {current && planning && allowedProviders && <div role="status">{announcement}</div>}
     {current && exec && plan.execution_enabled && <PlanActivity projectId={exec.projectId}
       conversationId={exec.conversationId} version={version.version} enabled
       approved={status("plan") === "approved"} onChange={exec.refresh} />}
