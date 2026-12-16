@@ -21,14 +21,14 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 ## Functional requirements
 | Status | Requirement |
 |---|---|
-| `[ ]` | Session creation per project with provider, model, effort and mode, within the operator ceiling |
+| `[~]` | Session creation per project with provider, model, effort and mode, within the operator ceiling | Runtime (2026-12-16): `SessionManager.start(effort=...)` with `low`, `medium`, `high` or `xhigh` (Claude Code `--effort`, Codex `turn/start` `effort`), stored on the session (migration `g530`); providers without an effort setting (ACP) are refused. Routes and UI open |
 | `[ ]` | Streaming assistant text and collapsed reasoning summaries |
 | `[ ]` | Tool timeline: shell commands with bounded output and exit code, file reads, searches, edits and writes with inline diffs, web and subagent calls |
 | `[ ]` | Image input: paste, drag-and-drop and file picker; preview thumbnails; validation, metadata stripping and size limits ([AGENT_RUNTIME.md §9](../AGENT_RUNTIME.md#9-attachments)) |
 | `[ ]` | Text file attachments and @-mentions of workspace files and folders with autocomplete |
 | `[ ]` | Interrupt current turn; queue a steering message during a turn |
 | `[ ]` | Mode switch (Plan, Ask, Auto in sandbox); agent requests to change mode shown as approvals |
-| `[ ]` | Inline approvals with once, session-scoped and deny; decisions stored |
+| `[~]` | Inline approvals with once, session-scoped and deny; decisions stored | Runtime (2026-12-16): `resolve` accepts `allow`, `allow_session` and `deny`; a session grant auto-allows later requests of the same kind with the same command text, within the granted file paths, or with identical details, until the session ends (in memory, recorded as `operator-session-grant`); push is still always denied. Routes and UI open |
 | `[ ]` | Agent todo list panel from `plan.updated` |
 | `[ ]` | Session list: resume, rename, archive, fork; reattach after browser refresh |
 | `[ ]` | Checkpoints per turn and rewind (workspace and conversation) |

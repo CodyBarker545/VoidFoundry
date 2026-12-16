@@ -7,6 +7,7 @@ from ..events import event
 from ..local import is_push, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
+from .base import EFFORTS
 from .wire import Wire, counts, identifier, model_name, relative, require, string
 
 
@@ -67,6 +68,7 @@ def changes(ctx, data):
 
 class CodexAdapter(Wire):
     name = "codex"
+    efforts = EFFORTS
     version = "0.130.0"
 
     def __init__(self, *, resume=None, fork=False):
@@ -207,8 +209,11 @@ class CodexAdapter(Wire):
 
     def exchange(self, ctx, text):
         pending = []
-        result = yield from self.rpc(ctx, "turn/start", {"threadId": self.thread,
-                                                        "input": [{"type": "text", "text": text}]}, pending)
+        params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}
+        if ctx.effort:
+            require(ctx.effort in EFFORTS)
+            params["effort"] = ctx.effort
+        result = yield from self.rpc(ctx, "turn/start", params, pending)
         turn = identifier(result["turn"]["id"])
         require(turn not in self.turn_ids and result["turn"]["status"] == "inProgress")
         self.turn_ids.add(turn)

@@ -398,3 +398,18 @@ def test_failure_diagnosis_never_records_content():
     worker.incoming.insert(-1, '{"type":"secret sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA", "x":1}x')
     result = events(adapter, ctx)
     assert result[-1].kind == "turn.failed" and "sk-ant" not in str(result[-1].data)
+
+
+@pytest.mark.parametrize("cls", BOTH)
+def test_effort_reaches_the_cli(cls):
+    adapter, ctx, worker, _ = setup(cls)
+    ctx.effort = "high"
+    assert events(adapter, ctx)[-1].kind == "turn.completed"
+    if cls is ClaudeAdapter:
+        assert worker.argv[worker.argv.index("--effort") + 1] == "high"
+    else:
+        turn = next(m for m in worker.sent if m.get("method") == "turn/start")
+        assert turn["params"]["effort"] == "high"
+    adapter, ctx, worker, _ = setup(cls)
+    events(adapter, ctx)
+    assert "--effort" not in worker.argv and all("effort" not in m.get("params", {}) for m in worker.sent)

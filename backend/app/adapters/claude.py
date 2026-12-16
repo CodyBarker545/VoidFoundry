@@ -8,6 +8,7 @@ from ..events import event
 from ..local import is_push
 from ..scope import normalize
 from ..secretscan import find_secret
+from .base import EFFORTS
 from .wire import Wire, counts, identifier, model_name, relative, require, string
 
 MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits", "full": "bypassPermissions"}
@@ -23,6 +24,7 @@ IMAGES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
 class ClaudeAdapter(Wire):
     name = "claude"
+    efforts = EFFORTS
     version = "2.1.347"
 
     def __init__(self, *, resume=None, fork=False):
@@ -72,6 +74,9 @@ class ClaudeAdapter(Wire):
         argv.extend(["--settings", json.dumps(settings, separators=(",", ":"))])
         if ctx.model:
             argv.extend(["--model", model_name(ctx.model)])
+        if ctx.effort:
+            require(ctx.effort in EFFORTS)
+            argv.extend(["--effort", ctx.effort])
         if self.resume:
             argv.extend(["--resume", self.resume])
         if self.fork:

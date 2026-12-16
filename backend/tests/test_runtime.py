@@ -629,3 +629,75 @@ def test_recover_interrupts_sessions_and_removes_orphans(rt):
     assert rt.worker.workspaces(rt.pid) == []
     rt.worker.ready = False
     fresh.recover()  # no worker: rows still reconciled, nothing else touched
+
+
+# ================================================================ C.5 runtime: Allow for session, effort
+
+def drive(m, sid, answers, text="go"):
+    """Send one turn and answer each operator approval in order; returns the turn result."""
+    result = {}
+    t = threading.Thread(target=lambda: result.setdefault("out", m.send(sid, text)), daemon=True)
+    t.start()
+    last = None
+    try:
+        for answer in answers:
+            last = pending(m, sid, after=last)
+            assert m.resolve(sid, last, answer) is True
+    except Exception:
+        m.interrupt(sid)
+        raise
+    finally:
+        t.join(10)
+    return result.get("out")
+
+
+def test_allow_for_session_covers_the_same_paths_only(rt):
+    m, sid = human_session(rt, [[{"edit": "src/a.py", "content": "1\n"}, {"edit": "src/a.py", "content": "2\n"},
+                                 {"edit": "src/b.py", "content": "b\n"}],
+                                [{"edit": "src/a.py", "content": "3\n"}]])
+    assert drive(m, sid, ["allow_session", "deny"]) == "completed"
+    assert drive(m, sid, []) == "completed"  # the grant outlives the turn, not the session
+    assert approvals(rt.engine, sid) == [
+        ("file_change", "allow", "local-operator"), ("file_change", "allow", "operator-session-grant"),
+        ("file_change", "deny", "local-operator"), ("file_change", "allow", "operator-session-grant")]
+    resolved = events_of(rt.engine, sid, "approval.resolved")
+    assert resolved[0]["reason"] == "operator, for the rest of this session"
+    out = m.end(sid, "propose")
+    assert [f["path"] for f in out["manifest"]["files"]] == ["src/a.py"]
+
+
+def test_allow_for_session_commands_match_exact_text_and_never_push(rt):
+    m, sid = human_session(rt, [[{"shell": "pytest -q"}, {"shell": "pytest -q"}, {"shell": "git push origin main"},
+                                 {"shell": "pytest -q -x"}]])
+    assert drive(m, sid, ["allow_session", "deny"]) == "completed"
+    assert approvals(rt.engine, sid) == [
+        ("command", "allow", "local-operator"), ("command", "allow", "operator-session-grant"),
+        ("command", "deny", "platform"), ("command", "deny", "local-operator")]
+    m.end(sid, "discard")
+
+
+def test_grants_belong_to_one_session(rt):
+    m, first = human_session(rt, [[{"shell": "pytest -q"}]])
+    assert drive(m, first, ["allow_session"]) == "completed"
+    rt.script[:] = [[{"shell": "pytest -q"}]]
+    second = m.start(spec=rt.make(), project_id=rt.pid, provider="mock", mode="ask", driver="human")
+    assert drive(m, second, ["deny"]) == "completed"
+    assert approvals(rt.engine, second) == [("command", "deny", "local-operator")]
+    m.end(first, "discard"), m.end(second, "discard")
+
+
+def test_effort_is_validated_recorded_and_needs_provider_support(rt, monkeypatch):
+    m = rt.manager()
+    sid = m.start(spec=rt.make(), project_id=rt.pid, provider="mock", mode="ask", driver="human", effort="high")
+    assert m.row(sid).effort == "high" and m.live[sid].ctx.effort == "high"
+    m.end(sid, "discard")
+    with pytest.raises(SessionError) as bad:
+        m.start(spec=rt.make(), project_id=rt.pid, provider="mock", mode="ask", driver="human", effort="max")
+    assert bad.value.code == "effort"
+    monkeypatch.setattr(MockAdapter, "efforts", ())
+    with pytest.raises(SessionError) as unsupported:
+        m.start(spec=rt.make(), project_id=rt.pid, provider="mock", mode="ask", driver="human", effort="low")
+    assert unsupported.value.code == "effort"
+    sid = m.start(spec=rt.make(), project_id=rt.pid, provider="mock", mode="ask", driver="human")
+    assert m.row(sid).effort is None
+    m.end(sid, "discard")

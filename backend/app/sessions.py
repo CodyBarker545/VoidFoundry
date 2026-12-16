@@ -17,6 +17,7 @@ review checks and keeps the worktree; the operator then merges or discards it ex
 Push requests are always denied by the platform. Full access exists only for human sessions
 in local mode when the catalog sets `allow_full_access`.
 """
+import json
 import threading
 import time
 import uuid
@@ -28,7 +29,7 @@ from sqlalchemy.orm import Session
 from . import database as db
 from . import exitgate
 from .adapters.acp import AcpAdapter
-from .adapters.base import Adapter, SessionContext
+from .adapters.base import EFFORTS, Adapter, SessionContext
 from .events import event
 from .execution import OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
@@ -42,6 +43,8 @@ from .worker_agents import AgentBinding, RegistryError, WorkerAgent, WorkerAgent
 MODES = ("plan", "ask", "auto")
 FULL = "full"  # local mode only, human sessions only, allow_full_access only
 PLATFORM = "platform"
+SESSION_GRANT = "operator-session-grant"
+DECISIONS = ("allow", "allow_session", "deny")
 KEPT = ("proposed", "blocked")  # local-mode outcomes whose branch waits for merge or discard
 CONTRACT = "task-contract"
 MAX_DENIALS = 10
@@ -66,12 +69,29 @@ def contract_decision(contract: TaskContract, kind: str, details: dict) -> tuple
     return "deny", f"{kind} requests are not covered by the task contract"
 
 
+def _grant_keys(kind: str, details: dict) -> list[str]:
+    if kind == "command" and isinstance(details.get("command"), str) and details["command"]:
+        return [details["command"]]
+    if kind == "file_change" and isinstance(details.get("paths"), list) and details["paths"] \
+            and all(isinstance(p, str) for p in details["paths"]):
+        return list(details["paths"])
+    return [json.dumps(details, sort_keys=True, default=str)]
+
+
+def _granted(grants: dict[str, set[str]], kind: str, details: dict) -> bool:
+    held = grants.get(kind)
+    return bool(held) and all(key in held for key in _grant_keys(kind, details))
+
+
 class _Live:
     def __init__(self, adapter, ctx, driver, contract, spec, execution_id):
         self.adapter, self.ctx, self.driver, self.contract = adapter, ctx, driver, contract
         self.spec, self.execution_id = spec, execution_id
         self.sequence = 0
         self.pending: dict[str, tuple[threading.Event, list]] = {}
+        # "Allow for session" grants (workbench only), held in memory for the life of the session:
+        # exact command texts, file paths, and exact details of any other request kind.
+        self.grants: dict[str, set[str]] = {}
         self.task_cancel: threading.Event | None = None
         self.failed_turn = False
         self.lock = threading.Lock()
@@ -170,8 +190,10 @@ class SessionManager:
     def start(self, *, spec, project_id: str, provider: str, mode: str, driver: str,
               contract: TaskContract | None = None, execution_id: str | None = None,
               upstream: tuple[str, ...] = (), model: str | None = None,
-              upstream_branches: tuple[str, ...] = ()) -> str:
+              upstream_branches: tuple[str, ...] = (), effort: str | None = None) -> str:
         pol = spec.execution
+        if effort is not None and effort not in EFFORTS:
+            raise SessionError("effort", f"effort must be one of {', '.join(EFFORTS)}")
         worker = self.worker_for(spec)
         local = getattr(worker, "local", False)
         if not spec.permissions.agent_execution:
@@ -206,7 +228,7 @@ class SessionManager:
         sid = str(uuid.uuid4())
         with Session(self.engine) as s, s.begin():
             s.add(db.AgentSession(id=sid, project_id=project_id, execution_id=execution_id, driver=driver,
-                                  provider=provider, model=model, mode=mode, state="starting",
+                                  provider=provider, model=model, effort=effort, mode=mode, state="starting",
                                   base_revision=base, policy_hash=policy_hash(spec), turns=0,
                                   tool_calls=0, denials=0))
         ref = None
@@ -226,7 +248,9 @@ class SessionManager:
             start_tree = worker.start_tree(ref)
             self._update(sid, workspace=ref.model_dump(), start_tree=start_tree)
             adapter = factory()
-            ctx = SessionContext(worker=worker, ref=ref, mode=mode, model=model, local=local,
+            if effort is not None and effort not in getattr(adapter, "efforts", ()):
+                raise SessionError("effort", f"{provider} does not support a reasoning effort setting")
+            ctx = SessionContext(worker=worker, ref=ref, mode=mode, model=model, effort=effort, local=local,
                                  mode_ceiling=pol.mode_ceiling,
                                  allowed_models=allowed_models,
                                  deadline=time.monotonic() + pol.session_timeout,
@@ -298,6 +322,8 @@ class SessionManager:
         elif live.driver == "task":
             decision, reason = contract_decision(live.contract, kind, details)
             decided_by = CONTRACT
+        elif _granted(live.grants, kind, details):
+            decision, decided_by, reason = "allow", SESSION_GRANT, "allowed for this session earlier"
         else:
             waiter, box = threading.Event(), []
             live.pending[request_id] = (waiter, box)
@@ -307,6 +333,10 @@ class SessionManager:
             live.pending.pop(request_id, None)
             decision, decided_by = box[0] if box else ("deny", "platform-timeout")
             reason = "operator" if box else "no decision before interrupt or deadline"
+            if decision == "allow_session":
+                for key in _grant_keys(kind, details):
+                    live.grants.setdefault(kind, set()).add(key)
+                decision, reason = "allow", "operator, for the rest of this session"
         with Session(self.engine) as s, s.begin():
             row = s.scalar(select(db.SessionApproval).filter_by(session_id=sid, request_id=request_id))
             row.decision, row.decided_by, row.decided_at = decision, decided_by, db.now()
@@ -318,8 +348,11 @@ class SessionManager:
         return decision
 
     def resolve(self, sid: str, request_id: str, decision: str, decided_by: str = OPERATOR) -> bool:
-        """Operator decision for a human-driven session. Returns False if nothing is waiting."""
-        if decision not in ("allow", "deny"):
+        """Operator decision for a human-driven session. Returns False if nothing is waiting.
+        `allow_session` also allows later requests of the same kind with the same command text,
+        within the same file paths, or with identical details, until the session ends. Push is
+        always denied before any grant applies."""
+        if decision not in DECISIONS:
             raise ValueError("decision")
         live = self.live.get(sid)
         if live is None or live.driver != "human" or request_id not in live.pending:

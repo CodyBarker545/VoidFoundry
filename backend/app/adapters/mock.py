@@ -21,11 +21,13 @@ import uuid
 
 from ..events import event
 from ..local import is_push
+from .base import EFFORTS
 
 
 class MockAdapter:
     name = "mock"
     real = False
+    efforts = EFFORTS  # accepted and recorded, so workbench tests can cover effort
 
     def __init__(self, script=()):
         self.turns = [list(t) for t in script]

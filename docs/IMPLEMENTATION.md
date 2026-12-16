@@ -2,6 +2,15 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · C.5 runtime baseline: reasoning effort and Allow for session (mock only, branch `c-local`)
+
+The workbench slice needs two runtime features in the protected session files, so they land here first.
+
+- **Effort.** `SessionManager.start(effort=...)` takes `low`, `medium`, `high` or `xhigh`, the levels both CLIs accept (`claude --help` lists `--effort`; Codex's `TurnStartParams.effort` in the bundled 0.130.0 schema). Claude Code gets `--effort <level>`; Codex gets `effort` on every `turn/start`; nothing is sent when no effort is chosen. Adapters declare `efforts`; ACP declares none, so a requested effort fails the start with `effort` instead of being ignored. Stored as `agent_sessions.effort` (Alembic `g530`, nullable).
+- **Allow for session.** `resolve` accepts `allow_session` for workbench sessions. It allows the request and keeps an in-memory grant for the rest of the session: commands by exact text, file changes by path (a later request is covered only when all its paths were granted), any other kind by identical details. Covered requests are recorded as allowed by `operator-session-grant`. Push is denied before grants apply. Task sessions are unchanged (the contract decides).
+
+**Verification.** New tests in `test_runtime.py` (path and exact-command grants, a grant outliving its turn but not its session, push still denied, effort validated, stored and refused for providers without support) and `test_adapters.py` (`--effort` and `turn/start` `effort` present only when set). Runtime, adapter and database tests: 110 passed. Effort has not been observed with a real CLI turn.
+
 ## December 16, 2026 · Milestone D start: validation runner and test integrity (mock only, branch `c-local`)
 
 New modules only, so they cannot conflict with the C16 agent-registry work running in parallel (which touches `execution.py`, `projects.py`, `sessions.py` and `local.py`). Nothing calls them yet. Uncommitted.

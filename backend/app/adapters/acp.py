@@ -87,6 +87,7 @@ def option_values(options: list) -> Iterator[str]:
 
 class AcpAdapter(Wire):
     name = "acp"
+    efforts = ()  # ACP has no standard reasoning-effort setting
 
     def __init__(self, *, argv: tuple[str, ...], version: str, mode_ids: Mapping[str, str],
                  resume: str | None = None, agent_id: str = "acp", pinned: bool = False,
