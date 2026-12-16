@@ -1,6 +1,6 @@
 # Milestone C.5 — Agent workbench
 
-Status: `[ ]` pending. [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) (§7 is the feature list).
+Status: `[~]` first interactive slice implemented with mock coverage. [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) (§7 is the feature list).
 
 ## Purpose
 Give Void Foundry a general, project-independent UI for working directly with a coding agent, with the features developers rely on in Claude Code and Codex: a real agent loop, pasted images, live tool activity and diffs, interrupt and steer, plan mode, approvals, resumable sessions and checkpoints. Every session runs on its own branch in its own Git worktree (or, in isolated mode, in the C worker), so the main branch changes only when the user merges.
@@ -21,27 +21,27 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 ## Functional requirements
 | Status | Requirement |
 |---|---|
-| `[~]` | Session creation per project with provider, model, effort and mode, within the operator ceiling | Runtime (2026-12-16): `SessionManager.start(effort=...)` with `low`, `medium`, `high` or `xhigh` (Claude Code `--effort`, Codex `turn/start` `effort`), stored on the session (migration `g530`); providers without an effort setting (ACP) are refused. Routes and UI open |
-| `[ ]` | Streaming assistant text and collapsed reasoning summaries |
-| `[ ]` | Tool timeline: shell commands with bounded output and exit code, file reads, searches, edits and writes with inline diffs, web and subagent calls |
+| `[x]` mock | Session creation per project with provider, model, effort and mode, within the operator ceiling. Main Chat opens the workbench picker. |
+| `[x]` mock | Streaming assistant text and collapsed reasoning summaries from the existing incremental events feed. |
+| `[~]` mock | Tool timeline displays reported call kind, output, exit code and inline file diffs. Shell, edit and diff rendering are covered by mocks. Full provider-specific event parity remains open. |
 | `[ ]` | Image input: paste, drag-and-drop and file picker; preview thumbnails; validation, metadata stripping and size limits ([AGENT_RUNTIME.md §9](../AGENT_RUNTIME.md#9-attachments)) |
 | `[ ]` | Text file attachments and @-mentions of workspace files and folders with autocomplete |
-| `[ ]` | Interrupt current turn; queue a steering message during a turn |
+| `[~]` mock | Interrupt the current turn. One turn per session is accepted at a time. Queued steering is later work. |
 | `[ ]` | Mode switch (Plan, Ask, Auto in sandbox); agent requests to change mode shown as approvals |
-| `[~]` | Inline approvals with once, session-scoped and deny; decisions stored | Runtime (2026-12-16): `resolve` accepts `allow`, `allow_session` and `deny`; a session grant auto-allows later requests of the same kind with the same command text, within the granted file paths, or with identical details, until the session ends (in memory, recorded as `operator-session-grant`); push is still always denied. Routes and UI open |
-| `[ ]` | Agent todo list panel from `plan.updated` |
-| `[ ]` | Session list: resume, rename, archive, fork; reattach after browser refresh |
+| `[x]` mock | Inline Allow once, Allow for session and Deny controls use the runtime approval store. Future requests covered by a session grant are recorded by the runtime. |
+| `[x]` mock | Agent todo list rendered from `plan.updated`. |
+| `[~]` mock | Per-project session list and event replay after browser refresh. Backend restart resume, rename, archive and fork remain open. |
 | `[ ]` | Checkpoints per turn and rewind (workspace and conversation) |
 | `[ ]` | Context meter and compaction |
 | `[ ]` | Slash commands: `/help`, `/model`, `/mode`, `/compact`, `/clear`, `/review`, `/diff`, `/cost`, plus approved project commands and skills |
-| `[ ]` | Session diff panel; Discard, Keep working, Propose changes |
+| `[~]` mock | End with Keep branch or Discard. Keep uses the existing exit gate and retains branches with changes. Inline diffs are available in the timeline. A standalone diff panel and Keep working are later work. |
 | `[ ]` | `/review`: a read-only review session over the current diff |
 | `[ ]` | Terminal panel for operator-allowed commands run by the platform in the workspace |
 | `[ ]` | Parallel sessions, each with its own workspace and lease |
 | `[ ]` | Browser notifications on turn completion and on approval requests |
 | `[ ]` | Web search and fetch toggle per session (off by default; through the proxy; results marked untrusted) |
-| `[ ]` | Usage per turn and per session |
-| `[ ]` | Keyboard shortcuts for send, interrupt, mode switch and approvals |
+| `[x]` mock | Usage per turn and per session from normalized telemetry. Missing metrics display as unavailable. |
+| `[~]` mock | Escape interrupts an active turn. Other workbench shortcuts remain open. |
 | `[ ]` | Read-only view of a C task session, opened from the plan card or Tasks page |
 
 ## Technical requirements
@@ -89,10 +89,10 @@ All rows `[x]` with mock verification and one approved real session per provider
 C (runtime, local mode). D adds validation and review before merge. F adds analytics. G's checklist enables it for real projects.
 
 ## Current implementation status
-Not started. Main Chat streaming, Markdown rendering and reattach (B) are reusable.
+The initial `c5-ui` slice uses the existing SessionManager for human sessions and polls its shared event feed. Main Chat links to the workbench. Live provider verification remains open.
 
 ## Remaining work
-All.
+Complete the unchecked and partial rows, including attachments, steering, restart resume, checkpoints, full diffs and provider acceptance.
 
 ## Known blockers
-C runtime.
+Provider acceptance requires separate, operator-approved real sessions. Runtime replay reports only the tool output, file diffs and metrics supplied by the adapter.

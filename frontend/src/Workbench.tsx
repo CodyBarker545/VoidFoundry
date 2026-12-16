@@ -1,0 +1,406 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import "./workbench.css";
+
+type Telemetry = Record<string, number | null | string[]>;
+type AgentSession = {
+  id: string; provider: string; model: string | null; effort: string | null; mode: string;
+  state: string; outcome: string | null; branch: string | null; turns: number;
+  running: boolean; interruptible: boolean; telemetry: Telemetry;
+};
+type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
+type Model = { id: string | null; modes: string[] };
+type Provider = { id: string; name: string; efforts: string[]; models: Model[] };
+type Directory = { sessions: AgentSession[]; providers: Provider[]; enabled: boolean };
+type Entry = { sequence: number; kind: string; data: Record<string, unknown> };
+type Decision = "allow" | "allow_session" | "deny";
+type TextItem = { kind: "message" | "reasoning"; key: number; text: string };
+type ToolItem = { kind: "tool"; key: number; label: string; summary: string; status: string; output: string; exit?: number };
+type ApprovalItem = { kind: "approval"; key: number; id: string; label: string; details: unknown; outcome?: string };
+type Item = TextItem | ToolItem | ApprovalItem |
+  { kind: "file"; key: number; path: string; change: string; diff: string } |
+  { kind: "plan"; key: number; data: Record<string, unknown> } |
+  { kind: "notice"; key: number; text: string };
+type Turn = { key: number; number?: number; items: Item[]; outcome?: string };
+
+const MODE_NAMES: Record<string, string> = { plan: "Plan", ask: "Ask", auto: "Auto" };
+const METRICS = [
+  ["uncached_input", "Uncached input"], ["cache_write", "Cache write"], ["cache_read", "Cache read"],
+  ["output", "Output"], ["reasoning_output", "Reasoning output"], ["requests", "Requests"], ["cli_cost_usd", "CLI cost (USD)"],
+];
+const OUTPUT_LIMIT = 8_000;
+const APPROVALS: [Decision, string][] = [["allow", "Allow once"], ["allow_session", "Allow for session"], ["deny", "Deny"]];
+const text = (x: unknown) => typeof x === "string" ? x : "";
+const object = (x: unknown): Record<string, unknown> =>
+  x && typeof x === "object" && !Array.isArray(x) ? x as Record<string, unknown> : {};
+
+async function request<T>(path: string, { data, signal }: { data?: unknown; signal?: AbortSignal } = {}): Promise<T> {
+  const response = await fetch(path, {
+    cache: "no-store", signal, method: data === undefined ? "GET" : "POST",
+    headers: { "X-Void-Foundry": "local", "Content-Type": "application/json" },
+    body: data === undefined ? undefined : JSON.stringify(data),
+  });
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = object(body).detail;
+    throw new Error(text(detail) || text(object(detail).detail) ||
+      (response.status === 422 ? "Session request was rejected." : "Session request failed."));
+  }
+  return body as T;
+}
+const failure = (e: unknown) => e instanceof Error ? e.message : "Session request failed.";
+
+function timeline(events: Entry[]): Turn[] {
+  let turn: Turn = { key: 0, items: [] };
+  const turns = [turn];
+  const tools = new Map<string, ToolItem>();
+  const approvals = new Map<string, ApprovalItem>();
+  let draft: TextItem | undefined;
+  let thoughts: TextItem | undefined;
+  for (const { sequence: key, kind, data } of events) {
+    if (kind === "turn.started") {
+      turn = { key, number: turns.length, items: [] };
+      turns.push(turn);
+      draft = thoughts = undefined;
+      tools.clear();
+    } else if (kind === "message.delta" || kind === "message.completed") {
+      if (!draft) {
+        draft = { kind: "message", key, text: "" };
+        turn.items.push(draft);
+      }
+      if (kind === "message.delta") draft.text += text(data.text);
+      else {
+        draft.text = text(data.text) || draft.text;
+        draft = undefined;
+      }
+    } else if (kind === "reasoning.delta") {
+      if (!thoughts) {
+        thoughts = { kind: "reasoning", key, text: "" };
+        turn.items.push(thoughts);
+      }
+      thoughts.text += text(data.text);
+    } else if (kind === "tool.started" || kind === "tool.output" || kind === "tool.completed") {
+      const id = text(data.call_id);
+      let tool = tools.get(id);
+      if (!tool) {
+        tool = { kind: "tool", key, label: text(data.tool) || "Tool", summary: "", status: "Running", output: "" };
+        if (id) tools.set(id, tool);
+        turn.items.push(tool);
+      }
+      if (kind === "tool.started") tool.summary = text(data.summary);
+      if (kind === "tool.output" || (kind === "tool.completed" && !tool.output)) {
+        const part = kind === "tool.output" ? text(data.text) || text(data.output) : text(data.output);
+        if (part && tool.output.length <= OUTPUT_LIMIT) {
+          const output = [tool.output, part].filter(Boolean).join("\n");
+          tool.output = output.length > OUTPUT_LIMIT ? output.slice(0, OUTPUT_LIMIT) + "\n[Output truncated]" : output;
+        }
+      }
+      if (kind === "tool.completed") {
+        tool.status = [text(data.status) || "Completed", text(data.reason)].filter(Boolean).join(" · ");
+        if (typeof data.exit_code === "number") tool.exit = data.exit_code;
+      }
+    } else if (kind === "file.changed") {
+      turn.items.push({ kind: "file", key, path: text(data.path), change: text(data.change), diff: text(data.diff) });
+    } else if (kind === "plan.updated") {
+      turn.items.push({ kind: "plan", key, data });
+    } else if (kind === "approval.requested") {
+      const id = text(data.request_id);
+      const item: ApprovalItem = { kind: "approval", key, id,
+        label: text(data.kind).replaceAll("_", " "), details: data.details };
+      approvals.set(id, item);
+      turn.items.push(item);
+    } else if (kind === "approval.resolved") {
+      const item = approvals.get(text(data.request_id));
+      if (item) item.outcome = [text(data.decision), text(data.reason)].filter(Boolean).join(" · ");
+    } else if (kind === "turn.completed" || kind === "turn.failed" || kind === "turn.interrupted") {
+      turn.outcome = [kind.slice(5), text(data.error)].filter(Boolean).join(" · ");
+    } else if (kind === "session.warning" && text(data.text)) {
+      turn.items.push({ kind: "notice", key, text: text(data.text) });
+    }
+  }
+  return turns.filter(group => group.items.length || group.number !== undefined);
+}
+
+function Usage({ label, telemetry }: { label: string; telemetry?: Telemetry }) {
+  return <details className="wb-usage"><summary>{label}</summary><dl>
+    {METRICS.map(([key, name]) => <div key={key}>
+      <dt>{name}</dt><dd>{typeof telemetry?.[key] === "number" ? telemetry[key] : "Unavailable"}</dd>
+    </div>)}
+  </dl></details>;
+}
+
+function Plan({ data }: { data: Record<string, unknown> }) {
+  const items = Array.isArray(data.items) ? data.items : [];
+  return <section className="wb-card"><h5>Todo list</h5>
+    {text(data.text) && <p className="wb-text">{text(data.text)}</p>}
+    {!!items.length && <ul>{items.map((entry, index) => {
+      const item = object(entry);
+      const summary = text(entry) || text(item.step) || text(item.content);
+      return summary ? <li key={index}>{summary}{text(item.status) && <small> · {text(item.status)}</small>}</li> : null;
+    })}</ul>}
+    {!items.length && !text(data.text) && <p>No pending items</p>}
+  </section>;
+}
+
+function TimelineItem({ item, canApprove, approve, busy }: { item: Item; canApprove: boolean;
+  approve: (id: string, decision: Decision) => void; busy: (id: string) => boolean }) {
+  switch (item.kind) {
+    case "message":
+    case "notice": return <p className="wb-text">{item.text}</p>;
+    case "reasoning": return <details className="wb-card"><summary>Reasoning</summary><p className="wb-text">{item.text}</p></details>;
+    case "tool": return <details className="wb-card"><summary>
+      {item.label} {item.summary} · {item.status}{item.exit !== undefined && " · Exit " + item.exit}
+    </summary>{item.output && <pre>{item.output}</pre>}</details>;
+    case "file": return <section className="wb-card"><h5>{item.path} · {item.change}</h5>{item.diff && <pre>{item.diff}</pre>}</section>;
+    case "plan": return <Plan data={item.data} />;
+    case "approval": return <section className="wb-card wb-approval" aria-label="Approval request">
+      <h5>Approval · {item.label}</h5>
+      <pre>{JSON.stringify(item.details, null, 2)}</pre>
+      {item.outcome ? <p>{item.outcome}</p> : canApprove && <div className="wb-actions">
+        {APPROVALS.map(([choice, label]) => <button key={choice} disabled={busy(item.id)}
+          onClick={() => approve(item.id, choice)}>{label}</button>)}
+      </div>}
+    </section>;
+  }
+}
+
+export default function Workbench({ projectId, onBack }: { projectId: string; onBack: () => void }) {
+  const base = "/api/projects/" + encodeURIComponent(projectId) + "/sessions";
+  const bookmark = "vf.workbench.session." + projectId;
+  const [id, setId] = useState(() => sessionStorage.getItem(bookmark) ?? "");
+  const current = useRef(id);
+  const [directory, setDirectory] = useState<Directory>();
+  const [session, setSession] = useState<Detail>();
+  const [events, setEvents] = useState<{ id: string; entries: Entry[] }>({ id: "", entries: [] });
+  const [version, refresh] = useState(0);
+  const [error, setError] = useState("");
+  const [pollError, setPollError] = useState("");
+  const [providerId, setProvider] = useState("");
+  const [modelId, setModel] = useState("");
+  const [effort, setEffort] = useState("");
+  const [mode, setMode] = useState("plan");
+  const [message, setMessage] = useState("");
+  const [pending, setPending] = useState<Set<string>>(new Set());
+  const actions = useRef(new Set<string>());
+  const bottom = useRef<HTMLDivElement>(null);
+  const selected = session?.id === id ? session : undefined;
+  const entries = events.id === id ? events.entries : [];
+  const turns = useMemo(() => timeline(entries), [entries]);
+  const provider = directory?.providers.find(p => p.id === providerId) ?? directory?.providers[0];
+  const model = provider?.models.find(m => (m.id ?? "") === modelId) ?? provider?.models[0];
+  const selectedMode = model?.modes.includes(mode) ? mode : model?.modes[0];
+  const url = base + "/" + encodeURIComponent(id);
+  const working = selected?.running || pending.has("send:" + id);
+  const ending = pending.has("end:" + id);
+
+  useEffect(() => {
+    const control = new AbortController();
+    void request<Directory>(base, { signal: control.signal }).then(data => {
+      if (!control.signal.aborted) setDirectory(data);
+    }, e => {
+      if (!control.signal.aborted) setError(failure(e));
+    });
+    return () => control.abort();
+  }, [base, version]);
+
+  useEffect(() => {
+    if (!id) return;
+    const control = new AbortController();
+    let cursor = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    setEvents({ id, entries: [] });
+    setPollError("");
+    async function poll() {
+      try {
+        const detail = await request<Detail>(url, { signal: control.signal });
+        let batch: Entry[];
+        do {
+          ({ events: batch } = await request<{ events: Entry[] }>(url + "/events?after=" + cursor,
+            { signal: control.signal }));
+          if (control.signal.aborted) return;
+          if (batch.length) {
+            cursor = batch[batch.length - 1].sequence;
+            const page = batch;
+            setEvents(previous => ({ id, entries: [...(previous.id === id ? previous.entries : []), ...page] }));
+          }
+        } while (batch.length === 500);
+        if (control.signal.aborted) return;
+        setSession(detail);
+        setDirectory(previous => previous && { ...previous,
+          sessions: [detail, ...previous.sessions.filter(item => item.id !== id)] });
+        setPollError("");
+        if (detail.state === "active" || detail.running) timer = setTimeout(poll, 400);
+      } catch (e) {
+        if (!control.signal.aborted) {
+          setPollError(failure(e));
+          timer = setTimeout(poll, 1_000);
+        }
+      }
+    }
+    void poll();
+    return () => { control.abort(); clearTimeout(timer); };
+  }, [id, url, version]);
+
+  useEffect(() => { bottom.current?.scrollIntoView?.({ block: "end" }); }, [id, entries.length]);
+
+  function select(value: string) {
+    current.current = value;
+    if (value) sessionStorage.setItem(bookmark, value);
+    else sessionStorage.removeItem(bookmark);
+    setId(value);
+    setMessage("");
+    setError("");
+    setPollError("");
+  }
+
+  async function act(key: string, action: () => Promise<void>) {
+    if (actions.current.has(key)) return;
+    actions.current.add(key);
+    setPending(new Set(actions.current));
+    setError("");
+    try {
+      await action();
+    } catch (e) {
+      setError(failure(e));
+    } finally {
+      actions.current.delete(key);
+      setPending(new Set(actions.current));
+    }
+  }
+
+  function create(e: FormEvent) {
+    e.preventDefault();
+    if (!provider || !model || !selectedMode) return;
+    void act("create", async () => {
+      const opened = await request<AgentSession>(base, { data: {
+        provider: provider.id, model: model.id, mode: selectedMode, effort: provider.efforts.includes(effort) ? effort : null,
+      } });
+      setSession({ ...opened, turn_telemetry: {} });
+      select(opened.id);
+    });
+  }
+
+  function send(e: FormEvent) {
+    e.preventDefault();
+    const input = message.trim();
+    if (!input || working || ending) return;
+    void act("send:" + id, async () => {
+      setMessage("");
+      try {
+        const reply = await request<{ outcome: string }>(url + "/messages", { data: { text: input } });
+        if (current.current === id && reply.outcome === "failed") setError("The agent turn failed. See the timeline.");
+      } catch (e) {
+        if (current.current === id) setMessage(previous => previous || input);
+        throw e;
+      }
+    });
+  }
+
+  useEffect(() => {
+    if (!selected?.interruptible) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.key !== "Escape" || e.repeat) return;
+      e.preventDefault();
+      void act("interrupt:" + id, async () => { await request(url + "/interrupt", { data: {} }); });
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected?.interruptible, id, url]);
+
+  function approve(approval: string, decision: Decision) {
+    void act("approval:" + approval, async () => {
+      await request(url + "/approvals/" + encodeURIComponent(approval), { data: { decision } });
+    });
+  }
+
+  function end(outcome: "keep" | "discard") {
+    const question = outcome === "keep"
+      ? "End this session and keep its branch for review? Empty branches are discarded."
+      : "Discard this session’s workspace and branch?";
+    if (!window.confirm(question)) return;
+    void act("end:" + id, async () => {
+      const detail = await request<AgentSession>(url + "/end", { data: { outcome } });
+      if (current.current === id) setSession(previous => ({ ...detail, turn_telemetry: previous?.turn_telemetry ?? {} }));
+      refresh(value => value + 1);
+    });
+  }
+
+  return <div className="workbench">
+    <aside className="wb-side" aria-label="Workbench sessions">
+      <div className="wb-actions">
+        <button onClick={onBack}>Main Chat</button>
+        <button onClick={() => select("")}>New session</button>
+      </div>
+      <h3>Sessions</h3>
+      <ul>{directory?.sessions.map(row => <li key={row.id}>
+        <button aria-current={id === row.id ? "true" : undefined} onClick={() => select(row.id)}>
+          {row.provider}{row.model ? " · " + row.model : ""}
+          <small>{MODE_NAMES[row.mode]} · {row.outcome || row.state} · {row.turns} turns</small>
+          {row.branch && <small>{row.branch}</small>}
+        </button>
+      </li>)}</ul>
+      {directory && !directory.sessions.length && <p>No workbench sessions yet.</p>}
+    </aside>
+    <section className="wb-main" aria-label="Agent workbench">
+      {(error || pollError) && <p className="wb-alert" role="alert">{error || pollError}</p>}
+      {!id && <>
+        <h3>New session</h3>
+        {directory && !directory.enabled && <p>Agent execution is disabled for this project.</p>}
+        {directory?.enabled && !provider && <p>No providers are available for this project.</p>}
+        {!directory && !error && <p>Loading session settings…</p>}
+        {directory?.enabled && provider && <form className="wb-settings" onSubmit={create}>
+          <label>Provider<select value={provider.id} onChange={e => {
+            setProvider(e.target.value); setModel(""); setEffort(""); setMode("plan");
+          }}>{directory.providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+          <label>Model<select value={model?.id ?? ""} onChange={e => setModel(e.target.value)}>
+            {provider.models.map(m => <option key={m.id ?? ""} value={m.id ?? ""}>{m.id ?? "Provider default"}</option>)}
+          </select></label>
+          <label>Effort<select disabled={!provider.efforts.length} value={provider.efforts.includes(effort) ? effort : ""}
+            onChange={e => setEffort(e.target.value)}>
+            <option value="">{provider.efforts.length ? "Provider default" : "Unavailable"}</option>
+            {provider.efforts.map(level => <option key={level}>{level}</option>)}
+          </select></label>
+          <label>Mode<select value={selectedMode} onChange={e => setMode(e.target.value)}>
+            {model?.modes.map(value => <option key={value} value={value}>{MODE_NAMES[value]}</option>)}
+          </select></label>
+          <button className="primary" disabled={pending.has("create") || !selectedMode}>Start session</button>
+        </form>}
+      </>}
+      {id && !selected && !pollError && <p>Loading session…</p>}
+      {selected && <>
+        <header>
+          <h3>{selected.provider}{selected.model ? " · " + selected.model : ""}</h3>
+          <p className="wb-meta">{MODE_NAMES[selected.mode]} · {selected.effort ? selected.effort + " effort · " : ""}
+            {selected.outcome || selected.state} · {selected.turns} turns {selected.branch && " · " + selected.branch}</p>
+          <div className="wb-actions">
+            {selected.state === "active" && <>
+              <button disabled={!selected.interruptible || pending.has("interrupt:" + id)} onClick={() =>
+                void act("interrupt:" + id, async () => { await request(url + "/interrupt", { data: {} }); })}>
+                Interrupt
+              </button>
+              <button disabled={!selected.branch || working || ending} onClick={() => end("keep")}>Keep branch</button>
+            </>}
+            {(selected.state === "active" || selected.branch) &&
+              <button disabled={working || ending} onClick={() => end("discard")}>Discard</button>}
+          </div>
+          <Usage label="Session usage" telemetry={selected.telemetry} />
+        </header>
+        <div className="wb-log" aria-label="Session timeline" aria-live="polite">
+          {turns.map(turn => <section className="wb-turn" key={turn.key}>
+            {turn.number !== undefined && <h4>Turn {turn.number}{turn.outcome && " · " + turn.outcome}</h4>}
+            {turn.items.map(item => <TimelineItem key={item.key} item={item} approve={approve}
+              canApprove={selected.state === "active"} busy={approval => pending.has("approval:" + approval)} />)}
+            {turn.number !== undefined && <Usage label={"Turn " + turn.number + " usage"}
+              telemetry={selected.turn_telemetry[turn.key]} />}
+          </section>)}
+          <div ref={bottom} />
+        </div>
+        {selected.state === "active" && <form className="wb-composer" onSubmit={send}>
+          <label>Message<textarea disabled={working || ending} rows={3} maxLength={90_000}
+            value={message} onChange={e => setMessage(e.target.value)} /></label>
+          <button className="primary" disabled={working || ending || !message.trim()}>{working ? "Running…" : "Send"}</button>
+        </form>}
+      </>}
+    </section>
+  </div>;
+}

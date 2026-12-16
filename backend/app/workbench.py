@@ -1,0 +1,244 @@
+"""Interactive human sessions over the existing supervised session runtime."""
+import asyncio
+import threading
+from dataclasses import dataclass, field
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import database as db
+from .adapters.base import EFFORTS
+from .chat import guard
+from .gitsafe import GitError
+from .planning import Key, Strict
+from .sessions import KEPT, MODES, SessionError, SessionManager
+from .telemetry import accumulate, normalize
+
+
+class Start(Strict):
+    provider: Key
+    model: str | None = Field(default=None, min_length=1, max_length=128)
+    effort: Literal["low", "medium", "high", "xhigh"] | None = None
+    mode: Literal["plan", "ask", "auto"] = "plan"
+
+
+class Message(Strict):
+    text: str = Field(min_length=1, max_length=90_000)
+
+
+class Approval(Strict):
+    decision: Literal["allow", "allow_session", "deny"]
+
+
+class End(Strict):
+    outcome: Literal["keep", "discard"]
+
+
+@dataclass
+class Operation:
+    initial_turns: int | None = None  # None reserves an end operation
+    resolved: set[str] = field(default_factory=set)
+
+    def interruptible(self, turns: int) -> bool:
+        # send() clears cancellation before incrementing the turn counter.
+        return self.initial_turns is not None and turns > self.initial_turns
+
+
+def fail(exc: SessionError):
+    raise HTTPException(409, dict(code=exc.code, detail=exc.detail)) from None
+
+
+def owned(row, project_id):
+    if row is None or row.project_id != project_id or row.driver != "human":
+        raise HTTPException(404)
+    return row
+
+
+def view(row, operation=None):
+    branch = (row.workspace or {}).get("branch") if row.state == "active" or row.outcome in KEPT else None
+    return dict(id=row.id, provider=row.provider, model=row.model, effort=row.effort, mode=row.mode,
+                state=row.state, outcome=row.outcome, branch=branch, turns=row.turns, error=row.error,
+                running=operation is not None and operation.initial_turns is not None,
+                interruptible=operation is not None and operation.interruptible(row.turns),
+                telemetry=normalize(row.provider, row.usage), created_at=row.created_at, ended_at=row.ended_at)
+
+
+def choices(manager: SessionManager, spec):
+    modes = MODES[:MODES.index(spec.execution.mode_ceiling) + 1]
+    if not spec.permissions.agent_execution:
+        return []
+    options = {}
+    if not spec.permissions.local_models_only:
+        for name in spec.permissions.providers:
+            if name not in manager.adapters:
+                continue
+            factory = manager.adapters[name]
+            models = sorted({p.model for p in spec.preferences.values() if p.provider == name and p.model})
+            entry = manager.runtime_agents.get(name) if manager.runtime_agents else None
+            options[name] = dict(id=name, name=entry.name if entry else name,
+                                 efforts=[level for level in getattr(factory, "efforts", ()) if level in EFFORTS],
+                                 models=[dict(id=model, modes=modes) for model in (None, *models)])
+    for binding in dict.fromkeys((b.agent, b.model) for b in spec.execution.agent_bindings.values()):
+        name, model = binding
+        allowed = []
+        for mode in modes:
+            try:
+                manager._adapter_for(spec, name, model, mode, None)  # the same preflight used by start()
+            except SessionError:
+                continue
+            allowed.append(mode)
+        if allowed:
+            entry = manager.runtime_agents.get(name) if manager.runtime_agents else None
+            option = options.setdefault(name, dict(id=name, name=entry.name if entry else name,
+                                                  efforts=[], models=[]))
+            option["models"].append(dict(id=model, modes=allowed))
+    return list(options.values())
+
+
+def turn_telemetry(s, row):
+    records = s.execute(select(db.SessionEvent.sequence, db.SessionEvent.kind, db.SessionEvent.data)
+                        .where(db.SessionEvent.session_id == row.id,
+                               db.SessionEvent.kind.in_(("turn.started", "usage", "turn.completed",
+                                                         "turn.failed", "turn.interrupted")))
+                        .order_by(db.SessionEvent.sequence))
+    current, totals = None, {}
+    for sequence, kind, data in records:
+        if kind == "turn.started":
+            current = sequence
+        elif kind == "usage" and current is not None:
+            totals[current] = accumulate(totals.get(current), data)
+        elif kind != "usage":
+            current = None
+    return {key: normalize(row.provider, value) for key, value in totals.items()}
+
+
+def router(engine):
+    api = APIRouter(prefix="/api/projects/{project_id}/sessions", dependencies=[Depends(guard)])
+    operations: dict[str, Operation] = {}
+    lock = threading.Lock()
+
+    def project(request: Request, project_id: str):
+        spec = request.app.state.active.get(project_id)
+        if spec is None:
+            raise HTTPException(404)
+        return spec
+
+    def captured(row):
+        with lock:
+            return view(row, operations.get(row.id))
+
+    def idle(sid):
+        if sid in operations:
+            raise HTTPException(409, dict(code="busy", detail="This session already has an operation in progress"))
+
+    @api.get("")
+    def listing(request: Request, project_id: str, spec=Depends(project)):
+        with Session(engine) as s:
+            rows = s.scalars(select(db.AgentSession).filter_by(project_id=project_id, driver="human")
+                             .order_by(db.AgentSession.created_at.desc()).limit(100)).all()
+        return dict(sessions=[captured(row) for row in rows], providers=choices(request.app.state.sessions, spec),
+                    enabled=spec.permissions.agent_execution)
+
+    @api.post("", status_code=201)
+    def start(request: Request, project_id: str, data: Start, spec=Depends(project)):
+        manager = request.app.state.sessions
+        try:
+            if not spec.permissions.agent_execution:
+                raise SessionError("disabled", "agent execution is disabled for this project")
+            if MODES.index(data.mode) > MODES.index(spec.execution.mode_ceiling):
+                raise SessionError("mode", "mode is above the operator ceiling")
+            if not any(option["id"] == data.provider and any(
+                item["id"] == data.model and data.mode in item["modes"] for item in option["models"]
+            ) for option in choices(manager, spec)):
+                raise SessionError("provider", "provider or model is not allowed for this project")
+            sid = manager.start(spec=spec, project_id=project_id, provider=data.provider, model=data.model,
+                                effort=data.effort, mode=data.mode, driver="human")
+        except SessionError as exc:
+            fail(exc)
+        return captured(manager.row(sid))
+
+    @api.get("/{sid}")
+    def detail(project_id: str, sid: str, spec=Depends(project)):
+        with Session(engine) as s:
+            row = owned(s.get(db.AgentSession, sid), project_id)
+            return dict(captured(row), turn_telemetry=turn_telemetry(s, row))
+
+    @api.post("/{sid}/messages")
+    async def send(request: Request, project_id: str, sid: str, data: Message, spec=Depends(project)):
+        manager = request.app.state.sessions
+        with lock:
+            row = owned(manager.row(sid), project_id)
+            idle(sid)
+            operations[sid] = Operation(row.turns)
+
+        def run():
+            try:
+                return dict(outcome=manager.send(sid, data.text))
+            except SessionError as exc:
+                fail(exc)
+            finally:
+                with lock:
+                    operations.pop(sid, None)
+
+        # The request can disconnect while its author reattaches to the event log.
+        # Keep the reservation until the runtime thread finishes.
+        return await asyncio.shield(asyncio.to_thread(run))
+
+    @api.post("/{sid}/approvals/{approval_id}")
+    def resolve(request: Request, project_id: str, sid: str, approval_id: str, data: Approval, spec=Depends(project)):
+        manager = request.app.state.sessions
+        owned(manager.row(sid), project_id)
+        with lock:
+            operation = operations.get(sid)
+            if operation is not None and approval_id not in operation.resolved:
+                try:
+                    accepted = manager.resolve(sid, approval_id, data.decision)
+                except KeyError:  # the request expired or was interrupted while resolving it
+                    accepted = False
+                if accepted:
+                    operation.resolved.add(approval_id)
+                    return dict(accepted=True)
+        raise HTTPException(409, dict(code="approval", detail="Approval is no longer pending"))
+
+    @api.post("/{sid}/interrupt")
+    def interrupt(request: Request, project_id: str, sid: str, spec=Depends(project)):
+        manager = request.app.state.sessions
+        with lock:
+            row = owned(manager.row(sid), project_id)
+            operation = operations.get(sid)
+            if operation is not None and operation.interruptible(row.turns) and manager.interrupt(sid):
+                return dict(interrupted=True)
+        raise HTTPException(409, dict(code="state", detail="There is no turn to interrupt"))
+
+    @api.post("/{sid}/end")
+    def end(request: Request, project_id: str, sid: str, data: End, spec=Depends(project)):
+        manager = request.app.state.sessions
+        with lock:
+            row = owned(manager.row(sid), project_id)
+            idle(sid)
+            operations[sid] = Operation()
+        try:
+            if data.outcome == "keep":
+                if not (row.workspace or {}).get("branch"):
+                    raise SessionError("branch", "This session does not have a local branch to keep")
+                live = manager.live.get(sid)
+                if live is not None and live.failed_turn:
+                    raise SessionError("failed_turn", "A failed turn prevents branch review. The session is still open.")
+                manager.end(sid, "propose")
+            elif row.outcome in KEPT:
+                manager.discard_branch(sid, project_id)
+            else:
+                manager.end(sid, "discard")
+        except SessionError as exc:
+            fail(exc)
+        except (OSError, GitError):
+            raise HTTPException(409, dict(code="git", detail="The branch operation failed")) from None
+        finally:
+            with lock:
+                operations.pop(sid, None)
+        return captured(manager.row(sid))
+
+    return api

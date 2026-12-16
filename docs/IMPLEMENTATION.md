@@ -2,6 +2,14 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · C.5 workbench first slice on c5-ui
+
+Main Chat opens a per-project workbench for interactive sessions. The router reuses the project and origin guards, filters provider and model choices to the operator configuration, and calls SessionManager for effort, mode, approvals, cancellation and ending. It reserves each session for one turn or end operation at a time. Keep branch proposes through the existing review gate. The runtime removes branches with no changes.
+
+The browser reopens the selected session and replays the existing event feed from its sequence cursor. The timeline shows streamed assistant text, collapsed reasoning, bounded tool output, inline reported diffs, plans and approval decisions. Escape interrupts the current turn. Session and per-turn usage retain unavailable metrics. Browser refresh reattaches to a running backend. Backend restart resume and queued steering are later work.
+
+**Verification.** The requested combined backend run passed 72 tests. The final focused workbench run passed all 5 tests after adding the failed-turn Keep branch guard. All 15 Vitest tests, the TypeScript build, the Vite production build, and the Git whitespace check passed. Vite reported ignored React Query client directives. The backend suites used synthetic repositories with the model-call budget set to zero. No real agent or model ran. Live provider behavior and browser reattachment to a real CLI remain unverified.
+
 ## December 16, 2026 · C.5 runtime baseline: reasoning effort and Allow for session (mock only, branch `c-local`)
 
 The workbench slice needs two runtime features in the protected session files, so they land here first.

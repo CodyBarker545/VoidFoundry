@@ -110,6 +110,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
     api.include_router(intelligence.router(engine))
     api.include_router(tasks.router(engine))
     api.include_router(branches.router(engine))
+    api.include_router(__import__("backend.app.workbench", fromlist=("router",)).router(engine))
 
     @api.get("/api/health")
     def health():
