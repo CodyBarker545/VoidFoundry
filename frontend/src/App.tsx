@@ -1,6 +1,7 @@
 import { useState } from "react";
 import Chat from "./Chat";
 import Projects from "./Projects";
+import { ReadinessPanel } from "./projects/ReadinessPanel";
 import { ValidationPage } from "./Validation";
 import { AnalyticsPage } from "./Analytics";
 import { SettingsPage } from "./Settings";
@@ -66,7 +67,7 @@ type Project = {
   name: string;
   path: string;
   default: boolean;
-  execution_enabled: false;
+  execution_enabled: boolean;
   description: string;
   technologies: string[];
   specialties: string[];
@@ -234,6 +235,7 @@ export default function App() {
               {page === "Knowledge" && active && <KnowledgePage key={active.id} projectId={active.id} />}
               {page === "Settings" && <SettingsPage key={active?.id ?? ""} projectId={active?.id} />}
               {page === "Changes" && active && <ChangesPage key={active.id} projectId={active.id} />}
+              {page === "Projects" && active && <ReadinessPanel key={`readiness-${active.id}`} project={active} />}
               {page === "Projects" && active && workspace.data?.chat_available &&
                 <Projects key={active.id} project={active} select={id => {
                   localStorage.setItem("vf.project", id);
@@ -264,12 +266,12 @@ export default function App() {
                           </div>
                         )}
                         <div className="mt-5 flex gap-5 text-xs text-zinc-300">
-                          <span>
+                          {(overview || p !== active) && <span>
                             <LockKeyhole />{" "}
                             {p.execution_enabled === false
                               ? "Execution disabled"
                               : "Execution unavailable"}
-                          </span>
+                          </span>}
                           {online && (
                             <span>
                               <Database /> SQLite {health.data?.database}

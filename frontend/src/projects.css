@@ -15,3 +15,7 @@
 .studio .gridRoles { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin:18px 0; }
 .studio .notice,.studio [role=alert] { color:#f0c485; }
 .studio [role=alert],.studio [role=status] { position:sticky; top:8px; background:#28232e; padding:12px; z-index:2; }
+.readiness h2 { margin-top:0; }
+.readiness ul { padding-left:1.4rem; }
+.readiness ul[aria-label="Readiness checklist"] { list-style:none; padding-left:0; }
+.readiness .record svg { display:inline-block; vertical-align:text-bottom; }

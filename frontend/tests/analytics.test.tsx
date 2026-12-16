@@ -63,6 +63,26 @@ test("aggregates per provider and model and shows missing metrics as unavailable
   expect(cells(list, "2026-12-04T10:00:00").slice(4)).toEqual(["1", "unavailable", "unavailable", "unavailable", "unavailable"]);
 });
 
+test("shows reported tool calls and denials, including zero and partial coverage", async () => {
+  mockReads(() => ok({ sessions: [
+    { ...sessions[0], tool_calls: 6, denials: 0 },
+    { ...sessions[1], tool_calls: 2, denials: 1 },
+    { ...sessions[2], tool_calls: null },
+    sessions[3],
+  ] }));
+  mount(<AnalyticsPage projectId="p" />);
+  const totals = await screen.findByLabelText("Totals");
+  expect(totals.textContent).toContain("Tool calls8 (2 of 4 sessions report)");
+  expect(totals.textContent).toContain("Denials1 (2 of 4 sessions report)");
+  const byProvider = screen.getByRole("table", { name: "By provider" });
+  expect(cells(byProvider, "claude").slice(2, 4)).toEqual(["8 (2 of 3 sessions report)", "1 (2 of 3 sessions report)"]);
+  const byModel = screen.getByRole("table", { name: "By provider and model" });
+  expect(cells(byModel, "claude / opus").slice(2, 4)).toEqual(["8", "1"]);
+  const list = screen.getByRole("table", { name: "Sessions" });
+  expect(cells(list, sessions[0].created_at).slice(5, 7)).toEqual(["6", "0"]);
+  expect(cells(list, sessions[2].created_at).slice(5, 7)).toEqual(["unavailable", "unavailable"]);
+});
+
 test("sorts sessions by date, provider and tokens with unavailable tokens last", async () => {
   mockReads(() => ok({ sessions }));
   mount(<AnalyticsPage projectId="p" />);

@@ -2,6 +2,18 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Sprint 1 analytics session counters
+
+Analytics displays tool calls and denials from the session listing. A mixed-response fixture verifies totals, provider and model breakdowns, per-session counts, reported zeroes and missing values. The totals now describe availability in terms of which sessions report each metric.
+
+All six Analytics tests passed in the 123-test frontend suite, and the production build passed. The current backend listing still omits both fields, so live counter display awaits the backend addition.
+
+## December 16, 2026 · Sprint 1 project readiness on Projects
+
+Projects reads the selected project's readiness independently of chat availability. The checklist shows statuses, details and paths, including uncommitted files. The operator can refresh, review prior activation records and confirm a level 1 record with an optional note when all checks allow it. Execution state and the transition from activated to active come from the API. Levels 2–4 remain separate decisions.
+
+Mock verification covered seven readiness cases and five Projects and App tests in the 122-test frontend suite. The production build passed. Live readiness and activation against the backend are unverified.
+
 ## December 16, 2026 · Milestone D round 2 fixes: revert outcome, record failure, refusal tests (mock only, branch `c-local`, Claude lane)
 
 **1. A failed revert keeps the validation outcome** (`integration.py` `Integrations.revert`, Alembic `k570`, `database.Integration.revert_reason`). New nullable `integrations.revert_reason` holds the fixed code of the last refused revert (cleared by a successful one). A refusal from `merged`, `validated` or `revert_failed` sets `state` `revert_failed` and `reason` as before (and `revert_reason` to the same code). A refusal from `validation_failed` (also after an automatic `revert_on_failure` revert that was refused) leaves `state` `validation_failed` and `reason` `checks_failed` or `validation_error` untouched and sets only `revert_reason`; `can_revert` stays true. Response shape change, exactly: the `Integration` object gains `revert_reason: string | null`. `state` values and meanings are unchanged, except that `validation_failed` is now also what a failed revert of a validation-failed merge shows (before, it became `revert_failed` and lost `checks_failed`). The 409 revert body is unchanged.

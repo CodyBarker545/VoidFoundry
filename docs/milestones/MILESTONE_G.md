@@ -44,6 +44,8 @@ Readiness checks, activation records, catalog editing for execution settings beh
 ## Frontend deliverables
 Readiness checklist and activation controls on the Projects page.
 
+Sprint 1 adds the per-project checklist, manual refresh and activation history. The level 1 record requires confirmation and a clear checklist. Projects displays the catalog execution state and the limits of local mode. It shows active after the API reports the first supervised task complete. Levels 2–4 are shown as later decisions. Verified with mocked responses.
+
 ## Database requirements
 `activations` (project, level, settings hash, approver, time).
 
