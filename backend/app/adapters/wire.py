@@ -32,7 +32,12 @@ def identifier(value):
 
 
 def relative(ctx, path):
-    return string(path).removeprefix(ctx.ref.path + "/")
+    path = string(path)
+    if not ctx.local:
+        return path.removeprefix(ctx.ref.path + "/")
+    # Windows: either separator, drive letter in any case.
+    norm, root = path.replace("\\", "/"), ctx.ref.path.replace("\\", "/").rstrip("/")
+    return norm[len(root) + 1:] if norm.lower().startswith(root.lower() + "/") else norm
 
 
 def unique(pairs):
@@ -77,6 +82,11 @@ class Wire:
 
     def launch(self, ctx: SessionContext, argv: list[str]):
         status = require_ready(ctx.worker)
+        if ctx.local:
+            # Trusted local mode: no isolation evidence exists or is claimed (§2).
+            require(getattr(ctx.worker, "local", False) and self.process is None and not self.failed)
+            self.process = ctx.worker.spawn(ctx.ref, argv)
+            return
         if not (status.proxy and status.versions.get(self.name) == self.version and
                 all(status.checks.get(k) for k in ("escape_tests", "native_sandbox", "platform_settings"))):
             raise WorkerUnavailable("provider isolation or version unverified")

@@ -12,6 +12,7 @@ from . import database as db
 from .chat import guard
 from .execution import ACTIVE, ERRORS
 from .planning import Key, Strict
+from .telemetry import normalize
 
 
 class Start(Strict):
@@ -26,7 +27,7 @@ def execution_view(ex, patch=None, events=None):
                 task_key=ex.task_key, attempt=ex.attempt, state=ex.state, role=contract["role"],
                 title=contract["title"], provider=ex.provider, model=ex.model,
                 error=ex.error, error_text=ERRORS.get(ex.error) if ex.error else None,
-                usage=ex.usage, output=ex.output, created_at=ex.created_at, started_at=ex.started_at,
+                usage=ex.usage, telemetry=normalize(ex.provider, ex.usage), output=ex.output, created_at=ex.created_at, started_at=ex.started_at,
                 finished_at=ex.finished_at, base_revision=contract["base_revision"],
                 patch=dict(id=patch.id, sha256=patch.sha256, files=len(patch.manifest["files"]),
                            status=patch.status) if patch else None)

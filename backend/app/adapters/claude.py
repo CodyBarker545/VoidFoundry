@@ -5,11 +5,14 @@ import uuid
 from hashlib import sha256
 
 from ..events import event
+from ..local import is_push
 from ..scope import normalize
 from ..secretscan import find_secret
 from .wire import Wire, counts, identifier, model_name, relative, require, string
 
-MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits"}
+MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits", "full": "bypassPermissions"}
+# Local mode (C25): added to the operator's own permission rules; deny rules win over allow rules.
+PUSH_DENY = ["Bash(git push)", "Bash(git push:*)", "Bash(git -C:* push:*)"]
 TOOLS = {"Bash": "shell", "Read": "read", "Glob": "search", "Grep": "search", "Edit": "edit",
          "Write": "write", "MultiEdit": "edit", "TodoWrite": "todo", "Agent": "subagent",
          "Task": "subagent", "WebSearch": "web", "WebFetch": "web"}
@@ -29,6 +32,8 @@ class ClaudeAdapter(Wire):
         self.sequence = 0
         self.seen = set()
         self.images = []
+        self.early = []
+        self.cli_version = None
 
     def control(self, subtype, **fields):
         self.sequence += 1
@@ -40,7 +45,7 @@ class ClaudeAdapter(Wire):
         key = self.control(subtype, **fields)
         for msg in self.receive(ctx):
             if msg.get("type") == "system":
-                self.system(msg, ctx)
+                self.early.append(self.system(msg, ctx))
                 continue
             require(msg["type"] == "control_response")
             reply = msg["response"]
@@ -50,14 +55,21 @@ class ClaudeAdapter(Wire):
     def start(self, ctx):
         self.ceiling = ctx.mode_ceiling or ctx.mode
         self.session = self.resume if self.resume and not self.fork else str(uuid.UUID(ctx.ref.session_id))
-        settings = {"sandbox": {"enabled": True, "failIfUnavailable": True,
-                                "allowUnsandboxedCommands": False,
-                                "autoAllowBashIfSandboxed": ctx.mode == "auto"},
-                    "disableAllHooks": True}
         argv = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                 "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
-                "--permission-mode", MODES[ctx.mode], "--setting-sources", "", "--strict-mcp-config",
-                "--settings", json.dumps(settings, separators=(",", ":"))]
+                "--permission-mode", MODES[ctx.mode]]
+        if ctx.local:
+            # The operator's own settings, sign-in and MCP servers load as usual (C22); the
+            # platform only adds push denial on top. Claude has no OS sandbox on Windows.
+            settings = {"permissions": {"deny": PUSH_DENY}}
+        else:
+            require(ctx.mode != "full")
+            settings = {"sandbox": {"enabled": True, "failIfUnavailable": True,
+                                    "allowUnsandboxedCommands": False,
+                                    "autoAllowBashIfSandboxed": ctx.mode == "auto"},
+                        "disableAllHooks": True}
+            argv.extend(["--setting-sources", "", "--strict-mcp-config"])
+        argv.extend(["--settings", json.dumps(settings, separators=(",", ":"))])
         if ctx.model:
             argv.extend(["--model", model_name(ctx.model)])
         if self.resume:
@@ -71,6 +83,8 @@ class ClaudeAdapter(Wire):
             self.ack(ctx, "initialize", hooks=None)
             yield event("session.resumed" if self.resume and not self.fork else "session.started",
                         provider=self.name, provider_session=self.session, model=ctx.model, mode=ctx.mode)
+            yield from (e for e in self.early if e.kind == "session.cli")
+            self.early.clear()
         except Exception:
             self.abort()
             raise
@@ -117,8 +131,16 @@ class ClaudeAdapter(Wire):
         elif tool == "Bash":
             kind = "command"
             command = string(data["command"])
-            eligible = eligible and len(command) <= 4000 and not data.get("dangerouslyDisableSandbox")
-            details["command"] = command if eligible else "[unavailable]"
+            # Agents never push (C25); the request is recorded and always declined.
+            eligible = (eligible and len(command) <= 4000 and not data.get("dangerouslyDisableSandbox")
+                        and not is_push(command))
+            details["command"] = command if eligible or is_push(command) else "[unavailable]"
+            if is_push(command):
+                details["push"] = True
+        elif ctx.local and tool.startswith("mcp__"):
+            # Your own MCP servers (Blender, Godot) in local mode: the approver decides (C22).
+            kind = "mcp"
+            details["tool"] = tool
         else:
             kind = ("mode_change" if tool in ("EnterPlanMode", "ExitPlanMode") else
                     "mcp" if tool.startswith("mcp__") else "network" if tool in ("WebFetch", "WebSearch")
@@ -137,7 +159,14 @@ class ClaudeAdapter(Wire):
             if "permissionMode" in msg:
                 require(msg["permissionMode"] == MODES[ctx.mode])
             if "claude_code_version" in msg:
-                require(msg["claude_code_version"] == self.version)
+                version = string(msg["claude_code_version"])
+                if not ctx.local:
+                    require(version == self.version)
+                elif self.cli_version is None:
+                    # Local mode uses your installed CLI: record it, warn if fixtures do not cover it.
+                    self.cli_version = version
+                    return event("session.cli", provider=self.name, version=version,
+                                 verified=version == self.version, fixture_version=self.version)
         if msg["subtype"] == "compact_boundary":
             return event("context.usage", compacted=True)
         return event("provider.other", method=string(msg["subtype"]))
@@ -190,7 +219,7 @@ class ClaudeAdapter(Wire):
         self.images.clear()
         self.write(dict(type="user", uuid=turn, session_id=self.session, parent_tool_use_id=None,
                         message=dict(role="user", content=blocks)))
-        calls, interrupted = {}, None
+        calls, interrupted, requests = {}, None, 0
 
         def interrupt():
             nonlocal interrupted
@@ -220,6 +249,7 @@ class ClaudeAdapter(Wire):
                     else:
                         yield event("provider.other", method=string(delta["type"]))
                 elif part["type"] == "message_start":
+                    requests += 1  # one per model request in this turn
                     usage = counts(part["message"].get("usage", {}), TOKENS)
                     if usage:
                         yield event("context.usage", **usage)
@@ -235,7 +265,10 @@ class ClaudeAdapter(Wire):
                 if msg.get("usage") is not None:
                     usage = counts(msg["usage"], TOKENS)
                     if usage:
-                        yield event("usage", **usage)
+                        cost = msg.get("total_cost_usd")
+                        if type(cost) in (int, float) and 0 <= cost < 10_000:
+                            usage["cli_cost_usd"] = float(cost)  # the CLI's own estimate
+                        yield event("usage", **usage, requests=requests)
                 failed = msg["is_error"] or string(msg["subtype"]) != "success"
                 if interrupted:
                     yield event("turn.interrupted", turn_id=turn)

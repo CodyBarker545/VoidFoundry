@@ -10,6 +10,12 @@ mode at or below the operator ceiling, contract bound to the current policy, wor
 (every isolation check passed). During a session: turn, tool-call, wall-clock, call-budget
 and repeated-denial limits. At the end: Discard deletes the workspace; Propose runs the
 exit gate on the diff computed in the worker and keeps the patch only if it is clean.
+
+Trusted local mode (C20-C25, additive): with `execution.mode: local` the session uses the
+LocalWorker (a Git worktree on branch vf/<id>). Propose commits to that branch, runs the same
+review checks and keeps the worktree; the operator then merges or discards it explicitly.
+Push requests are always denied by the platform. Full access exists only for human sessions
+in local mode when the catalog sets `allow_full_access`.
 """
 import threading
 import time
@@ -25,11 +31,16 @@ from .adapters.base import Adapter, SessionContext
 from .events import event
 from .execution import OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
+from . import local as localmode
+from .telemetry import accumulate, normalize
 from .scope import writable
 from .secretscan import find_secret
 from .worker import Worker, WorkerUnavailable, WorkspaceRef, project_user, require_ready, workspace_path
 
 MODES = ("plan", "ask", "auto")
+FULL = "full"  # local mode only, human sessions only, allow_full_access only
+PLATFORM = "platform"
+KEPT = ("proposed", "blocked")  # local-mode outcomes whose branch waits for merge or discard
 CONTRACT = "task-contract"
 MAX_DENIALS = 10
 LIVE_STATES = ("starting", "active")
@@ -65,10 +76,21 @@ class _Live:
 
 
 class SessionManager:
-    def __init__(self, engine, worker: Worker, adapters: dict[str, Callable[[], Adapter]], budget=None):
+    def __init__(self, engine, worker: Worker, adapters: dict[str, Callable[[], Adapter]], budget=None,
+                 local: Worker | None = None):
         self.engine, self.worker, self.adapters, self.budget = engine, worker, adapters, budget
+        self.local = local
         self.live: dict[str, _Live] = {}
         self.lock = threading.Lock()
+
+    def worker_for(self, spec) -> Worker:
+        """execution.mode picks the worker. Without a local worker everything uses `worker`."""
+        if spec.execution.mode == "local" and self.local is not None:
+            return self.local
+        return self.worker
+
+    def _worker_of(self, ref) -> Worker:
+        return self.local if ref is not None and ref.user == localmode.LOCAL_USER and self.local else self.worker
 
     # ------------------------------------------------------------ persistence
     def _record(self, sid, ev, s=None):
@@ -101,13 +123,19 @@ class SessionManager:
     # ------------------------------------------------------------ start
     def start(self, *, spec, project_id: str, provider: str, mode: str, driver: str,
               contract: TaskContract | None = None, execution_id: str | None = None,
-              upstream: tuple[str, ...] = (), model: str | None = None) -> str:
+              upstream: tuple[str, ...] = (), model: str | None = None,
+              upstream_branches: tuple[str, ...] = ()) -> str:
         pol = spec.execution
+        worker = self.worker_for(spec)
+        local = getattr(worker, "local", False)
         if not spec.permissions.agent_execution:
             raise SessionError("disabled", "agent execution is disabled for this project")
         if provider not in spec.permissions.providers or provider not in self.adapters:
             raise SessionError("provider", "provider not allowed for this project")
-        if mode not in MODES or MODES.index(mode) > MODES.index(pol.mode_ceiling):
+        if mode == FULL:
+            if not (pol.allow_full_access and local and driver == "human"):
+                raise SessionError("mode", "full access is not enabled for this project")
+        elif mode not in MODES or MODES.index(mode) > MODES.index(pol.mode_ceiling):
             raise SessionError("mode", f"mode {mode!r} is above the operator ceiling {pol.mode_ceiling!r}")
         if driver == "task":
             if contract is None or contract.project_id != project_id:
@@ -122,8 +150,10 @@ class SessionManager:
                 raise SessionError("base", "project has no committed base revision") from None
         else:
             raise SessionError("driver", "unknown driver")
+        if upstream_branches and not local:
+            raise SessionError("driver", "upstream branches need local mode")
         try:
-            require_ready(self.worker)
+            require_ready(worker)
         except WorkerUnavailable as exc:
             raise SessionError("worker", str(exc)) from None
 
@@ -135,13 +165,16 @@ class SessionManager:
                                   tool_calls=0, denials=0))
         ref = None
         try:
-            ref = self.worker.create_workspace(spec.root, project_id, sid, base)
+            if upstream_branches:
+                ref = worker.create_workspace(spec.root, project_id, sid, base, upstream=upstream_branches)
+            else:
+                ref = worker.create_workspace(spec.root, project_id, sid, base)
             for diff in upstream:
-                self.worker.apply_patch(ref, diff)
-            start_tree = self.worker.start_tree(ref)
+                worker.apply_patch(ref, diff)
+            start_tree = worker.start_tree(ref)
             self._update(sid, workspace=ref.model_dump(), start_tree=start_tree)
             adapter = self.adapters[provider]()
-            ctx = SessionContext(worker=self.worker, ref=ref, mode=mode, model=model,
+            ctx = SessionContext(worker=worker, ref=ref, mode=mode, model=model, local=local,
                                  mode_ceiling=pol.mode_ceiling,
                                  allowed_models=tuple(p.model for p in spec.preferences.values()
                                                       if p.provider == provider and p.model),
@@ -160,6 +193,8 @@ class SessionManager:
                     self._update(sid, provider_session=ev.data.get("provider_session"),
                                  model=ev.data.get("model") or model)
                 self._record(sid, ev)
+            if local:
+                self._local_warnings(sid, spec, mode)
             self._update(sid, state="active")
             return sid
         except Exception as exc:
@@ -173,12 +208,24 @@ class SessionManager:
                 raise
             raise SessionError("start", "the session could not be started") from exc
 
+    def _local_warnings(self, sid, spec, mode):
+        try:
+            if localmode.dirty(spec.root):
+                self._record(sid, event("session.warning", code="dirty_checkout",
+                                        text="The main checkout has uncommitted changes; the agent "
+                                             "starts from the last commit and will not see them."))
+        except GitError:
+            pass
+        if mode == FULL:
+            self._record(sid, event("session.warning", code="full_access",
+                                    text="Full access: nothing asks for approval in this session."))
+
     def _fail(self, sid, ref, error):
         with self.lock:
             self.live.pop(sid, None)
         if ref is not None:
             try:
-                self.worker.discard(ref)
+                self._worker_of(ref).discard(ref)
             except OSError:
                 pass
         self._update(sid, state="failed", error=error, ended_at=db.now())
@@ -190,7 +237,9 @@ class SessionManager:
         with Session(self.engine) as s, s.begin():
             s.add(db.SessionApproval(session_id=sid, request_id=request_id, kind=kind, details=details))
         self._record(sid, event("approval.requested", request_id=request_id, kind=kind, details=details))
-        if live.driver == "task":
+        if kind == "command" and (details.get("push") or localmode.is_push(str(details.get("command", "")))):
+            decision, decided_by, reason = "deny", PLATFORM, "agents never push"
+        elif live.driver == "task":
             decision, reason = contract_decision(live.contract, kind, details)
             decided_by = CONTRACT
         else:
@@ -292,7 +341,8 @@ class SessionManager:
             if ev.kind in ("turn.completed", "turn.interrupted", "turn.failed"):
                 outcome = ev.kind.split(".")[1]
             if ev.kind == "usage":
-                self._update(sid, usage=ev.data)
+                # Sum over turns (previously the latest turn replaced earlier ones).
+                self._update(sid, usage=accumulate(self.row(sid).usage, ev.data))
         return outcome
 
     def interrupt(self, sid: str) -> bool:
@@ -322,7 +372,8 @@ class SessionManager:
         if live is None:
             raise SessionError("state", "session is not active")
         live.ctx.cancel.set()
-        result, final = None, "discarded"
+        result, final, keep = None, "discarded", False
+        worker = live.ctx.worker
         try:
             live.adapter.close(live.ctx)
         except Exception:
@@ -335,7 +386,7 @@ class SessionManager:
                 raise SessionError("failed_turn")
             if outcome == "propose" and error is None:
                 row = self.row(sid)
-                raw, numstat, diff = self.worker.changes(live.ctx.ref, row.start_tree)
+                raw, numstat, diff = worker.changes(live.ctx.ref, row.start_tree)
                 allow, task, deny = self._scope(live)
                 pol = live.spec.execution
                 limits = live.contract.limits if live.contract else pol
@@ -344,25 +395,76 @@ class SessionManager:
                                          claimed=claimed, base_revision=row.base_revision,
                                          start_tree=row.start_tree)
                 final = "rejected" if result["violations"] else "proposed"
+                if live.ctx.local:
+                    # Review gate (C23): findings travel with the branch; out-of-scope or protected
+                    # changes block the merge until the operator confirms them.
+                    keep = bool(result["manifest"]["files"])
+                    final = ("blocked" if result["violations"] else "proposed") if keep else "no_changes"
+                    result["branch"] = live.ctx.ref.branch
+                    result["findings"] = result["violations"]
+                    result["manifest"]["branch"] = live.ctx.ref.branch
+                result["telemetry"] = normalize(row.provider, self.row(sid).usage)
                 self._record(sid, event("checkpoint.created", tree=row.start_tree,
                                         patch_sha256=result["manifest"]["patch_sha256"],
                                         files=len(result["manifest"]["files"]),
                                         violations=result["violations"]))
-                if final == "proposed" and live.execution_id and result["manifest"]["files"]:
+                if final in KEPT and live.execution_id and result["manifest"]["files"]:
                     with Session(self.engine) as s, s.begin():
                         s.add(db.Patch(execution_id=live.execution_id, project_id=row.project_id,
                                        base_revision=row.base_revision,
                                        sha256=result["manifest"]["patch_sha256"], manifest=result["manifest"],
-                                       diff=result["diff"], violations=[], status="proposed"))
+                                       diff=result["diff"], violations=result["violations"], status=final))
         finally:
             try:
-                self.worker.discard(live.ctx.ref)
-            except OSError:
+                if not keep:
+                    worker.discard(live.ctx.ref)
+            except (OSError, GitError):
                 error = error or "cleanup"
             self._record(sid, event("session.ended", outcome=final, error=error))
             self._update(sid, state="failed" if error else "ended", outcome=final, error=error,
                          ended_at=db.now())
         return result
+
+    # ------------------------------------------------------------ local branches (C24)
+    def kept(self, sid: str, project_id: str):
+        """A local session whose branch waits for the operator: (row, ref)."""
+        row = self.row(sid)
+        if (row is None or row.project_id != project_id or row.state != "ended" or row.outcome not in KEPT
+                or not row.workspace or row.workspace.get("user") != localmode.LOCAL_USER or self.local is None):
+            raise SessionError("state", "no branch is waiting for review in this session")
+        return row, WorkspaceRef.model_validate(row.workspace)
+
+    def merge(self, sid: str, project_id: str, root, target: str, *, confirm: bool = False) -> dict:
+        """Merge a reviewed session branch on the operator's explicit request (--no-ff).
+        Blocked findings need `confirm`. Conflicts abort the merge and are reported."""
+        row, ref = self.kept(sid, project_id)
+        if row.outcome == "blocked" and not confirm:
+            raise SessionError("findings", "review-gate findings must be confirmed before merging")
+        result = localmode.merge(root, ref.branch, target)
+        self._record(sid, event("session.warning", code="merged" if result["merged"] else "merge_conflict",
+                                target=target, conflicts=result["conflicts"][:100],
+                                confirmed_findings=row.outcome == "blocked"))
+        if result["merged"]:
+            self.local.discard(ref)  # cleanup on merge: worktree and (merged) branch
+            self._update(sid, outcome="merged")
+        return result
+
+    def discard_branch(self, sid: str, project_id: str) -> None:
+        _, ref = self.kept(sid, project_id)
+        self.local.discard(ref)
+        self._record(sid, event("session.warning", code="discarded"))
+        self._update(sid, outcome="discarded")
+
+    def integrate(self, project_id: str, root, name: str, base: str, sids: list[str], *,
+                  confirm: bool = False) -> dict:
+        """Integration branch for a run: session branches merged in the given (dependency) order."""
+        branches = []
+        for sid in sids:
+            row, ref = self.kept(sid, project_id)
+            if row.outcome == "blocked" and not confirm:
+                raise SessionError("findings", "review-gate findings must be confirmed before merging")
+            branches.append(ref.branch)
+        return localmode.integrate(root, name, base, branches)
 
     # ------------------------------------------------------------ restart
     def recover(self, project_ids=()) -> None:
@@ -372,6 +474,17 @@ class SessionManager:
             s.execute(update(db.AgentSession).where(db.AgentSession.state.in_(LIVE_STATES))
                       .values(state="interrupted", error="interrupted", ended_at=db.now()))
             known = set(project_ids) | set(s.scalars(select(db.AgentSession.project_id).distinct()))
+            kept = {}
+            for pid, sid in s.execute(select(db.AgentSession.project_id, db.AgentSession.id).where(
+                    db.AgentSession.state == "ended", db.AgentSession.outcome.in_(KEPT))):
+                kept.setdefault(pid, set()).add(sid)
+        if self.local is not None:
+            # Local mode: worktrees and vf/ branches of sessions not waiting for review are orphans.
+            for pid in set(known) | set(self.local.roots):
+                try:
+                    self.local.orphans(pid, kept.get(pid, ()))
+                except (GitError, OSError):
+                    pass
         if not known:
             return
         if not self.worker.status().ready:

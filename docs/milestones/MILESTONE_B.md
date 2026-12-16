@@ -24,9 +24,9 @@ Milestone A. Read [ORCHESTRATION.md](../ORCHESTRATION.md) and [SECURITY.md](../S
 | `[x]` | Conversational revisions as patches | `plans.apply_patch`; `test_acceptance_workflow` |
 | `[x]` | Approval invalidation by dependency-aware fingerprints | `plans.fingerprints`; `test_plan_fingerprints_propagate_downstream` |
 | `[x]` | Hybrid routing (`/help`, `/agents`, `/plan`, `/search`, `@role`, else one orchestrator call) | `orchestration.route`; `test_deterministic_routing` |
-| `[~]` | Context and model-call budgets | 46,000-character prompt cap, section and history caps, `VF_MODEL_CALL_BUDGET` call count. No token budget; usage stored on messages but not aggregated |
+| `[~]` | Context and model-call budgets | 46,000-character prompt cap, section and history caps, `VF_MODEL_CALL_BUDGET` call count. No token budget; chat usage stored on messages but not aggregated. Agent sessions now aggregate token telemetry (`telemetry.py`, C) |
 | `[D]` | Conversation summarization | Deferred to F (OD5). History is trimmed oldest-first today |
-| `[ ]` | Persistent knowledge index and freshness flags | Index is in memory and rebuilt on demand. Moved to B.5 |
+| `[x]` | Persistent knowledge index and freshness flags | Moved to B.5 and done there: persistent FTS, analyzed section hashes, stale citations |
 
 Verification: mock walkthrough in the browser and 5 operator-approved real Claude Code calls ([IMPLEMENTATION.md](../IMPLEMENTATION.md) B2). Codex chat is mock-verified only.
 

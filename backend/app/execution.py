@@ -120,7 +120,8 @@ class ExecutionOutput(Strict):
 
 # Runtime fields added in Milestone C. At their defaults they are left out of the hash, so
 # approvals bound before they existed stay valid; any non-default value changes the hash.
-RUNTIME_DEFAULTS = dict(mode_ceiling="plan", max_turns=20, max_tool_calls=400, session_timeout=1800)
+RUNTIME_DEFAULTS = dict(mode_ceiling="plan", max_turns=20, max_tool_calls=400, session_timeout=1800,
+                        mode="local", allow_full_access=False)
 
 
 def policy_hash(spec) -> str:
@@ -825,7 +826,8 @@ class Executor:
             patch = s.scalar(select(db.Patch).filter_by(execution_id=ex.id)) if ex else None
             result.append(dict(task=key, summary=(ex.output or {}).get("summary", "") if ex else "",
                                files=[f["path"] for f in patch.manifest["files"]] if patch else [],
-                               diff=patch.diff if patch else ""))
+                               diff=patch.diff if patch else "",
+                               branch=patch.manifest.get("branch") if patch else None))
         return result
 
     def finish(self, execution_id, state, error, output, usage):

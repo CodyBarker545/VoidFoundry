@@ -2,6 +2,59 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 15, 2026 · First real local runs and token benchmark (branch `c-local`)
+
+Operator-approved real runs on synthetic repositories only (created under `VoidFoundryWorkspaces\scratch`, deleted afterwards). Full method, numbers and recommendations: [BENCHMARKS.md](BENCHMARKS.md). Not committed.
+
+* **Claude Code 2.1.347, local mode:** passed. One turn, correct `greet` implementation on `vf/<session>`, review gate clean, main checkout untouched, worktree and branch discarded. Four further benchmark runs (one native, three through Void Foundry). One Void Foundry run failed after its first request with a strict-parser rejection (`protocol`); it has not recurred, and the benchmark harness now records the rejecting check.
+* **Codex 0.130.0, local mode:** two fixes. The local start check rejected `~/.codex/memories`, a writable root that the operator's own configuration adds; it now accepts the worktree and the Codex home only. A failed turn now carries Codex's error category (`reason`, `http_status`, never message text). The turn still fails: the model configured in the operator's Codex `config.toml` is rejected for ChatGPT-account sign-in (HTTP 400). The native `codex exec` fails the same way, so this is configuration; no tokens were used.
+* **Token investigation:** the reported ~152k tokens of the first Claude run were 8 uncached input, 38,322 cache writes and 113,575 cache reads across 4 model requests. Each request re-reads Claude Code's ~34k native prefix: built-in tools 22.8k, skills 6.6k (including 15 synced from claude.ai), system prompt 3.1k. Void Foundry adds about 1.6k per request, the `--permission-prompt-tool stdio` approval tool. A further ~1.6k is the operator's claude.ai MCP connector, which `claude -p` misses only because it sends before connecting. Human sessions carry no Void Foundry prompt text; agent sessions get no inlined project documentation.
+* **Changes:**
+  * `telemetry.py`: one schema (`uncached_input`, `cache_write`, `cache_read`, `output`, `reasoning_output`, `requests`, `turns`, `cli_cost_usd`, `unavailable`). Exposed in the Propose result, `GET …/sessions/{id}/review` and task execution views.
+  * Claude records requests per turn and the CLI's cost estimate.
+  * Codex turn usage is now the growth of the thread total. It was the last request only, so multi-request turns were under-counted.
+  * Session usage sums turns; it previously kept only the latest turn. This is a behavior change in `sessions.py`.
+  * Task prompts keep only fields the agent can act on: 3,682 → 3,125 characters for a typical contract.
+  * Discard removes the emptied project folder under `worktrees`.
+* **Checks:** see the table below for the suite after these changes. New `test_telemetry.py` (6 tests) and Codex root and failure-reason tests in `test_local.py`.
+* **Not done:** a direct-session HTTP route and chat routing for trivial requests (C.5 / C13); Codex measurements.
+* **Crash:** the operator's PC crashed during the full-suite run. Afterwards, the empty project folders and the `.git` remnants of the synthetic benchmark repositories were removed.
+
+| Check | Result |
+|---|---|
+| `pytest backend/tests -q` | 382 passed, 15 skipped (opt-in worker escape tests), 0 failed in 410 s. The first run after the crash had 2 failures, both exact-dict assertions on session usage, which now also records `turns`; the tests were updated |
+
+## December 15, 2026 · Milestone C local mode C20–C25 (mock only, branch `c-local`)
+
+Trusted local mode: agents in Git worktrees on Windows, one branch per session, merged only on request. No model was called (`VF_MODEL_CALL_BUDGET=0`), no real CLI was started, and only synthetic repositories were used. Not committed.
+
+Before this work the `vf-worker` WSL distribution was unregistered at the operator's request (`wsl --unregister vf-worker`; its virtual disk and install folder are gone). The downloaded Ubuntu image in `VoidFoundryWorkspaces\wsl\images` was kept. `scripts/worker/` and the opt-in `test_worker_escape.py` stay for a later isolated mode.
+
+| Check | Result |
+|---|---|
+| `pytest backend/tests -q` (TEMP/TMP in VoidFoundryWorkspaces) | 374 passed, 15 skipped (opt-in worker escape tests), 0 failed in 435 s |
+| `test_local.py` | 43 passed (new) |
+| `npm test --prefix frontend` | 11 passed (4 files); frontend unchanged. Run through a temporary junction to the main checkout's `node_modules`, removed afterwards |
+| Production build | Passed (existing React Query directive warnings) |
+| Alembic, disposable database | upgrade head (f520), `check`, downgrade e510, upgrade, downgrade base, upgrade, `check`: passed. No new revision: local mode needs no schema change |
+| `verify.py`, disposable database at head | Passed |
+| Managed repositories | `HEAD` and status hashes of Game and ChampionsInsight unchanged |
+
+What was built:
+
+* **C20** `backend/app/local.py`: `LocalWorker` implements the existing `Worker` protocol. `LocalProcess` starts the CLI through a small Python gate that waits until it belongs to a kill-on-close job object, then streams stdin/stdout; killing the job ends the whole tree (tested with a grandchild process). Only `claude` and `codex` resolve, to native `.exe` files (`providers.CLI` paths or `VF_CLAUDE_EXE`/`VF_CODEX_EXE`); `.cmd`/`.ps1` shims are refused because they need a shell. The environment is yours minus `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY` and `VF_*`, so CLIs use their own sign-in and never API billing. `execution.mode: local | isolated` (default `local`) selects the worker through `SessionManager.worker_for`.
+* **C21** Worktrees at `VoidFoundryWorkspaces/worktrees/<project id>/<session id>` on branch `vf/<session id>` from the committed base. A downstream task starts from its upstream task's branch (several upstreams are merged into the new branch). `session.warning` `dirty_checkout` when the main checkout has uncommitted tracked changes. Discard and merge delete the worktree and branch; restart removes every `vf/` worktree and branch except sessions waiting for review.
+* **C22** In local mode the Claude adapter drops `--setting-sources ""`, `--strict-mcp-config`, the sandbox settings and `disableAllHooks`; Codex drops `--disable hooks/plugins/apps`. Your settings, sign-ins and MCP servers load as usual. MCP permission requests reach the approver (kind `mcp`) instead of being refused, and MCP calls are `tool.started` with `tool: mcp`. Each session records `session.cli` (version, and whether adapter fixtures cover it) instead of rejecting other versions. Windows paths in tool calls are normalized.
+* **C23** Propose commits remaining changes to the session branch (refusing if the worktree left its branch), diffs start tree to branch tip with `--no-textconv --no-ext-diff`, and runs the `exitgate.py` checks. Local findings do not reject: the outcome is `blocked`, the branch is kept, and merging needs `confirm`. Task runs complete with status `blocked` and the findings.
+* **C24** `local.merge`: `git merge --no-ff` into the target only on request; in the main checkout only when its tracked state is clean, otherwise in a temporary worktree. Conflicts abort the merge and are reported; the branch stays for review. `local.integrate`: `vf/run-<run id>` from the run's base with each task branch merged in dependency order; deleted on the first conflict. Routes in `backend/app/branches.py` behind the existing origin/header guard: `GET …/sessions/{id}/review`, `POST …/sessions/{id}/merge`, `POST …/sessions/{id}/discard`, `POST …/runs/{id}/integrate`. Nothing pushes.
+* **C25** Push is denied for every driver and mode: the session manager answers any push request with `deny` by `platform` before an operator or contract can answer; Claude also gets `permissions.deny` rules (`Bash(git push…)`), and both adapters decline push requests themselves. `execution.allow_full_access` (default false, local only) enables mode `full` (Claude `bypassPermissions`, Codex `danger-full-access`) for human sessions only, marked with `session.warning` `full_access`; isolated adapters refuse it. `assets.mode` (`copy` default, `link`, `none`) with `link` requiring `backup_confirmed`.
+
+Interface changes: `ExecutionPolicy.mode`, `ExecutionPolicy.allow_full_access`, `ProjectSpec.assets`; `RUNTIME_DEFAULTS` gains both new policy fields so existing approval hashes stay valid; `WorkspaceRef.branch` (optional); `SessionContext.local`; event kinds `session.warning`, `session.cli`; `main.create(local_worker=…)`; `execution.upstream()` entries gain `branch`; the four routes above. `sessions.py` changes are additive: `local` constructor argument, `worker_for`, `_worker_of`, `upstream_branches` on `start`, mode `full` gate, platform push denial in `_decide`, local Propose branch in `end` (keeps the worktree, outcome `blocked`/`no_changes`, findings stored on the patch), `kept`, `merge`, `discard_branch`, `integrate`, local orphan cleanup in `recover`. Existing paths use the session's own worker instead of `self.worker`. `events.py`: two kinds added.
+
+Test changes: `conftest.py` redirects local worktrees of every test to a temporary folder. An earlier run, before that fixture and before `test_session_dispatch.py` was set to `mode: isolated`, left five worktree folders of synthetic test repositories in `VoidFoundryWorkspaces\worktrees`; they were removed. `test_adapters.py` lists the two new event kinds as emitted elsewhere.
+
+Not done or not verified: no real `claude` or `codex` process has run in local mode. Task runs still use Ask with the contract answering, so task agents cannot run commands (tests) or use MCP tools; human sessions can. Claude Code has no OS sandbox on Windows, and push denial for commands Claude runs without asking (allow-listed or full access) rests on its deny rules, which match `git push…` prefixes only. Asset copy and link are not implemented (catalog field only). UI for review, merge and full-access marking is C10. Bracket globs are still matched literally.
+
 ## December 15, 2026 · Trusted local mode becomes the default (documentation only)
 
 The operator chose Git-based safety over isolation for personal projects. Updated AGENT_RUNTIME.md (principles, §2 architecture and execution modes, local safeguards, adapters, permission modes, §7, §10–15), MILESTONE_C (C20–C25 local mode, isolated mode optional, revised requirements, acceptance and next steps), C.5, D (branch merge and revert, correction default 2 per project), E (local-mode priority on assets), G (rewritten as a short per-project checklist with levels), MILESTONE.md (table, order, rules, next steps, OD17–OD18), SECURITY.md (local and isolated modes), MULTI_PROJECT.md, PROVIDER_INTEGRATION.md, AGENT_STANDARDS.md, PLATFORM_WORKFLOWS.md, ORCHESTRATION.md, DECISIONS.md. No code changed, no model called. `vf-worker` stays installed but parked.

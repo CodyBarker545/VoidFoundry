@@ -1,0 +1,386 @@
+"""Trusted local mode (docs/AGENT_RUNTIME.md §2, §4, §10; Milestone C20, C21, C24).
+
+Agents run on Windows with the operator's own Claude Code and Codex setup, each in its own Git
+worktree on its own branch `vf/<session id>`, created from a committed base under
+VoidFoundryWorkspaces/worktrees/<project id>/<session id>. The protection is Git: nothing
+touches the main checkout until the operator asks Void Foundry to merge a branch.
+
+`LocalWorker` implements the same Worker protocol as the isolated WSL worker, so the session
+manager and the adapters are shared. Differences:
+
+* processes start on Windows under a kill-on-close job object (the whole tree dies with it),
+  with the worktree as working directory and the operator's environment minus model API keys
+  (agents use the CLI's own sign-in, never API billing);
+* Propose commits remaining changes to the session branch and keeps the worktree for review;
+* merge (`git merge --no-ff`) and integration branches run only on an explicit request.
+
+All platform Git goes through gitsafe (hooks, fsmonitor, filters' external programs disabled).
+"""
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+from pathlib import Path
+
+from .gitsafe import GitError, git, git_bytes, head
+from .policy import WORKSPACES
+from .worker import (MAX_LINE, REV, UUID, WorkerStatus, WorkspaceRef, _WslProcess, check_args)
+
+WORKTREES = WORKSPACES / "worktrees"
+LOCAL_USER = "local"
+AGENT_PROGRAMS = ("claude", "codex")
+IDENTITY = ["-c", "user.name=Void Foundry", "-c", "user.email=void-foundry@localhost",
+            "-c", "commit.gpgsign=false", "-c", "core.longpaths=true"]
+# Removed from agent environments so a CLI uses its own sign-in and never API billing.
+BILLING_KEYS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"}
+# Streams stdin and stdout straight through once the helper belongs to the job object.
+_GATE = ("import os,subprocess,sys\n"
+         "if os.read(0,1)!=b'!':sys.exit(126)\n"
+         "sys.exit(subprocess.run(sys.argv[1:]).returncode)\n")
+PUSH = re.compile(r"\bgit(?:\.exe)?\b[^;&|\n]*?\bpush\b", re.IGNORECASE)
+
+
+def is_push(command: str) -> bool:
+    """Agents never push (C25). Matches `git push`, `git -C x push`, `git.exe push` and so on."""
+    return bool(PUSH.search(command or ""))
+
+
+def branch_name(session_id: str) -> str:
+    if not UUID.fullmatch(session_id):
+        raise ValueError("invalid session id")
+    return f"vf/{session_id}"
+
+
+def worktree_path(project_id: str, session_id: str) -> Path:
+    if not UUID.fullmatch(project_id) or not UUID.fullmatch(session_id):
+        raise ValueError("invalid id")
+    return WORKTREES / project_id / session_id
+
+
+def same_path(a: str, b: str) -> bool:
+    norm = lambda p: str(p).replace("\\", "/").rstrip("/").lower()  # noqa: E731
+    return norm(a) == norm(b)
+
+
+def lgit(args, *, cwd, timeout=60, check=True, input=None) -> str:
+    return git([*IDENTITY, *args], cwd=cwd, timeout=timeout, check=check, input=input)
+
+
+def dirty(root: Path) -> bool:
+    """Uncommitted tracked changes in a checkout. Agents never see them (they start from a commit)."""
+    return bool(git(["status", "--porcelain", "--untracked-files=no"], cwd=root, timeout=30).strip())
+
+
+def local_env() -> dict:
+    return {k: v for k, v in os.environ.items()
+            if k.upper() not in BILLING_KEYS and not k.upper().startswith("VF_")}
+
+
+def resolve_cli(name: str) -> list[str]:
+    """Native executables only (never .cmd/.ps1 shims, which need a shell)."""
+    if name not in AGENT_PROGRAMS:
+        raise PermissionError("program not allowed")
+    override = os.environ.get(f"VF_{name.upper()}_EXE")
+    if override:
+        exe = Path(override)
+    else:
+        from .providers import CLI
+        exe = CLI(name).exe
+    if not exe.is_absolute() or exe.suffix.lower() != ".exe" or not exe.is_file():
+        raise FileNotFoundError(f"{name} executable not found")
+    return [str(exe)]
+
+
+class LocalProcess(_WslProcess):
+    """A long-lived CLI on Windows, owned by a kill-on-close job object."""
+
+    def __init__(self, argv, cwd):
+        import win32api
+        import win32job
+        self.job = win32job.CreateJobObject(None, "")
+        kind = win32job.JobObjectExtendedLimitInformation
+        limits = win32job.QueryInformationJobObject(self.job, kind)
+        limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        win32job.SetInformationJobObject(self.job, kind, limits)
+        self.proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", _GATE, *argv], cwd=cwd,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=local_env(),
+                                     creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            handle = win32api.OpenProcess(0x0101, False, self.proc.pid)
+            try:
+                win32job.AssignProcessToJobObject(self.job, handle)
+            finally:
+                handle.Close()
+        except Exception:
+            self.proc.kill()
+            self.job.Close()
+            raise
+        self.queue = queue.Queue(maxsize=32)
+        self.stopped = threading.Event()
+        threading.Thread(target=self._read, daemon=True).start()
+        self.proc.stdin.write(b"!")
+        self.proc.stdin.flush()
+
+    def kill(self):
+        self.stopped.set()
+        try:
+            self.job.Close()  # kills the helper, the CLI and everything they started
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait(timeout=10)
+
+
+class LocalWorker:
+    """Worker protocol over Git worktrees of the real repository."""
+    local = True
+
+    def __init__(self, roots: dict[str, Path] | None = None, resolver=resolve_cli):
+        self.roots = roots if roots is not None else {}
+        self.resolver = resolver
+        self.lock = threading.Lock()
+
+    def status(self) -> WorkerStatus:
+        ok = shutil.which("git") is not None
+        return WorkerStatus(installed=ok, ready=ok, checks={"local": True, "git": ok},
+                            problems=() if ok else ("git is not available",))
+
+    def _root(self, ref: WorkspaceRef) -> Path:
+        root = self.roots.get(ref.project_id)
+        if root is None:
+            raise OSError("unknown project")
+        return Path(root)
+
+    # ------------------------------------------------------------ workspaces
+    def create_workspace(self, project_root, project_id, session_id, base, upstream=()):
+        if not REV.fullmatch(base):
+            raise ValueError("invalid base revision")
+        root = Path(project_root).resolve()
+        path, branch = worktree_path(project_id, session_id), branch_name(session_id)
+        if path.resolve().is_relative_to(root) or not path.resolve().is_relative_to(WORKTREES.resolve()):
+            raise PermissionError("worktree inside project")
+        with self.lock:
+            self.roots[project_id] = root
+            path.parent.mkdir(parents=True, exist_ok=True)
+            start = base
+            if upstream:
+                start = git(["rev-parse", "--verify", f"refs/heads/{_upstream(upstream[0])}^{{commit}}"],
+                            cwd=root).strip()
+            lgit(["worktree", "add", "-q", "-b", branch, str(path), start], cwd=root, timeout=300)
+        ref = WorkspaceRef(project_id=project_id, session_id=session_id, user=LOCAL_USER, path=str(path),
+                           base_revision=base, branch=branch)
+        try:
+            for other in upstream[1:]:
+                if not _merge_in(path, _upstream(other), f"Void Foundry: upstream {other}")["merged"]:
+                    raise GitError("upstream branches conflict")
+        except BaseException:
+            self.discard(ref)
+            raise
+        return ref
+
+    def apply_patch(self, ref, diff):
+        path = Path(ref.path)
+        git(["apply", "--index", "--whitespace=nowarn", "-"], cwd=path, input=diff.encode("utf-8"), timeout=120)
+        lgit(["commit", "-q", "--no-verify", "-m", "Void Foundry: upstream patch"], cwd=path)
+
+    def start_tree(self, ref):
+        return git(["rev-parse", "HEAD^{tree}"], cwd=Path(ref.path)).strip()
+
+    def commit_all(self, ref) -> str:
+        """Propose: commit what the agent left uncommitted to its own branch."""
+        path = Path(ref.path)
+        current = git(["symbolic-ref", "-q", "HEAD"], cwd=path, check=False).strip()
+        if current != f"refs/heads/{ref.branch}":
+            raise GitError("session worktree is not on its own branch")
+        git(["add", "-A"], cwd=path, timeout=300)
+        if git(["diff", "--cached", "--name-only"], cwd=path).strip():
+            lgit(["commit", "-q", "--no-verify", "-m", f"Void Foundry: session {ref.session_id}"], cwd=path)
+        return head(path)
+
+    def changes(self, ref, start_tree):
+        """Branch diff against the session's start tree, for the review gate."""
+        if not REV.fullmatch(start_tree):
+            raise ValueError("invalid tree")
+        tip = self.commit_all(ref)
+        common = ["--no-renames", "--no-textconv", "--no-ext-diff", start_tree, tip]
+        path = Path(ref.path)
+        raw = git_bytes(["diff", "--raw", "-z", *common], cwd=path).decode("utf-8", "replace")
+        numstat = git_bytes(["diff", "--numstat", "-z", *common], cwd=path).decode("utf-8", "replace")
+        diff = git_bytes(["diff", "--binary", "--full-index", *common], cwd=path).decode("utf-8", "replace")
+        return raw, numstat, diff
+
+    def agent_write(self, ref, rel, text):
+        """Mock adapter only: the equivalent of an agent's own edit tool."""
+        if not rel or rel.startswith(("/", "\\")) or ":" in rel or ".." in re.split(r"[\\/]", rel):
+            raise PermissionError("path")
+        target = Path(ref.path) / rel
+        if text is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8", newline="\n")
+
+    def spawn(self, ref, argv):
+        argv = check_args(argv)
+        if argv[0] not in AGENT_PROGRAMS:
+            raise PermissionError("program not allowed")
+        return LocalProcess([*self.resolver(argv[0]), *argv[1:]], cwd=ref.path)
+
+    def discard(self, ref):
+        """Delete the worktree and the session branch."""
+        root, path = self._root(ref), Path(ref.path)
+        if not path.resolve().is_relative_to(WORKTREES.resolve()):
+            raise PermissionError("not a session worktree")
+        with self.lock:
+            git(["worktree", "remove", "--force", "--force", str(path)], cwd=root, check=False, timeout=120)
+            if path.exists():
+                _remove(path)
+            git(["worktree", "prune"], cwd=root, check=False)
+            if ref.branch:
+                git(["branch", "-D", ref.branch], cwd=root, check=False)
+            try:
+                path.parent.rmdir()  # the project folder, once its last session is gone
+            except OSError:
+                pass
+
+    def workspaces(self, project_id):
+        folder = WORKTREES / project_id
+        if not UUID.fullmatch(project_id) or not folder.is_dir():
+            return []
+        return sorted(p.name for p in folder.iterdir() if UUID.fullmatch(p.name))
+
+    def orphans(self, project_id, keep=()) -> list[str]:
+        """After a restart: remove every session worktree and branch not kept for review."""
+        root = self.roots.get(project_id)
+        removed = []
+        if root is None:
+            return removed
+        names = set(self.workspaces(project_id))
+        for line in git(["for-each-ref", "--format=%(refname:short)", "refs/heads/vf/"], cwd=root).split():
+            sid = line.removeprefix("vf/")
+            if UUID.fullmatch(sid):
+                names.add(sid)
+        for sid in sorted(names - set(keep)):
+            self.discard(WorkspaceRef(project_id=project_id, session_id=sid, user=LOCAL_USER,
+                                      path=str(worktree_path(project_id, sid)), base_revision="0" * 40,
+                                      branch=branch_name(sid)))
+            removed.append(sid)
+        return removed
+
+
+def _upstream(branch: str) -> str:
+    if not re.fullmatch(r"vf/[0-9a-f-]{36}", branch or ""):
+        raise ValueError("invalid upstream branch")
+    return branch
+
+
+def _remove(path: Path):
+    def unlock(func, target, _):
+        os.chmod(target, 0o700)
+        func(target)
+    shutil.rmtree(path, onexc=unlock)
+
+
+# ---------------------------------------------------------------- merge and integration (C24)
+
+def checked_out(root: Path) -> dict[str, Path]:
+    """branch -> worktree path for every checkout of the repository."""
+    result, path = {}, None
+    for line in git(["worktree", "list", "--porcelain"], cwd=root).splitlines():
+        if line.startswith("worktree "):
+            path = Path(line[9:])
+        elif line.startswith("branch refs/heads/") and path is not None:
+            result[line[18:]] = path
+    return result
+
+
+def valid_target(name: str) -> str:
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", name or "") or ".." in name
+            or name.endswith((".lock", "/")) or "//" in name):
+        raise ValueError("invalid branch name")
+    return name
+
+
+def _is_ancestor(cwd: Path, branch: str) -> bool:
+    tip = git(["rev-parse", f"refs/heads/{branch}^{{commit}}"], cwd=cwd).strip()
+    return git(["merge-base", tip, "HEAD"], cwd=cwd).strip() == tip
+
+
+def _merge_in(cwd: Path, branch: str, message: str) -> dict:
+    before = head(cwd)
+    if _is_ancestor(cwd, branch):
+        return dict(merged=True, commit=before, conflicts=[], already=True)
+    lgit(["merge", "--no-ff", "--no-edit", "-m", message, f"refs/heads/{branch}"], cwd=cwd, check=False, timeout=300)
+    after = head(cwd)
+    if after != before:
+        return dict(merged=True, commit=after, conflicts=[])
+    conflicts = [p for p in git(["diff", "--name-only", "--diff-filter=U", "-z"], cwd=cwd, check=False).split("\0") if p]
+    git(["merge", "--abort"], cwd=cwd, check=False)
+    return dict(merged=False, commit=None, conflicts=conflicts or ["(merge refused before writing)"])
+
+
+def merge(root: Path, branch: str, target: str) -> dict:
+    """`git merge --no-ff` of a session branch into `target`, only on an explicit request.
+
+    If `target` is checked out (normally in the main checkout) the merge runs there and needs
+    a clean tracked state; otherwise it runs in a temporary worktree. Conflicts stop the merge,
+    which is aborted, and are reported."""
+    root, target = Path(root), valid_target(target)
+    git(["rev-parse", "--verify", f"refs/heads/{target}^{{commit}}"], cwd=root)
+    git(["rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}"], cwd=root)
+    where = checked_out(root).get(target)
+    message = f"Merge {branch} into {target} (Void Foundry)"
+    if where is not None:
+        if Path(where).resolve().is_relative_to(WORKTREES.resolve()):
+            raise PermissionError("target is checked out in a session worktree")
+        if dirty(Path(where)):
+            raise GitError("target checkout has uncommitted changes")
+        return _merge_in(Path(where), branch, message)
+    return _in_temporary(root, target, lambda cwd: _merge_in(cwd, branch, message))
+
+
+def _in_temporary(root: Path, target: str, action):
+    tmp = WORKTREES / "_merge" / str(uuid.uuid4())
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    lgit(["worktree", "add", "-q", str(tmp), target], cwd=root, timeout=300)
+    try:
+        return action(tmp)
+    finally:
+        git(["worktree", "remove", "--force", "--force", str(tmp)], cwd=root, check=False, timeout=120)
+        if tmp.exists():
+            _remove(tmp)
+        git(["worktree", "prune"], cwd=root, check=False)
+
+
+def integrate(root: Path, name: str, base: str, branches: list[str]) -> dict:
+    """Integration branch for a run: `name` from `base`, then each task branch merged with
+    --no-ff in dependency order. Stops at the first conflict; the partial branch is deleted."""
+    root, name = Path(root), valid_target(name)
+    if not REV.fullmatch(base):
+        raise ValueError("invalid base revision")
+    if git(["rev-parse", "-q", "--verify", f"refs/heads/{name}"], cwd=root, check=False).strip():
+        raise GitError("integration branch already exists")
+    git(["branch", name, base], cwd=root)
+
+    def run(cwd):
+        merged = []
+        for branch in branches:
+            result = _merge_in(cwd, branch, f"Merge {branch} into {name} (Void Foundry)")
+            if not result["merged"]:
+                return dict(branch=name, merged=merged, failed=branch, conflicts=result["conflicts"])
+            merged.append(branch)
+        return dict(branch=name, merged=merged, failed=None, conflicts=[], commit=head(cwd))
+
+    try:
+        result = _in_temporary(root, name, run)
+    except BaseException:
+        git(["branch", "-D", name], cwd=root, check=False)
+        raise
+    if result["failed"]:
+        git(["branch", "-D", name], cwd=root, check=False)
+    return result

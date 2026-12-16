@@ -82,9 +82,17 @@ class ExecutionPolicy(Strict):
     max_turns: int = Field(default=20, ge=1, le=100)
     max_tool_calls: int = Field(default=400, ge=1, le=400)
     session_timeout: int = Field(default=1800, ge=60, le=14400)
+    # Where agents run (docs/AGENT_RUNTIME.md §2): "local" uses Git worktrees on Windows with the
+    # operator's own CLI setup; "isolated" uses the vf-worker WSL2 distribution.
+    mode: Literal["local", "isolated"] = "local"
+    # Full-access session modes (Claude bypassPermissions, Codex danger-full-access) exist only
+    # in local mode, only for human-driven sessions, and only when the operator sets this.
+    allow_full_access: bool = False
 
     @model_validator(mode="after")
     def consistent(self):
+        if self.allow_full_access and self.mode != "local":
+            raise ValueError("full access is only available in local mode")
         if "orchestrator" in self.roles or len(set(self.roles)) != len(self.roles):
             raise ValueError("invalid execution roles")
         if set(self.role_write) - set(self.roles):
@@ -104,6 +112,22 @@ class ExecutionPolicy(Strict):
         return tuple(self.role_write.get(role, ()))
 
 
+class Assets(Strict):
+    """Git-ignored assets in local mode (docs/AGENT_RUNTIME.md §13). `link` lets agents write
+    your live asset folders, which Git cannot undo, so it needs a confirmed backup."""
+    mode: Literal["copy", "link", "none"] = "copy"
+    folders: tuple[str, ...] = Field(default=(), max_length=16)
+    backup_confirmed: bool = False
+
+    @model_validator(mode="after")
+    def backed_up(self):
+        if self.mode == "link" and not self.backup_confirmed:
+            raise ValueError("assets.mode link requires a confirmed asset backup")
+        for folder in self.folders:
+            valid_glob(folder)
+        return self
+
+
 class ProjectSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     root: Path
@@ -121,6 +145,7 @@ class ProjectSpec(BaseModel):
     knowledge: dict[str, Literal["T1", "T3", "T4", "untrusted"]] = Field(default_factory=dict, max_length=32)
     permissions: Permissions = Field(default_factory=Permissions)
     execution: ExecutionPolicy = Field(default_factory=ExecutionPolicy)
+    assets: Assets = Field(default_factory=Assets)
     execution_enabled: Literal[False] = False  # legacy flag: the real tree is never written
 
     @property

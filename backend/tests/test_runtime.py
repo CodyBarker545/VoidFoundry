@@ -334,7 +334,7 @@ def test_task_session_end_to_end_proposes_a_clean_patch(rt):
     assert files == {"src/cooldown.py": "added", "src/taunt.py": "modified"}
     row = m.row(sid)
     assert (row.state, row.outcome, row.turns, row.tool_calls) == ("ended", "proposed", 1, 3)
-    assert row.usage == {"input_tokens": 3, "output_tokens": 2}
+    assert row.usage == {"input_tokens": 3, "output_tokens": 2, "turns": 1}  # summed per session
     assert kinds(rt.engine, sid)[-1] == "session.ended"
     assert rt.worker.workspaces(rt.pid) == [] and snapshot(rt.repo) == before
 

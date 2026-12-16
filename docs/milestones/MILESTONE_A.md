@@ -20,7 +20,7 @@ None. Read [AGENTS.md](../../AGENTS.md), [SECURITY.md](../SECURITY.md), [MULTI_P
 | `[~]` | Real provider verification | Claude: real smoke passed. Codex: real smoke timed out, then failed with a protocol error ([PROVIDER_INTEGRATION.md](../PROVIDER_INTEGRATION.md)) |
 | `[x]` | Persistence in SQLite with Alembic migrations | `backend/app/database.py`, `backend/migrations/versions/` |
 | `[x]` | Security foundations: loopback, trusted hosts, origin and header checks, path checks, job objects, scrubbed environments | `backend/app/main.py:79`, `policy.py`, `process.py`; `test_junction`, `test_job_terminates_descendants`, `test_bad_payload_and_env` |
-| `[~]` | Agent architecture | 13 profile snapshots with SHA-256 in `backend/profiles.json`; design package in `docs/agent-design/`; three legacy diagnostic roles in `backend/agents.json`. Dynamic registry moved to B.5 |
+| `[x]` | Agent architecture | 13 profile snapshots with SHA-256 in `backend/profiles.json`; design package in `docs/agent-design/`; three legacy diagnostic roles in `backend/agents.json`. Dynamic registry moved to B.5 and done there (profile revisions, versioned project teams) |
 | `[x]` | Typed contracts | Strict Pydantic models (`planning.py:10`, `projects.py`, `agents.py`) |
 | `[x]` | Testing infrastructure | pytest, Vitest, `scripts/verify.py`, [TESTING.md](../TESTING.md) |
 | `[x]` | Documentation-driven development | `docs/`, decisions log, this roadmap |

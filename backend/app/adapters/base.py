@@ -21,6 +21,9 @@ class SessionContext:
     model: str | None = None
     mode_ceiling: str | None = None
     allowed_models: tuple[str, ...] = ()
+    # Trusted local mode (C20, C22): the operator's own CLI configuration, sign-ins and MCP
+    # servers on Windows, in a Git worktree. False means the isolated worker.
+    local: bool = False
 
 
 class Adapter(Protocol):

@@ -7,6 +7,14 @@ import pytest
 from sqlalchemy import Engine, event
 
 from backend.app import database as db
+from backend.app import local as localmode
+
+
+@pytest.fixture(autouse=True)
+def private_worktrees(tmp_path_factory, monkeypatch):
+    """Local-mode worktrees of every test go to a temporary folder, never to the shared
+    VoidFoundryWorkspaces/worktrees (main.create builds a LocalWorker by default)."""
+    monkeypatch.setattr(localmode, "WORKTREES", tmp_path_factory.mktemp("worktrees"))
 
 
 @pytest.fixture

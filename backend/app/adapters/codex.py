@@ -1,14 +1,45 @@
 """Codex app-server v2. IDs are correlated per process, thread, turn and item."""
+import os
 from itertools import chain
+from pathlib import Path
 
 from ..events import event
+from ..local import is_push, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
 from .wire import Wire, counts, identifier, model_name, relative, require, string
 
+
+def failure(error):
+    """Codex's error category only (an enum such as usageLimitExceeded, plus an HTTP status),
+    never its message text."""
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    status = None
+    if isinstance(info, dict) and len(info) == 1:
+        [(info, detail)] = info.items()
+        if isinstance(detail, dict) and type(detail.get("httpStatusCode")) is int:
+            status = detail["httpStatusCode"]
+    if not (isinstance(info, str) and info.isascii() and info.isalnum() and len(info) <= 40):
+        return {}
+    return dict(reason=info, **({"http_status": status} if status else {}))
+
+
+def codex_home():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def local_root(root, worktree):
+    """A writable root Codex may report in local mode: the worktree, or Codex's own home
+    (your configuration can enable features such as memories that write there)."""
+    if same_path(root, worktree):
+        return True
+    home = os.path.normcase(os.path.abspath(codex_home()))
+    return Path(os.path.normcase(os.path.abspath(root))).is_relative_to(home)
+
 MODES = {"plan": ("read-only", "readOnly", "on-request"),
          "ask": ("workspace-write", "workspaceWrite", "untrusted"),
-         "auto": ("workspace-write", "workspaceWrite", "on-request")}
+         "auto": ("workspace-write", "workspaceWrite", "on-request"),
+         "full": ("danger-full-access", "dangerFullAccess", "never")}
 TOOLS = {"commandExecution": "shell", "fileChange": "edit", "mcpToolCall": "mcp",
          "webSearch": "web", "collabAgentToolCall": "subagent", "imageView": "read",
          "dynamicToolCall": "other", "imageGeneration": "other"}
@@ -45,6 +76,7 @@ class CodexAdapter(Wire):
         self.sequence = 0
         self.seen = set()
         self.turn_ids = set()
+        self.totals = {}  # cumulative thread usage at the end of the previous turn
 
     def request(self, method, params):
         self.sequence += 1
@@ -75,24 +107,38 @@ class CodexAdapter(Wire):
         if self.resume:
             method = "thread/fork" if self.fork else "thread/resume"
             params["threadId"] = self.resume
-        self.launch(ctx, ["codex", "app-server", "--listen", "stdio://",
-                          "--disable", "hooks", "--disable", "plugins", "--disable", "apps"])
+        argv = ["codex", "app-server", "--listen", "stdio://"]
+        if not ctx.local:
+            require(ctx.mode != "full")
+            argv.extend(["--disable", "hooks", "--disable", "plugins", "--disable", "apps"])
+        # Local mode: your own Codex configuration, sign-in and MCP servers (C22).
+        self.launch(ctx, argv)
         try:
             init = yield from self.rpc(ctx, "initialize", {"clientInfo": {"name": "void_foundry", "version": "1"}})
             string(init["userAgent"])
             self.write({"method": "initialized"})
             reply = yield from self.rpc(ctx, method, params)
             box = reply["sandbox"]
-            require(reply["cwd"] == ctx.ref.path and reply["approvalPolicy"] == approval
-                    and reply["thread"]["cliVersion"] == self.version
-                    and reply["approvalsReviewer"] == "user" and box["type"] == policy
-                    and box.get("networkAccess", False) is False
-                    and not set(box.get("writableRoots", [])) - {ctx.ref.path})
+            version = string(reply["thread"]["cliVersion"])
+            if ctx.local:
+                # Your installed Codex: network is normal, the version is recorded, not pinned.
+                require(same_path(reply["cwd"], ctx.ref.path) and reply["approvalPolicy"] == approval
+                        and reply["approvalsReviewer"] == "user" and box["type"] == policy
+                        and all(local_root(r, ctx.ref.path) for r in box.get("writableRoots", [])))
+            else:
+                require(reply["cwd"] == ctx.ref.path and reply["approvalPolicy"] == approval
+                        and version == self.version
+                        and reply["approvalsReviewer"] == "user" and box["type"] == policy
+                        and box.get("networkAccess", False) is False
+                        and not set(box.get("writableRoots", [])) - {ctx.ref.path})
             self.thread = identifier(reply["thread"]["id"])
             if self.resume:
                 require((self.thread != self.resume) == self.fork)
             yield event("session.resumed" if method == "thread/resume" else "session.started",
                         provider=self.name, provider_session=self.thread, model=string(reply["model"]), mode=ctx.mode)
+            if ctx.local:
+                yield event("session.cli", provider=self.name, version=version,
+                            verified=version == self.version, fixture_version=self.version)
         except Exception:
             self.abort()
             raise
@@ -123,6 +169,9 @@ class CodexAdapter(Wire):
             command = params.get("command")
             eligible = isinstance(command, str) and 0 < len(command) <= 4000 and not find_secret(command)
             details["command"] = command if eligible else "[unavailable]"
+            if eligible and is_push(command):
+                # Agents never push (C25): recorded, always declined.
+                details["push"], eligible = True, False
         eligible = eligible and ctx.mode != "plan" and not ctx.cancel.is_set()
         decision = ctx.decide(kind, details if eligible or kind != "file_change" else {"paths": []})
         allow = eligible and decision == "allow" and not ctx.cancel.is_set()
@@ -164,7 +213,7 @@ class CodexAdapter(Wire):
         require(turn not in self.turn_ids and result["turn"]["status"] == "inProgress")
         self.turn_ids.add(turn)
         self.files = {}
-        usage, interrupt_id = None, None
+        usage, interrupt_id, updates = None, None, 0
 
         def interrupt():
             nonlocal interrupt_id
@@ -194,12 +243,17 @@ class CodexAdapter(Wire):
                 require(data["id"] == turn and data["status"] in ("completed", "failed", "interrupted"))
                 require(not data.get("error") or data["status"] == "failed")
                 if usage:
-                    yield event("usage", **usage)
-                yield event("turn." + data["status"], turn_id=turn,
-                            error="provider" if data["status"] == "failed" else None)
+                    # thread/tokenUsage "total" is cumulative for the thread, "last" covers only the
+                    # latest request: the turn's usage is the growth of the total.
+                    turn_usage = {k: v - self.totals.get(k, 0) for k, v in usage.items()}
+                    self.totals = usage
+                    yield event("usage", **turn_usage, usage_updates=updates)
+                failed = data["status"] == "failed"
+                yield event("turn." + data["status"], turn_id=turn, error="provider" if failed else None,
+                            **(failure(data.get("error")) if failed else {}))
                 return
             elif method == "error" and p.get("willRetry") is not True:
-                yield event("turn.failed", turn_id=turn, error="provider")
+                yield event("turn.failed", turn_id=turn, error="provider", **failure(p.get("error")))
                 return
             elif method in ("item/started", "item/completed"):
                 yield from self.item(ctx, p["item"], method == "item/started")
@@ -217,9 +271,13 @@ class CodexAdapter(Wire):
                 yield event("plan.updated", items=[dict(step=i["step"], status=i["status"]) for i in p["plan"]])
             elif method == "thread/tokenUsage/updated":
                 data = p["tokenUsage"]
-                usage = counts(data["last"], TOKENS)
-                yield event("context.usage", tokens=counts(data["total"], TOKENS).get("total_tokens"),
-                            window=data.get("modelContextWindow"))
+                usage, updates = counts(data["total"], TOKENS), updates + 1
+                last = counts(data["last"], TOKENS)
+                if updates == 1 and self.resume and not self.totals:
+                    # A resumed thread's total includes earlier processes: start from before this request.
+                    self.totals = {k: v - last.get(k, 0) for k, v in usage.items()}
+                yield event("context.usage", tokens=usage.get("total_tokens"), window=data.get("modelContextWindow"),
+                            **{k: last[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens") if k in last})
             elif method == "thread/compacted":
                 yield event("context.usage", compacted=True)
             else:

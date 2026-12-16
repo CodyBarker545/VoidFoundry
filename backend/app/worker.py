@@ -71,6 +71,7 @@ class WorkspaceRef(BaseModel):
     user: str
     path: str
     base_revision: str
+    branch: str | None = None  # local mode: the session branch vf/<session id>
 
 
 def project_user(project_id: str) -> str:
