@@ -44,6 +44,10 @@ Rules:
 - **Settle shared interfaces first.** When both lanes will depend on an API, a contract ticket defines the request and response shapes (in the ticket or a contract file the backend owns) before either lane builds on it. A builder never builds against an interface that is not written down.
 - When a ticket finishes, the orchestrator verifies its diff (only allowed files touched) and reruns its check itself on the exact tree, commits it on the lane branch, marks it `done`, and the same builder pulls its next `ready` ticket.
 - Fix work for a ticket goes back to the builder who wrote it, resumed with only the findings.
+- **Land one ticket at a time on shared files.** A ticket that changes shared backend code (execution, sessions, validation, review, local worker, database) is verified on its own fixed commit before the next ticket touching those files starts. Never batch several features into one unverified change.
+- **Handoff when a builder cannot run the check** (Codex cannot run pytest in its sandbox on this machine): the builder stops at an exact tree, the orchestrator commits it on the lane branch as-is and runs the ticket's focused command through the runner on that commit. Until the runner reports back, the ticket is `implemented, unverified`, never `done`. The builder may take an unrelated ticket with separate files, but nothing more is stacked on the same shared files while validation is pending.
+- **A red gate stays red.** A later green rerun does not erase a failed check. A failure that is not reproduced or explained is recorded as `UNRESOLVED`. Each intermittent failure gets its own ticket; two failures are never merged into one because they look alike.
+- **Diagnose before fixing.** For an intermittent failure, follow the missing value to the last place it existed. If the logs cannot tell, add one narrow diagnostic at that boundary. Retries and sleeps are not fixes.
 
 ## Running jobs
 
