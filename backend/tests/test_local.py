@@ -719,3 +719,120 @@ def test_plan_run_in_local_mode_branches_downstream_and_integrates(rig, monkeypa
             c.post(f"/api/projects/{pid}/sessions/{out['session_id']}/discard")
         git(["branch", "-D", f"vf/run-{run_id}"], cwd=rig.root)
     assert snapshot(rig.root) == before  # nothing reached the main checkout without a merge
+
+
+# ================================================================ C25 assets, C2/C7 task mode, C10 merge targets
+
+@pytest.fixture
+def art(lo):
+    """Git-ignored asset folder in the synthetic project, plus one tracked asset."""
+    (lo.repo / ".gitignore").write_text("assets/raw/\n")
+    (lo.repo / "assets").mkdir()
+    (lo.repo / "assets/README.md").write_text("tracked\n")
+    commit(lo.repo)
+    raw = lo.repo / "assets/raw"
+    (raw / "textures").mkdir(parents=True)
+    (raw / "hero.blend").write_bytes(b"\x00BLENDER" * 64)
+    (raw / "textures/hero.png").write_bytes(b"\x89PNG" + bytes(256))
+    return raw
+
+
+def with_assets(spec, **assets):
+    return spec.model_copy(update=dict(assets=projects.Assets(**assets)))
+
+
+def test_asset_folders_must_be_plain_paths_and_task_mode_needs_an_auto_ceiling():
+    for folder in ("assets/*", "assets/", ".git/x", "../x", "/abs"):
+        with pytest.raises(ValidationError):
+            projects.Assets(folders=(folder,))
+    with pytest.raises(ValidationError):
+        projects.ExecutionPolicy(**dict(POLICY, mode_ceiling="ask", task_mode="auto"))
+    assert projects.ExecutionPolicy(**dict(POLICY, task_mode="auto")).task_mode == "auto"
+
+
+def test_copy_mode_brings_ignored_assets_read_only_and_keeps_them_out_of_the_branch(lo, art):
+    live = {p: p.read_bytes() for p in art.rglob("*") if p.is_file()}
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid = lo.human(m, spec=with_assets(lo.make(), folders=("assets/raw",)))
+    path = Path(m.row(sid).workspace["path"])
+    copy = path / "assets/raw/hero.blend"
+    assert copy.read_bytes() == (art / "hero.blend").read_bytes()
+    assert (path / "assets/raw/textures/hero.png").is_file() and not os.access(copy, os.W_OK)
+    warning = events_of(lo.engine, sid, "session.warning")[-1]
+    assert (warning["code"], warning["files"], warning["mode"]) == ("assets_copy", 2, "copy")
+    m.send(sid, "go")
+    result = m.end(sid, "propose")
+    assert [f["path"] for f in result["manifest"]["files"]] == ["src/a.py"]  # assets never enter the branch
+    m.discard_branch(sid, lo.pid)
+    assert not path.exists() and {p: p.read_bytes() for p in art.rglob("*") if p.is_file()} == live
+
+
+def test_copy_mode_refuses_more_than_the_size_limit(lo, art):
+    (art / "big.bin").write_bytes(bytes(2 * 1024 * 1024))
+    m = lo.manager()
+    with pytest.raises(SessionError) as err:
+        lo.human(m, spec=with_assets(lo.make(), folders=("assets/raw",), max_copy_mb=1))
+    assert err.value.code == "assets" and lo.local.workspaces(lo.pid) == []
+
+
+def test_link_mode_mounts_the_live_folder_and_discard_never_follows_links(lo, art):
+    outside = lo.tmp / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    m = lo.manager()
+    spec = with_assets(lo.make(), mode="link", folders=("assets/raw",), backup_confirmed=True)
+    sid = lo.human(m, spec=spec)
+    path = Path(m.row(sid).workspace["path"])
+    mount = path / "assets/raw"
+    assert mount.is_junction() and (mount / "hero.blend").read_bytes() == (art / "hero.blend").read_bytes()
+    (mount / "new_mesh.fbx").write_bytes(b"mesh")  # writes land in the live folder at once
+    assert (art / "new_mesh.fbx").read_bytes() == b"mesh"
+    lm._junction(outside, path / "src/escape")  # a link an agent might make itself
+    assert [e["code"] for e in events_of(lo.engine, sid, "session.warning")] == ["assets_link"]
+    m.end(sid, "discard")
+    assert not path.exists()
+    assert (art / "hero.blend").is_file() and (art / "textures/hero.png").is_file() and (art / "new_mesh.fbx").is_file()
+    assert (outside / "keep.txt").read_text() == "keep"
+
+
+def test_link_mode_refuses_tracked_or_missing_folders(lo, art):
+    m = lo.manager()
+    for folder in ("assets", "assets/missing"):
+        spec = with_assets(lo.make(), mode="link", folders=(folder,), backup_confirmed=True)
+        with pytest.raises(SessionError) as err:
+            lo.human(m, spec=spec)
+        assert err.value.code == "assets"
+    assert lo.local.workspaces(lo.pid) == [] and (art / "hero.blend").is_file()
+
+
+def test_no_assets_mode_and_isolated_contracts_are_unchanged(lo, art):
+    m = lo.manager()
+    sid = lo.human(m, spec=with_assets(lo.make(), mode="none", folders=("assets/raw",)))
+    assert not (Path(m.row(sid).workspace["path"]) / "assets/raw").exists()
+    assert "session.warning" not in kinds(lo.engine, sid)
+    m.end(sid, "discard")
+    # task_mode joins the policy hash only when it is not the default: approvals stay valid.
+    assert ex.policy_hash(lo.make()) == ex.policy_hash(lo.make(task_mode="ask"))
+    assert ex.policy_hash(lo.make()) != ex.policy_hash(lo.make(task_mode="auto"))
+
+
+def test_branches_route_lists_merge_targets_and_merges_into_one(lo, monkeypatch):
+    monkeypatch.setenv("VF_SCHEDULER", "0")
+    monkeypatch.setattr(main, "catalog", lambda: [lo.make()])
+    run_git(["branch", "release"], lo.repo)
+    app = main.create(lo.engine, {}, adapters={"mock": lambda: MockAdapter([[edit("src/a.py", "A = 1\n")]])},
+                      local_worker=lm.LocalWorker())
+    with TestClient(app, base_url="http://localhost") as c:
+        pid = next(iter(app.state.active))
+        m = app.state.sessions
+        sid = m.start(spec=app.state.active[pid], project_id=pid, provider="mock", mode="auto", driver="human")
+        m.send(sid, "go")
+        m.end(sid, "propose")
+        url = f"/api/projects/{pid}"
+        assert c.get(f"{url}/branches").status_code == 403  # guard
+        targets = c.get(f"{url}/branches", headers=HEADERS).json()
+        assert targets == {"current": "main", "branches": ["main", "release"]}  # vf/ branches are not targets
+        r = c.post(f"{url}/sessions/{sid}/merge", json={"target": "release"}, headers=HEADERS)
+        assert r.status_code == 200 and r.json()["merged"], r.text
+        assert git(["show", "release:src/a.py"], cwd=lo.repo) == "A = 1\n"
+        assert "src/a.py" not in git(["ls-tree", "-r", "--name-only", "main"], cwd=lo.repo)  # main untouched

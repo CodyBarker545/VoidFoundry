@@ -186,7 +186,9 @@ def test_contract_is_strict_and_immutable(tmp_path):
     with pytest.raises(ValidationError):
         c.write_task = ("**",)  # frozen: a stored contract cannot be widened in memory
     data = c.model_dump(mode="json")
-    for change in (dict(apply_changes=True), dict(schema_version="2"), dict(permission_mode="auto")):
+    # permission_mode is a contract field since C2, but bypass and full-access modes are not representable.
+    for change in (dict(apply_changes=True), dict(schema_version="2"), dict(permission_mode="full"),
+                   dict(permission_mode="bypassPermissions"), dict(network="any")):
         with pytest.raises(ValidationError):
             ex.TaskContract.model_validate({**data, **change})
     for missing in ("write_allow", "write_deny", "base_revision", "policy_hash", "profile_version", "fingerprint"):

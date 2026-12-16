@@ -57,14 +57,17 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
     branches = tuple(u["branch"] for u in upstream if u.get("branch")) if local else ()
     if local and any(u["diff"] and not u.get("branch") for u in upstream):
         raise Failed("upstream")
+    # The contract fixes the mode (C7); its policy answers every approval request either way.
     sid = manager.start(spec=spec, project_id=contract.project_id, provider=provider, model=model,
-                        mode="ask", driver="task", contract=contract, execution_id=execution_id,
+                        mode=contract.permission_mode, driver="task", contract=contract, execution_id=execution_id,
                         upstream=() if local else tuple(u["diff"] for u in upstream if u["diff"]),
                         upstream_branches=branches)
     try:
         executor.event(execution_id, "session", "Task session started", {"session_id": sid})
         outcome = manager.send_task(sid, prompt, cancel)
-        if outcome == "interrupted" or cancel.is_set() and outcome == "completed":
+        # After a cancel, the CLI may be killed mid-turn and its stream end abnormally: that is
+        # still the operator's cancellation, not a session failure.
+        if outcome == "interrupted" or cancel.is_set():
             raise Cancelled
         if outcome != "completed":
             raise Failed("session")
@@ -108,7 +111,7 @@ def run(executor, manager: SessionManager, execution_id: str, cancel: threading.
     except Failed as exc:
         error = exc.code
     except SessionError as exc:
-        error = exc.code if exc.code in ("worker", "budget", "secret", "provider") else "session"
+        error = exc.code if exc.code in ("worker", "budget", "secret", "provider", "assets") else "session"
     except Exception:
         error = "session"  # never log provider text or worker errors
     finally:

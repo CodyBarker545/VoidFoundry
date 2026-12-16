@@ -20,14 +20,15 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .gitsafe import GitError, git, git_bytes, head
-from .policy import WORKSPACES
+from .policy import WORKSPACES, checked
 from .worker import (MAX_LINE, REV, UUID, WorkerStatus, WorkspaceRef, _WslProcess, check_args)
 
 WORKTREES = WORKSPACES / "worktrees"
@@ -188,6 +189,52 @@ class LocalWorker:
         git(["apply", "--index", "--whitespace=nowarn", "-"], cwd=path, input=diff.encode("utf-8"), timeout=120)
         lgit(["commit", "-q", "--no-verify", "-m", "Void Foundry: upstream patch"], cwd=path)
 
+    def provide_assets(self, ref, assets) -> dict:
+        """Git-ignored asset folders for a session worktree (C25, docs/AGENT_RUNTIME.md §13).
+
+        copy: the folders' git-ignored files are copied in read-only; Git still ignores them, so
+        they never enter the branch or the review diff. link: each folder becomes a directory
+        junction to the live folder (backup confirmed in the catalog). Raises AssetError."""
+        root, path = self._root(ref), Path(ref.path)
+        report = dict(mode=assets.mode, folders=len(assets.folders), files=0, bytes=0)
+        if assets.mode == "none" or not assets.folders:
+            return report
+        if assets.mode == "link":
+            for folder in assets.folders:
+                source = _asset_source(root, folder)
+                if not source.is_dir():
+                    raise AssetError(f"asset folder {folder} does not exist")
+                if not _ignored(root, folder):
+                    raise AssetError(f"asset folder {folder} must be ignored by Git to be linked")
+                target = path.joinpath(*PurePosixPath(folder).parts)
+                if target.exists() or target.is_symlink():
+                    raise AssetError(f"asset folder {folder} has tracked files; it cannot be linked")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _junction(source, target)
+            return report
+        limit = assets.max_copy_mb * 1024 * 1024
+        listed = git(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
+                      *assets.folders], cwd=root, timeout=300).split("\0")
+        plan = []
+        for rel in filter(None, listed):
+            try:
+                source = checked(root, rel)  # no links, junctions or protected names on the way
+            except (PermissionError, OSError):
+                continue  # never follow a link out of the project
+            if not source.is_file():
+                continue
+            report["bytes"] += source.stat().st_size
+            if report["bytes"] > limit or len(plan) >= MAX_ASSET_FILES:
+                raise AssetError(f"asset folders exceed {assets.max_copy_mb} MB or {MAX_ASSET_FILES} files")
+            plan.append((rel, source))
+        for rel, source in plan:
+            target = path.joinpath(*PurePosixPath(rel).parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            os.chmod(target, stat.S_IREAD)  # a snapshot: edits would be lost on discard
+        report["files"] = len(plan)
+        return report
+
     def start_tree(self, ref):
         return git(["rev-parse", "HEAD^{tree}"], cwd=Path(ref.path)).strip()
 
@@ -237,6 +284,10 @@ class LocalWorker:
         if not path.resolve().is_relative_to(WORKTREES.resolve()):
             raise PermissionError("not a session worktree")
         with self.lock:
+            # Junctions (asset links, or any an agent made) are unlinked first, so nothing below
+            # can follow them into live folders.
+            if path.is_dir():
+                _unlink_links(path)
             git(["worktree", "remove", "--force", "--force", str(path)], cwd=root, check=False, timeout=120)
             if path.exists():
                 _remove(path)
@@ -271,6 +322,53 @@ class LocalWorker:
                                       branch=branch_name(sid)))
             removed.append(sid)
         return removed
+
+
+MAX_ASSET_FILES = 20000
+
+
+class AssetError(Exception):
+    pass
+
+
+def _asset_source(root: Path, folder: str) -> Path:
+    try:
+        return checked(root, folder)
+    except FileNotFoundError:
+        raise AssetError(f"asset folder {folder} does not exist") from None
+    except (PermissionError, OSError):
+        raise AssetError(f"asset folder {folder} is a link or a protected path") from None
+
+
+def _ignored(root: Path, folder: str) -> bool:
+    """The folder itself is ignored by Git and holds no tracked files."""
+    ignored = git(["check-ignore", "--", folder], cwd=root, check=False).strip() != ""
+    tracked = git(["ls-files", "-z", "--", folder], cwd=root).strip("\0")
+    return ignored and not tracked
+
+
+def _junction(source: Path, target: Path):
+    import _winapi  # Windows only, like local mode itself
+    _winapi.CreateJunction(str(source), str(target))
+
+
+def _is_link(entry: os.DirEntry) -> bool:
+    return entry.is_symlink() or entry.is_junction()
+
+
+def _unlink_links(folder: Path):
+    """Remove every symbolic link and junction under folder without following any."""
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if _is_link(entry):
+                try:
+                    os.rmdir(entry.path)  # directory link or junction: removes the link only
+                except NotADirectoryError:
+                    os.unlink(entry.path)
+                except OSError:
+                    os.unlink(entry.path)
+            elif entry.is_dir(follow_symlinks=False):
+                _unlink_links(Path(entry.path))
 
 
 def _upstream(branch: str) -> str:

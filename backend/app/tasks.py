@@ -5,7 +5,7 @@ No route accepts provider output, and none applies a patch to a project.
 """
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import database as db
@@ -45,6 +45,23 @@ def run_view(run):
                 detail=run.detail, created_at=run.created_at, updated_at=run.updated_at)
 
 
+LIVE = ("starting", "active")
+
+
+def session_view(s, row):
+    """Live state of an agent session for the run view (C19)."""
+    last = s.scalar(select(db.SessionEvent).filter_by(session_id=row.id)
+                    .order_by(db.SessionEvent.sequence.desc()).limit(1))
+    waiting = s.scalar(select(func.count()).select_from(db.SessionApproval)
+                       .filter_by(session_id=row.id, decision=None)) or 0
+    return dict(id=row.id, state=row.state, outcome=row.outcome, live=row.state in LIVE, driver=row.driver,
+                provider=row.provider, model=row.model, mode=row.mode, turns=row.turns,
+                tool_calls=row.tool_calls, denials=row.denials, waiting_approvals=waiting,
+                branch=(row.workspace or {}).get("branch"), error=row.error,
+                last_event=dict(sequence=last.sequence, kind=last.kind, at=last.created_at) if last else None,
+                telemetry=normalize(row.provider, row.usage), created_at=row.created_at, ended_at=row.ended_at)
+
+
 def router(engine):
     api = APIRouter(prefix="/api/projects/{project_id}", dependencies=[Depends(guard)])
 
@@ -81,7 +98,8 @@ def router(engine):
         return dict(agent_execution=spec.permissions.agent_execution, apply_changes=False,
                     roles=list(pol.roles), role_write={r: list(c) for r, c in pol.role_write.items()},
                     path_classes={k: v.model_dump(mode="json") for k, v in pol.path_classes.items()},
-                    concurrency=pol.concurrency, max_attempts=pol.max_attempts, timeout=pol.timeout)
+                    concurrency=pol.concurrency, max_attempts=pol.max_attempts, timeout=pol.timeout,
+                    mode=pol.mode, allow_full_access=pol.allow_full_access)
 
     @api.get("/tasks/{execution_id}")
     def detail(project_id: str, execution_id: str, spec=Depends(project)):
@@ -111,6 +129,40 @@ def router(engine):
         if run is None or run.project_id != project_id:
             raise HTTPException(404)
         return run
+
+    @api.get("/runs/{run_id}")
+    def run_detail(project_id: str, run_id: str, spec=Depends(project)):
+        """Every task of a run with its latest attempt and that attempt's live session (C19)."""
+        with Session(engine) as s:
+            run = own_run(s, project_id, run_id)
+            rows = s.scalars(select(db.TaskExecution).filter_by(run_id=run.id)
+                             .order_by(db.TaskExecution.created_at)).all()
+            latest = {r.task_key: r for r in rows}  # later attempts replace earlier ones
+            sessions = {a.execution_id: a for a in s.scalars(select(db.AgentSession).where(
+                db.AgentSession.execution_id.in_([r.id for r in rows])))} if rows else {}
+            patches = patches_for(s, [r.id for r in latest.values()])
+            entries = []
+            for key in run.selection["tasks"]:
+                ex = latest.get(key)
+                agent = sessions.get(ex.id) if ex else None
+                entries.append(dict(task_key=key, execution=execution_view(ex, patches.get(ex.id)) if ex else None,
+                                    session=session_view(s, agent) if agent else None))
+            return dict(run_view(run), entries=entries, concurrency=spec.execution.concurrency,
+                        mode=spec.execution.mode)
+
+    @api.get("/sessions/{session_id}/events")
+    def session_events(project_id: str, session_id: str, after: int = 0, spec=Depends(project)):
+        """A session's timeline, read-only and incremental: events after `after`."""
+        with Session(engine) as s:
+            row = s.get(db.AgentSession, session_id)
+            if row is None or row.project_id != project_id:
+                raise HTTPException(404)
+            events = s.scalars(select(db.SessionEvent).where(db.SessionEvent.session_id == row.id,
+                                                             db.SessionEvent.sequence > max(after, 0))
+                               .order_by(db.SessionEvent.sequence).limit(500)).all()
+            return dict(session=session_view(s, row),
+                        events=[dict(sequence=e.sequence, kind=e.kind, data=e.data, at=e.created_at)
+                                for e in events])
 
     @api.post("/runs/{run_id}/cancel")
     def cancel_run(request: Request, project_id: str, run_id: str, spec=Depends(project)):

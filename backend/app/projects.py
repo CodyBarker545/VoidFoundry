@@ -88,11 +88,16 @@ class ExecutionPolicy(Strict):
     # Full-access session modes (Claude bypassPermissions, Codex danger-full-access) exist only
     # in local mode, only for human-driven sessions, and only when the operator sets this.
     allow_full_access: bool = False
+    # Permission mode of task sessions (C2, C7). The contract answers every approval request
+    # in either mode; Auto lets in-worktree edits run without one. Never above the ceiling.
+    task_mode: Literal["ask", "auto"] = "ask"
 
     @model_validator(mode="after")
     def consistent(self):
         if self.allow_full_access and self.mode != "local":
             raise ValueError("full access is only available in local mode")
+        if self.task_mode == "auto" and self.mode_ceiling != "auto":
+            raise ValueError("task_mode auto needs an auto ceiling")
         if "orchestrator" in self.roles or len(set(self.roles)) != len(self.roles):
             raise ValueError("invalid execution roles")
         if set(self.role_write) - set(self.roles):
@@ -116,8 +121,11 @@ class Assets(Strict):
     """Git-ignored assets in local mode (docs/AGENT_RUNTIME.md §13). `link` lets agents write
     your live asset folders, which Git cannot undo, so it needs a confirmed backup."""
     mode: Literal["copy", "link", "none"] = "copy"
+    # Project-relative folders (no wildcards). Copy brings their git-ignored files into each
+    # worktree as a read-only snapshot; link mounts the live folder with a directory junction.
     folders: tuple[str, ...] = Field(default=(), max_length=16)
     backup_confirmed: bool = False
+    max_copy_mb: int = Field(default=2048, ge=1, le=65536)
 
     @model_validator(mode="after")
     def backed_up(self):
@@ -125,6 +133,8 @@ class Assets(Strict):
             raise ValueError("assets.mode link requires a confirmed asset backup")
         for folder in self.folders:
             valid_glob(folder)
+            if any(c in folder for c in "*?[") or folder.endswith("/") or folder.split("/")[0].casefold() == ".git":
+                raise ValueError(f"asset folder {folder!r} must be a plain project-relative folder")
         return self
 
 

@@ -171,6 +171,12 @@ class SessionManager:
                 ref = worker.create_workspace(spec.root, project_id, sid, base)
             for diff in upstream:
                 worker.apply_patch(ref, diff)
+            assets = None
+            if local:
+                try:
+                    assets = worker.provide_assets(ref, spec.assets)
+                except localmode.AssetError as exc:
+                    raise SessionError("assets", str(exc)) from None
             start_tree = worker.start_tree(ref)
             self._update(sid, workspace=ref.model_dump(), start_tree=start_tree)
             adapter = self.adapters[provider]()
@@ -195,6 +201,11 @@ class SessionManager:
                 self._record(sid, ev)
             if local:
                 self._local_warnings(sid, spec, mode)
+            if assets and assets["mode"] != "none" and assets["folders"]:
+                self._record(sid, event("session.warning", code=f"assets_{assets['mode']}", **assets, text=(
+                    "Live asset folders are linked: the agent's changes there are immediate and Git cannot undo them."
+                    if assets["mode"] == "link" else
+                    f"{assets['files']} git-ignored asset file(s) copied read-only into the worktree.")))
             self._update(sid, state="active")
             return sid
         except Exception as exc:

@@ -47,6 +47,14 @@ def router(engine):
                 "exists" if "already exists" in str(exc) else "git")
         raise HTTPException(409, dict(code=code)) from None  # never echo Git output
 
+    @api.get("/branches")
+    def targets(project_id: str, spec=Depends(project)):
+        """Merge targets: the project's own branches (Void Foundry's vf/ branches excluded)."""
+        current = git(["symbolic-ref", "-q", "--short", "HEAD"], cwd=spec.root, check=False).strip() or None
+        names = [n for n in git(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], cwd=spec.root).split()
+                 if not n.startswith("vf/")]
+        return dict(current=current, branches=names[:200])
+
     @api.get("/sessions/{session_id}/review")
     def review(request: Request, project_id: str, session_id: str, spec=Depends(project)):
         manager = request.app.state.sessions

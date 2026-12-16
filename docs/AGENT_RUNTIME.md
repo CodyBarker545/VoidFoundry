@@ -157,6 +157,8 @@ The operator sets a **ceiling** per project. The human chooses a **mode** per se
 
 Full access exists only in local mode and only for projects whose catalog sets `allow_full_access: true`; the UI marks those sessions. Isolated mode never offers it.
 
+Task sessions run in the project's `execution.task_mode`: `ask` (default) or `auto` (only under an Auto ceiling). The mode is part of the task contract and of the policy hash, so changing it invalidates existing approvals.
+
 Approval requests appear inline in the session with Allow once, Allow for this session (same command prefix or path pattern) and Deny. Decisions are stored with `decided_by`. In task runs there is no human in the loop, so the task contract's policy answers every request, and anything it does not cover is denied and recorded.
 
 Write scope: the agent can write anywhere in its worktree or workspace. `file.changed` events are checked against the task's write scope and protected path classes as they happen, so the UI and the agent see violations early. The review gate reports the final result: in local mode out-of-scope or protected changes block the merge button until you confirm them; in isolated mode the patch is rejected as a whole. Either way the session is told why.
@@ -260,6 +262,8 @@ A Git worktree contains only tracked files, so git-ignored assets are missing un
 | `copy` (default) | A snapshot copy of the approved asset folders in the worktree (cached per project; LFS files materialized) | `vf-out/assets/` with a manifest, then preview, approval and placement as in "Out" below | Discard the worktree |
 | `link` | A directory link to your live asset folders | Straight into your real asset folders (Blender MCP and Meshy outputs land there directly) | Only your backups; requires the backup confirmation in §2 |
 | `none` | Tracked files only | `vf-out/assets/` | Discard the worktree |
+
+`assets.folders` are plain project-relative folders. Copy mode copies only their git-ignored files, read-only, up to `assets.max_copy_mb` (default 2048) and 20,000 files; link mode needs each folder to be fully ignored by Git. Before a worktree is deleted, every link or junction in it is unlinked first, so cleanup never reaches a live folder.
 
 Assets tracked in Git or Git LFS travel with the branch like code and are reviewed in the diff, with previews for model and image files.
 
