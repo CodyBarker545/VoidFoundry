@@ -380,6 +380,38 @@ def test_failed_task_blocks_only_its_dependents(rig):
         assert run.state == "failed" and "checks" in run.detail and "final" in run.detail
 
 
+def test_selective_reexecution_keeps_unaffected_attempts(rig):
+    def respond(key):
+        if key == "checks" and fake.executed.count(key) == 1:
+            return "no edit block"
+        return writes_own_file(key, ROLES[key])
+
+    fake = Fake([plan_reply(*DIAMOND)], respond=respond)
+    with rig.client(fake) as c:
+        pid, _, _, source = start(c, None)
+        assert drive(c, source).state == "failed"
+        original = {row.task_key: row for row in executions(rig.engine)}
+        retry = f"/api/projects/{pid}/runs/{source}/reexecute"
+        response = c.post(retry)
+        assert response.status_code == 201
+        run = response.json()
+        assert run["tasks"] == ["checks", "final"] and run["source_run_id"] == source
+        assert run["base_revision"] == original["checks"].contract["base_revision"]
+        assert drive(c, run["id"]).state == "completed"
+        retried = [row for row in executions(rig.engine) if row.run_id == run["id"]]
+        assert {row.task_key for row in retried} == {"checks", "final"}
+        assert next(row for row in retried if row.task_key == "checks").contract == original["checks"].contract
+        assert c.post(retry).json()["detail"]["code"] == "stale_run"
+
+
+def test_reexecution_tracks_path_overlap_and_dependents():
+    from backend.app.reexecution import affected
+
+    deps = {"failed": (), "overlap": (), "downstream": ("overlap",), "unrelated": ()}
+    paths = {"failed": {"src/a.py"}, "overlap": {"src/a.py"}, "unrelated": {"src/b.py"}}
+    assert affected(tuple(deps), deps, paths, {"failed"}) == ["failed", "overlap", "downstream"]
+
+
 def test_blocked_status_stops_dependents(rig):
     blocked = json.dumps(dict(status="blocked", summary="Needs a decision", escalations=["Pick a radius"]))
     fake = Fake([plan_reply(*DIAMOND[:2])],

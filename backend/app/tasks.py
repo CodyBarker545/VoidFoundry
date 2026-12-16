@@ -12,6 +12,7 @@ from . import database as db
 from .chat import guard
 from .execution import ACTIVE, ERRORS
 from .planning import Key, Strict
+from .reexecution import ReexecutionError
 from .telemetry import normalize
 
 
@@ -51,7 +52,8 @@ def validation_view(s, execution_id: str):
     escalation = s.scalar(select(db.Escalation).filter_by(execution_id=execution_id)
                           .order_by(db.Escalation.created_at.desc()))
     return dict(
-        attempts=[dict(attempt=r.attempt, passed=r.passed, revision=r.revision[:12], seconds=r.seconds,
+        attempts=[dict(id=r.id, attempt=r.attempt, passed=r.passed, revision=r.revision[:12], seconds=r.seconds,
+                       regression=r.regression,
                        patch_lines=r.patch_lines, gate=len(r.gate),
                        checks=[dict(name=c["name"], kind=c["kind"], exit_code=c["exit_code"], total=c["total"],
                                     timed_out=c["timed_out"], missing=c["missing"],
@@ -70,7 +72,8 @@ def validation_view(s, execution_id: str):
 def run_view(run):
     return dict(id=run.id, plan_id=run.plan_id, plan_version=run.plan_version, state=run.state,
                 tasks=run.selection["tasks"], base_revision=run.selection["base_revision"],
-                detail=run.detail, created_at=run.created_at, updated_at=run.updated_at)
+                source_run_id=run.selection.get("source_run_id"), detail=run.detail,
+                created_at=run.created_at, updated_at=run.updated_at)
 
 
 LIVE = ("starting", "active")
@@ -123,11 +126,17 @@ def router(engine):
 
     def policy(spec):
         pol = spec.execution
+        setup = spec.validation
+        review = setup.review_policy() if setup else None
         return dict(agent_execution=spec.permissions.agent_execution, apply_changes=False,
                     roles=list(pol.roles), role_write={r: list(c) for r, c in pol.role_write.items()},
                     path_classes={k: v.model_dump(mode="json") for k, v in pol.path_classes.items()},
                     concurrency=pol.concurrency, max_attempts=pol.max_attempts, timeout=pol.timeout,
-                    mode=pol.mode, allow_full_access=pol.allow_full_access)
+                    mode=pol.mode, allow_full_access=pol.allow_full_access,
+                    validation_profile=setup.profile.name if setup else None,
+                    correction_rounds=setup.correction.max_rounds if setup else None,
+                    review_policy=dict(review.model_dump(mode="json"),
+                                       review_all=setup.review is not None and review.mode == "on") if review else None)
 
     @api.get("/tasks/{execution_id}")
     def detail(project_id: str, execution_id: str, spec=Depends(project)):
@@ -212,6 +221,22 @@ def router(engine):
             raise HTTPException(409, "Only an interrupted run without another active run can resume")
         with Session(engine) as s:
             return run_view(s.get(db.PlanRun, run_id))
+
+    @api.post("/runs/{run_id}/reexecute", status_code=201)
+    def reexecute(request: Request, project_id: str, run_id: str, spec=Depends(project)):
+        if not spec.permissions.agent_execution:
+            raise HTTPException(403, "Agent execution is disabled for this project")
+        try:
+            next_id = request.app.state.executor.reexecute_run(project_id, run_id)
+        except LookupError:
+            raise HTTPException(404) from None
+        except ReexecutionError as exc:
+            detail = dict(code=exc.code, detail=exc.detail)
+            if exc.problems:
+                detail["problems"] = exc.problems
+            raise HTTPException(409, detail) from None
+        with Session(engine) as s:
+            return run_view(s.get(db.PlanRun, next_id))
 
     @api.post("/tasks/{execution_id}/cancel")
     def cancel_task(request: Request, project_id: str, execution_id: str, spec=Depends(project)):

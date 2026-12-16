@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool, StringConstraints, TypeAdapter, model_validator
 from sqlalchemy import select
 
 from . import database as db
@@ -148,16 +148,26 @@ class Assets(Strict):
 
 
 RuleId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")]
+DEFAULT_CROSS_PROVIDER_LINES = 500
+DEFAULT_CROSS_PROVIDER_PATHS = (
+    ".github/**", "**/migrations/**", "**/auth/**", "**/permissions/**", "**/auth.*",
+    "**/permission*.*", "**/AGENTS.md", "**/CLAUDE.md", "**/*.lock", "**/*-lock.json",
+    "**/pnpm-lock.yaml", "**/packages.lock.json", "**/pyproject.toml", "**/package.json",
+    "**/Dockerfile*", "**/Makefile", "**/*.csproj", "**/CMakeLists.txt", "**/.gitlab-ci.yml",
+    "**/azure-pipelines.yml", "**/Jenkinsfile", "**/.circleci/**",
+)
 
 
 class ReviewPolicy(Strict):
     """Independent review of a validated task branch (Milestone D, review.py), operator-owned.
     `require_cross_provider` lists globs (protected paths): a patch touching one needs a reviewer
-    from another provider, and so does a patch over `cross_provider_lines` changed lines (0: off).
+    from another provider, and so does a patch over `cross_provider_lines` changed lines.
+    Defaults apply unless the operator supplies an opt-out reason.
     Without another provider available, such a review fails closed (the branch is held)."""
     mode: Literal["on", "off"] = "on"
     require_cross_provider: tuple[str, ...] = Field(default=(), max_length=32)
     cross_provider_lines: int = Field(default=0, ge=0, le=100_000)
+    opt_out_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
     timeout: int = Field(default=600, ge=30, le=3600)
     # Extra project rules the reviewer may cite, by id (operator text, never model output).
     rules: dict[RuleId, Annotated[str, StringConstraints(min_length=1, max_length=500)]] = Field(
@@ -165,22 +175,47 @@ class ReviewPolicy(Strict):
 
     @model_validator(mode="after")
     def patterns(self):
+        from .secretscan import find_secret
+
+        if self.mode == "off" and not self.opt_out_reason:
+            raise ValueError("turning off review requires opt_out_reason")
+        if self.opt_out_reason and find_secret(self.opt_out_reason):
+            raise ValueError("opt_out_reason contains a credential value")
         for glob in self.require_cross_provider:
             valid_glob(glob)
         return self
+
+    def effective(self) -> "ReviewPolicy":
+        if self.opt_out_reason:
+            return self
+        globs = tuple(dict.fromkeys((*DEFAULT_CROSS_PROVIDER_PATHS, *self.require_cross_provider)))
+        lines = min(DEFAULT_CROSS_PROVIDER_LINES, self.cross_provider_lines or DEFAULT_CROSS_PROVIDER_LINES)
+        return self.model_copy(update=dict(require_cross_provider=globs, cross_provider_lines=lines))
 
 
 class ValidationSetup(Strict):
     """Platform validation of task branches (Milestone D), operator-owned: which checks run on a
     fresh checkout after each task session, and how many correction rounds the agent gets.
-    `review` is left out of the dump (and so out of the policy hash) while unset, so approvals
-    bound before review existed stay valid."""
+    The catalog may omit `review`; the effective policy still protects the platform defaults."""
     profile: ValidationProfile
     correction: CorrectionPolicy = CorrectionPolicy()
     review: ReviewPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
     # Revert a merge automatically when its post-integration validation fails (default off).
     # Left out of the dump (and the policy hash) while off, so existing approvals stay valid.
     revert_on_failure: bool = Field(default=False, exclude_if=lambda value: value is False)
+    _approved_requirement_keys: tuple[str, ...] = PrivateAttr(default=())
+
+    def review_policy(self) -> ReviewPolicy:
+        return (self.review or ReviewPolicy()).effective()
+
+    @property
+    def approved_requirement_keys(self) -> tuple[str, ...]:
+        return self._approved_requirement_keys
+
+    def with_approved_requirement(self, key: str) -> "ValidationSetup":
+        setup = self.model_copy()
+        setup._approved_requirement_keys = tuple(sorted({*self._approved_requirement_keys, key}))
+        return setup
 
 
 class ProjectSpec(BaseModel):

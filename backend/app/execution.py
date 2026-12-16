@@ -27,7 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import database as db
-from . import exitgate
+from . import exitgate, reexecution
 from . import orchestration as orch
 from .context import esc, instruction_files
 from .gitsafe import GitError, git, head
@@ -136,6 +136,10 @@ def policy_hash(spec) -> str:
     # changing the checks or the correction limit invalidates them (Milestone D).
     if getattr(spec, "validation", None) is not None:
         bound["validation"] = spec.validation.model_dump(mode="json")
+        bound["validation"]["review"] = spec.validation.review_policy().model_dump(mode="json")
+        bound["validation"]["review_all"] = spec.validation.review is not None
+        if spec.validation.approved_requirement_keys:
+            bound["validation"]["approved_requirements"] = spec.validation.approved_requirement_keys
     return digest(bound)
 
 
@@ -536,7 +540,7 @@ class Executor:
 
     def create_run(self, project_id, conversation_id, version, keys):
         spec = self.spec(project_id)
-        with Session(self.engine) as s, s.begin():
+        with self.dispatch_lock, Session(self.engine) as s, s.begin():
             plan = s.scalar(select(db.Plan).filter_by(conversation_id=conversation_id, project_id=project_id))
             if plan is None:
                 raise LookupError("no plan")
@@ -555,6 +559,62 @@ class Executor:
                 raise ValueError(problems)
             run = db.PlanRun(project_id=project_id, plan_id=plan.id, plan_version=version, state="active",
                              selection=dict(tasks=list(keys), base_revision=base), requested_by=OPERATOR)
+            s.add(run)
+            s.flush()
+            run_id = run.id
+        self.wake.set()
+        return run_id
+
+    def reexecute_run(self, project_id: str, source_id: str) -> str:
+        spec = self.spec(project_id)
+        with self.dispatch_lock, Session(self.engine) as s, s.begin():
+            source = s.get(db.PlanRun, source_id)
+            if source is None or source.project_id != project_id:
+                raise LookupError(source_id)
+            if source.state not in ("failed", "completed", "cancelled"):
+                raise reexecution.ReexecutionError("run_state", "The source run must be finished")
+            plan = s.get(db.Plan, source.plan_id)
+            if plan.current_version != source.plan_version:
+                raise reexecution.ReexecutionError("stale_run", "The plan version changed")
+            if s.scalar(select(db.PlanRun.id).filter_by(plan_id=plan.id, state="active").limit(1)):
+                raise reexecution.ReexecutionError("run_active", "A run for this plan is already active")
+            body = PlanBody.model_validate(s.scalar(select(db.PlanVersion.body).filter_by(
+                plan_id=plan.id, version=source.plan_version)))
+            attempts = {row.task_key: row for row in s.scalars(select(db.TaskExecution).filter_by(run_id=source.id)
+                        .order_by(db.TaskExecution.attempt))}
+            latest = self.latest(s, plan.id, source.plan_version)
+            for key, row in attempts.items():
+                if latest[key].id != row.id:
+                    raise reexecution.ReexecutionError("stale_run", "A later attempt already exists for the source run")
+            failed = {key for key, row in attempts.items()
+                      if row.state in TERMINAL_BAD or (row.output or {}).get("status") == "blocked"}
+            keys_by_execution = {row.id: key for key, row in attempts.items()}
+            paths = {keys_by_execution[patch.execution_id]: {f["path"].casefold() for f in patch.manifest["files"]}
+                     for patch in s.scalars(select(db.Patch).where(db.Patch.execution_id.in_(keys_by_execution)))}
+            keys = reexecution.affected(tuple(source.selection["tasks"]),
+                                        {t.key: t.dependencies for t in body.tasks}, paths, failed)
+            if not keys:
+                raise reexecution.ReexecutionError("nothing_to_retry", "The source run has no failed or affected tasks")
+            approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
+            base, problems = self.check_runnable(s, spec, plan, body, keys, approvals)
+            if problems or base != source.selection["base_revision"]:
+                raise reexecution.ReexecutionError("stale_run", "The original base or approval is no longer current", problems)
+            pinned = {key: attempts[key].contract_sha for key in keys if key in attempts}
+            prints = fingerprints(body)
+            for task in body.tasks:
+                if task.key in pinned:
+                    current = build_contract(spec, self.app.state.profiles, plan, source.plan_version,
+                                             task, base, prints[task.key]).model_dump(mode="json")
+                    if digest(current) != pinned[task.key]:
+                        raise reexecution.ReexecutionError("stale_run", "The original task contract is no longer current")
+            retained = {key: execution_id for key, execution_id in source.selection.get("retained_executions", {}).items()
+                        if key not in keys}
+            retained.update({key: row.id for key, row in attempts.items()
+                             if key not in keys and row.state == "completed"})
+            run = db.PlanRun(project_id=project_id, plan_id=plan.id, plan_version=source.plan_version,
+                             state="active", requested_by=OPERATOR,
+                             selection=dict(tasks=keys, base_revision=base, source_run_id=source_id,
+                                            contract_hashes=pinned, retained_executions=retained))
             s.add(run)
             s.flush()
             run_id = run.id
@@ -603,7 +663,10 @@ class Executor:
             for key in order:
                 ex = latest.get(key)
                 mine = ex is not None and ex.run_id == run.id
-                if ex and ex.state == "completed" and ex.contract["base_revision"] == base:
+                if (ex and ex.state == "completed" and ex.contract["base_revision"] == base
+                        and (mine or not run.selection.get("source_run_id"))):
+                    if mine and run.selection.get("source_run_id") and (ex.output or {}).get("status") == "blocked":
+                        failed.append(key)
                     continue
                 if mine and ex.state in ACTIVE:
                     pending.append(key)
@@ -612,6 +675,14 @@ class Executor:
                     failed.append(key)
                     continue
                 deps = [latest.get(d) for d in tasks[key].dependencies]
+                if run.selection.get("source_run_id"):
+                    if any(d in failed for d in tasks[key].dependencies):
+                        failed.append(key)
+                        continue
+                    if any(d in selected and (latest.get(d) is None or latest[d].run_id != run.id)
+                           for d in tasks[key].dependencies):
+                        pending.append(key)
+                        continue
                 if any(d is None or d.state != "completed" or d.contract["base_revision"] != base for d in deps):
                     if any(d is not None and d.run_id == run.id and d.state in TERMINAL_BAD for d in deps) or \
                             any(d in failed for d in tasks[key].dependencies):
@@ -688,7 +759,9 @@ class Executor:
                     s.flush()
                     self._event(s, ex.id, "queued", f"Attempt {attempt} queued")
                     problem = None
+                    pinned = run.selection.get("contract_hashes", {}).get(key)
                     if (state.get(key) != "approved" or state.get("plan") != "approved"
+                            or (pinned is not None and pinned != ex.contract_sha)
                             or bindings["plan"]["base_revision"] != contract.base_revision
                             or plan.current_version != run.plan_version or run.state != "active"):
                         problem = "approval"

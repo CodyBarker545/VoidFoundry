@@ -44,7 +44,7 @@ from .events import event
 from .execution import OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
 from . import local as localmode
-from . import integration
+from . import baselines, integration, review
 from .telemetry import accumulate, normalize
 from .scope import writable
 from .secretscan import find_secret
@@ -119,10 +119,11 @@ class _Live:
 
 class SessionManager:
     def __init__(self, engine, worker: Worker, adapters: dict[str, Callable[[], Adapter]], budget=None,
-                 local: Worker | None = None, runtime_agents: WorkerAgents | None = None):
+                 local: Worker | None = None, runtime_agents: WorkerAgents | None = None, projects=None):
         self.engine, self.worker, self.adapters, self.budget = engine, worker, adapters, budget
         self.local = local
         self.runtime_agents = runtime_agents
+        self.projects = projects if projects is not None else {}
         self.live: dict[str, _Live] = {}
         self.lock = threading.Lock()
         # Serializes approve, revoke and the approval check plus merge or integration (D).
@@ -515,8 +516,10 @@ class SessionManager:
         row = self.row(sid)
         revision = live.ctx.worker.commit_all(live.ctx.ref)
         result, numstat = self._gate(live, row)
-        lines = sum(added + removed for added, removed, _ in exitgate.parse_numstat(numstat).values())
+        counts = exitgate.parse_numstat(numstat)
+        lines = sum(added + removed for added, removed, _ in counts.values())
         return dict(revision=revision, violations=result["violations"], files=len(result["manifest"]["files"]),
+                    paths=list(counts),
                     patch_sha256=result["manifest"]["patch_sha256"], patch_lines=lines,
                     denials=row.denials, base_revision=row.base_revision)
 
@@ -647,16 +650,55 @@ class SessionManager:
     def approve_change(self, sid: str, project_id: str, spec, profiles, target: str | None, patch_sha256: str) -> dict:
         """The operator approves the branch exactly as shown: `patch_sha256` must still be current."""
         with self.merge_lock:
+            spec = self.projects.get(project_id, spec)
             binding = self.change_binding(sid, project_id, spec, profiles, target)
             if binding["patch_sha256"] != patch_sha256:
                 raise SessionError("changed", "the branch changed since it was shown; review it again")
             if not target or binding["target_revision"] is None:
                 raise SessionError("target", "the merge target branch does not exist")
+            self._require_cross_provider(sid, spec, binding)
+            self._require_validation_evidence(sid, spec, binding)
             with Session(self.engine) as s, s.begin():
                 s.add(db.ChangeApproval(project_id=project_id, session_id=sid, decided_by=OPERATOR, **binding))
         self._record(sid, event("session.warning", code="change_approved", patch_sha256=patch_sha256,
                                 revision=binding["revision"], target=target))
         return self.approval_state(sid, project_id, spec, profiles, target)
+
+    def _require_cross_provider(self, sid, spec, binding):
+        row = self.row(sid)
+        if spec.validation is None or row.driver != "task":
+            return
+        policy = spec.validation.review_policy()
+        if policy.mode == "off":
+            return
+        error = SessionError("cross_provider_review_required", "A passing cross-provider review of this commit is required")
+        try:
+            _, files, lines = review.branch_diff(spec.root, binding["base_revision"], binding["revision"])
+        except (GitError, OSError, ValueError):
+            raise error from None
+        if review.needs_cross_provider(policy, files, lines):
+            with Session(self.engine) as s:
+                outcome = s.scalar(select(db.ReviewRun).filter_by(session_id=sid, revision=binding["revision"])
+                                   .order_by(db.ReviewRun.created_at.desc()).limit(1))
+                if outcome is None or outcome.status == "failed" or outcome.same_provider:
+                    raise error
+                if s.scalar(select(db.ReviewFinding.id).filter_by(review_id=outcome.id, severity="blocking").limit(1)):
+                    raise error
+
+    def _require_validation_evidence(self, sid, spec, binding):
+        row = self.row(sid)
+        if spec.validation is None or row.driver != "task":
+            return
+        with Session(self.engine) as s:
+            profile = spec.validation.profile.digest()
+            if spec.validation.approved_requirement_keys:
+                current = s.scalar(select(db.ValidationRun).filter_by(session_id=sid, revision=binding["revision"],
+                                   profile=profile, integration_id=None).order_by(db.ValidationRun.attempt.desc()).limit(1))
+                if current is None or not current.passed:
+                    raise SessionError("approval_stale", "Validate the current commit against the approved requirements")
+            if baselines.acceptance_required(s, row.project_id, sid, binding["revision"],
+                                            profile):
+                raise SessionError("regression_review_required", "Current passing validation and any regression acceptance are required")
 
     def revoke_change(self, sid: str, project_id: str) -> int:
         self.kept(sid, project_id)
@@ -676,6 +718,8 @@ class SessionManager:
         state = self.approval_state(sid, project_id, spec, profiles, target, integration=integration)
         if state["state"] != "approved":
             raise SessionError(f"approval_{state['state']}", ",".join(state["stale"]))
+        self._require_cross_provider(sid, spec, state["current"])
+        self._require_validation_evidence(sid, spec, state["current"])
         return dict(revision=state["approved"]["revision"], target=state["approved"]["target"],
                     target_revision=state["approved"]["target_revision"], approval_id=state["approved"]["id"],
                     patch_sha256=state["approved"]["patch_sha256"])
@@ -738,6 +782,7 @@ class SessionManager:
         Blocked findings need `confirm`; projects with a validation section also need a current
         change approval (`spec`, `profiles`). Conflicts abort the merge and are reported."""
         with self.merge_lock:
+            spec = self.projects.get(project_id, spec)
             row, ref = self.kept(sid, project_id)
             if row.outcome == "blocked" and not confirm:
                 raise SessionError("findings", "review-gate findings must be confirmed before merging")
@@ -801,6 +846,7 @@ class SessionManager:
         """Integration branch for a run: session branches merged in the given (dependency) order.
         With a validation section every branch needs a current change approval."""
         with self.merge_lock:
+            spec = self.projects.get(project_id, spec)
             branches, revisions, targets, members = [], [], [], []
             for sid in sids:
                 row, ref = self.kept(sid, project_id)

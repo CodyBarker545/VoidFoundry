@@ -21,15 +21,15 @@ For level 1: C local mode (C20–C25) verified on a synthetic project. Read [SEC
 ## Functional requirements
 | Status | Requirement |
 |---|---|
-| `[ ]` | Readiness checklist per project on the Projects page, with automatic checks where possible |
-| `[ ]` | Repository state: clean or committed main branch; warning listing uncommitted files that agents will not see |
-| `[ ]` | Remote configured and main pushed (warning if missing) |
-| `[ ]` | `AGENTS.md` (and `CLAUDE.md`) present with build, test and run instructions and files not to touch; Void Foundry offers a draft from repository analysis (B.5) |
-| `[ ]` | Asset storage identified (Git, LFS, git-ignored folders); `assets.mode` chosen (`copy`, `link`, `none`); backup confirmation required for `link` |
-| `[ ]` | Validation commands recorded (build, tests, Godot headless checks) for D |
-| `[ ]` | Execution switches: `agent_execution`, roles, concurrency, `execution.mode`, optional `allow_full_access`; recorded with who and when |
-| `[ ]` | First supervised task: one small task run, reviewed and merged, then the project is marked active |
-| `[ ]` | Level switches (2–4) as separate, recorded decisions |
+| `[~]` | Readiness checklist per project on the Projects page, with automatic checks where possible | 2026-12-16: Backend GET implemented. Cross-lane frontend integration and focused verification pending. |
+| `[~]` | Repository state: clean or committed main branch; warning listing uncommitted files that agents will not see | 2026-12-16: The backend reports dirty paths, detached or non-main HEAD, and missing commits. |
+| `[~]` | Remote configured and main pushed (warning if missing) | 2026-12-16: The backend compares the current HEAD with local remote-tracking refs, without fetching. |
+| `[~]` | `AGENTS.md` (and `CLAUDE.md`) present with build, test and run instructions and files not to touch; Void Foundry offers a draft from repository analysis (B.5) | 2026-12-16: The backend checks committed nonempty instruction files and reports local-only copies. Draft generation was outside this backend slice. |
+| `[~]` | Asset storage identified (Git, LFS, git-ignored folders); `assets.mode` chosen (`copy`, `link`, `none`); backup confirmation required for `link` | 2026-12-16: The backend reports Git LFS, uncovered ignored folders, configured asset mode and link-backup status. |
+| `[~]` | Validation commands recorded (build, tests, Godot headless checks) for D | 2026-12-16: The backend reports whether an effective profile is configured and names its checks. |
+| `[~]` | Execution switches: `agent_execution`, roles, concurrency, `execution.mode`, optional `allow_full_access`; recorded with who and when | 2026-12-16: The backend reports catalog settings and records a guarded operator decision at the observed settings hash. The shipped execution settings stay disabled. |
+| `[~]` | First supervised task: one small task run, reviewed and merged, then the project is marked active | 2026-12-16: The backend reports active after a merged or validated integration recorded after level 1. |
+| `[~]` | Level switches (2–4) as separate, recorded decisions | 2026-12-16: The guarded API records ordered levels. Level-specific requirements beyond the checklist and predecessor record remain open. |
 | `[ ]` | Isolated mode for a project (level 4): C's escape tests re-run with the project's dependencies and toolchain |
 
 ## Technical requirements
