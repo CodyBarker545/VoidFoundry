@@ -25,7 +25,7 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 | `[x]` mock | Streaming assistant text and collapsed reasoning summaries from the existing incremental events feed. |
 | `[~]` mock | Tool timeline displays reported call kind, output, exit code and inline file diffs. Shell, edit and diff rendering are covered by mocks. Full provider-specific event parity remains open. |
 | `[ ]` | Image input: paste, drag-and-drop and file picker; preview thumbnails; validation, metadata stripping and size limits ([AGENT_RUNTIME.md §9](../AGENT_RUNTIME.md#9-attachments)) |
-| `[ ]` | Text file attachments and @-mentions of workspace files and folders with autocomplete |
+| `[~]` mock | Committed-file and folder mentions support autocomplete. Text attachments remain open. |
 | `[~]` mock | Interrupt the current turn. One turn per session is accepted at a time. Queued steering is later work. |
 | `[ ]` | Mode switch (Plan, Ask, Auto in sandbox); agent requests to change mode shown as approvals |
 | `[x]` mock | Inline Allow once, Allow for session and Deny controls use the runtime approval store. Future requests covered by a session grant are recorded by the runtime. |
@@ -33,16 +33,16 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 | `[~]` mock | Per-project session list and event replay after browser refresh. Backend restart resume, rename, archive and fork remain open. |
 | `[ ]` | Checkpoints per turn and rewind (workspace and conversation) |
 | `[ ]` | Context meter and compaction |
-| `[ ]` | Slash commands: `/help`, `/model`, `/mode`, `/compact`, `/clear`, `/review`, `/diff`, `/cost`, plus approved project commands and skills |
-| `[~]` mock | End with Keep branch or Discard. Keep uses the existing exit gate and retains branches with changes. Inline diffs are available in the timeline. A standalone diff panel and Keep working are later work. |
+| `[~]` mock | The workbench supports /help, /diff, /cost and view-only /clear. Other commands remain open. |
+| `[~]` mock | The session diff panel shows committed branch changes and the existing review summary. Keep branch and Discard remain available. |
 | `[ ]` | `/review`: a read-only review session over the current diff |
 | `[ ]` | Terminal panel for operator-allowed commands run by the platform in the workspace |
-| `[ ]` | Parallel sessions, each with its own workspace and lease |
-| `[ ]` | Browser notifications on turn completion and on approval requests |
+| `[~]` mock | Open session tabs keep separate drafts and panels. Runtime tests verify independent turns on separate worktrees. |
+| `[~]` mock | Opt-in notifications for new approvals and turn completion in the selected session while the browser document is hidden. |
 | `[ ]` | Web search and fetch toggle per session (off by default; through the proxy; results marked untrusted) |
 | `[x]` mock | Usage per turn and per session from normalized telemetry. Missing metrics display as unavailable. |
-| `[~]` mock | Escape interrupts an active turn. Other workbench shortcuts remain open. |
-| `[ ]` | Read-only view of a C task session, opened from the plan card or Tasks page |
+| `[~]` mock | Ctrl/Cmd+Enter sends, Escape interrupts, and A or D on a focused approval allows once or denies. |
+| `[x]` mock | The existing plan card opens a read-only task timeline through the session events feed. |
 
 ## Technical requirements
 - Uses the C session manager and event model; no provider-specific code in the frontend.

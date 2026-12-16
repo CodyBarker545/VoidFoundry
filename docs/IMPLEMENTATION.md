@@ -15,6 +15,23 @@ Projects without a profile, and isolated mode, are unchanged. A profile enters t
 
 **Verification.** `test_validation_loop.py`, 8 tests: passes first time; fixed in round 2 in the same session (2 turns, the request is the second prompt, the branch holds the fix); fails twice and escalates `ineffective_correction` with the merge refused until confirmed; 0 rounds escalates `rounds_exhausted`; test weakening during a correction escalates `test_weakening`; a missing tool escalates `environment` without a correction; no profile is unchanged; the policy hash binds the profile only when set. Frontend: a run-view test for an escalated task (16 Vitest tests pass), type check and build. Backend suite with `-n 4`: 553 passed, 15 skipped in 3 min 56 s. `alembic check` on a disposable database: no differences; `h540` downgrades and upgrades. No model ran (budget 0). Not verified: a real Claude Code or Codex correction round.
 
+## December 16, 2026 · C.5 workbench follow-up on c5-ui
+
+The existing Plan card opens a read-only task session timeline from the shared events feed. The workbench adds a committed branch diff against the session base alongside the existing review summary, and a bounded, deny-filtered Git tree for inserting text mentions. Both new routes require a local session ref owned by the project. They use gitsafe and omit protected paths. The diff withholds detected credential values.
+
+Tabs preserve separate drafts and panels while the runtime keeps simultaneous sessions on separate worktrees. The composer handles /help, /diff, /cost and /clear locally. Clear affects the visible timeline. Ctrl/Cmd+Enter sends, Escape interrupts, and A or D on a focused approval allows once or denies. Notifications are opt-in for newly received approvals and completed turns from the selected session while the browser document is hidden.
+
+Verification on c5-ui used a zero model-call budget and synthetic repositories. The baseline passed 50 backend tests with four workers. The final run passed 51 backend tests and 17 Vitest tests. TypeScript and the Vite production build passed. Live providers, browser notification delivery, and isolated workspaces were not exercised.
+
+Deferred runtime support
+
+- Image input needs validated attachment storage, ownership checks and adapter image input for the selected turn.
+- Mode switching needs a serialized live-session mode operation, ceiling checks, and adapter mode updates.
+- Checkpoints need persisted workspace and conversation snapshots, with guarded restore or fork semantics.
+- Compaction needs an adapter command, a serialized session operation and context-usage or result events.
+- Rename needs a persisted session title and a project-scoped update operation.
+- Archive needs a persisted archive flag, guarded archive and restore operations, and filtering in session queries.
+
 ## December 16, 2026 · C.5 workbench first slice on c5-ui
 
 Main Chat opens a per-project workbench for interactive sessions. The router reuses the project and origin guards, filters provider and model choices to the operator configuration, and calls SessionManager for effort, mode, approvals, cancellation and ending. It reserves each session for one turn or end operation at a time. Keep branch proposes through the existing review gate. The runtime removes branches with no changes.
