@@ -11,15 +11,25 @@ export type Execution = {
   error_text: string | null; usage: Record<string, number> | null; created_at: string;
   base_revision: string; conversation_id?: string;
   output: { status: string; summary: string; assumptions?: string[]; escalations?: string[];
-    violations?: { rule: string; path: string | null }[] } | null;
+    violations?: Finding[]; findings?: Finding[]; branch?: string | null; session_id?: string } | null;
   patch: { id: string; sha256: string; files: number; status: string } | null;
   events?: ExecEvent[]; contract?: Record<string, unknown>; contract_sha?: string;
 };
+export type Finding = { rule: string; path?: string | null; detail?: string | null };
 export type Run = { id: string; plan_version: number; state: string; tasks: string[]; base_revision: string;
   detail: string | null; conversation_id?: string; created_at: string };
 type Listing = { executions: Execution[]; runs: Run[]; policy: { agent_execution: boolean; roles: string[];
   role_write: Record<string, string[]>; path_classes: Record<string, { globs: string[]; protection: string }>;
-  concurrency: number; max_attempts: number } };
+  concurrency: number; max_attempts: number; mode?: string; allow_full_access?: boolean } };
+export type Telemetry = { uncached_input: number | null; cache_write: number | null; cache_read: number | null;
+  output: number | null; requests: number | null; cli_cost_usd: number | null; unavailable: string[] };
+export type LiveSession = { id: string; state: string; outcome: string | null; live: boolean; provider: string;
+  model: string | null; mode: string; turns: number; tool_calls: number; denials: number; waiting_approvals: number;
+  branch: string | null; error: string | null; last_event: { sequence: number; kind: string; at: string } | null;
+  telemetry: Telemetry };
+type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null };
+export type RunDetail = Run & { entries: RunEntry[]; concurrency: number; mode: string };
+type SessionEvent = { sequence: number; kind: string; data: Record<string, unknown>; at: string };
 type FileChange = { path: string; change: string; lines_added: number; lines_removed: number };
 type Change = { id: string; sha256: string; status: string; base_revision: string; files: FileChange[];
   unclaimed: string[]; claimed_unchanged: string[]; created_at: string; execution: Execution };
@@ -41,7 +51,197 @@ async function call<T>(url: string, method = "GET", data?: unknown): Promise<T> 
   return response.json();
 }
 
+const BRANCH_ERRORS: Record<string, string> = {
+  dirty_target: "Your target branch has uncommitted changes. Commit or stash them, then merge again.",
+  findings: "Confirm the review-gate findings first.",
+  exists: "The integration branch already exists. Delete or rename it, then try again.",
+  empty: "No task in this run left changes to integrate.",
+  git: "Git refused the operation.",
+};
+async function branchCall<T>(url: string, data?: unknown): Promise<T> {
+  const response = await fetch(url, { method: "POST", cache: "no-store",
+    headers: { "X-Void-Foundry": "local", "Content-Type": "application/json" },
+    body: data === undefined ? undefined : JSON.stringify(data) });
+  if (!response.ok) {
+    let detail: unknown;
+    try { detail = (await response.json()).detail; } catch { /* no body */ }
+    const code = typeof detail === "object" && detail && "code" in detail ? String((detail as { code: string }).code) : "";
+    throw new Error(BRANCH_ERRORS[code] ?? (typeof detail === "string" ? detail : `Request failed (${response.status})`));
+  }
+  return response.json();
+}
+type MergeResult = { merged: boolean; commit: string | null; conflicts: string[]; already?: boolean };
+type IntegrateResult = { branch: string; merged: string[]; failed: string | null; conflicts: string[]; commit?: string };
+
+/** Review findings and the merge or discard decision for one task branch (C23, C24 UI). */
+type Targets = { current: string | null; branches: string[] };
+
+function BranchActions({ base, sessionId, branch, findings, targets, onDone }: {
+  base: string; sessionId: string; branch: string; findings: Finding[]; targets?: Targets; onDone: () => void }) {
+  const [confirmed, setConfirmed] = useState(false);
+  const [target, setTarget] = useState("");
+  const into = target || targets?.current || "";
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [result, setResult] = useState<MergeResult | null>(null);
+  async function act(fn: () => Promise<unknown>) {
+    setBusy(true); setError("");
+    try { await fn(); onDone(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+  }
+  const blocked = findings.length > 0;
+  return <div className="branch-actions" aria-label={`Branch ${branch}`}>
+    {blocked && <ul className="findings" aria-label="Review findings">{findings.map((f, i) =>
+      <li key={i}><span className="warn">{f.rule}</span>{f.path ? <> · <code>{f.path}</code></> : null}{f.detail ? ` · ${f.detail}` : ""}</li>)}</ul>}
+    {blocked && <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
+      {" "}I reviewed these findings and want to merge anyway</label>}
+    <div className="exec-bar">
+      {targets && (targets.branches?.length ?? 0) > 1 && <select aria-label={`Merge ${branch} into`} value={into}
+        onChange={e => setTarget(e.target.value)}>
+        {targets.branches.map(b => <option key={b} value={b}>{b}{b === targets.current ? " (checked out)" : ""}</option>)}
+      </select>}
+      <button className="primary" disabled={busy || (blocked && !confirmed)} onClick={() => void act(async () => {
+        const r = await branchCall<MergeResult>(`${base}/sessions/${sessionId}/merge`,
+          { ...(into && into !== targets?.current ? { target: into } : {}), confirm: blocked && confirmed });
+        setResult(r);
+      })}>{into ? `Merge into ${into}` : "Merge into current branch"}</button>
+      <button className="ghost" disabled={busy} onClick={() => {
+        if (window.confirm(`Delete branch ${branch} and its worktree? This cannot be undone.`))
+          void act(() => branchCall(`${base}/sessions/${sessionId}/discard`));
+      }}>Discard</button>
+    </div>
+    {result && (result.merged
+      ? <small>{result.already ? "Already merged." : <>Merged as <code>{short(result.commit)}</code>.</>}</small>
+      : <p className="error" role="alert">Merge stopped on conflicts, nothing was changed: {result.conflicts.join(", ")}</p>)}
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
+}
+
 const ACTIVE = ["queued", "running"];
+const tokens = (t?: Telemetry) => {
+  if (!t) return "";
+  const total = [t.uncached_input, t.cache_write, t.cache_read, t.output].reduce<number>((a, n) => a + (n ?? 0), 0);
+  return total ? `${total.toLocaleString()} tokens` + (t.cli_cost_usd != null ? ` · ~$${t.cli_cost_usd.toFixed(2)}` : "") : "";
+};
+
+/** One line per timeline event, from normalized session events (AGENT_RUNTIME.md §5). */
+function describe(e: SessionEvent): string {
+  const d = e.data as Record<string, string | number | undefined>;
+  switch (e.kind) {
+    case "tool.started": return `${d.tool ?? "tool"}: ${d.summary ?? ""}`;
+    case "tool.completed": return `${d.status ?? "done"}${d.reason ? " · " + d.reason : ""}`;
+    case "file.changed": return `${d.change ?? "changed"} ${d.path ?? ""}`;
+    case "approval.requested": return `${d.kind ?? "request"} needs a decision`;
+    case "approval.resolved": return `${d.decision ?? ""} by ${d.decided_by ?? "?"}`;
+    case "message.completed": return String(d.text ?? "").slice(0, 400);
+    case "turn.failed": return `${d.error ?? "failed"}${d.reason ? " · " + d.reason : ""}`;
+    case "session.ended": return String(d.outcome ?? "");
+    case "session.cli": return `${d.provider ?? ""} ${d.version ?? ""}`;
+    case "session.warning": return String(d.code ?? "");
+    default: return "";
+  }
+}
+const QUIET = new Set(["message.delta", "reasoning.delta", "provider.other", "tool.output", "context.usage"]);
+
+/** Read-only, incremental timeline of one session (C19). */
+export function SessionTimeline({ projectId, sessionId }: { projectId: string; sessionId: string }) {
+  const [events, setEvents] = useState<SessionEvent[]>([]);
+  const [live, setLive] = useState(true);
+  const [error, setError] = useState("");
+  const last = useRef(0);
+  useEffect(() => {
+    let stop = false;
+    last.current = 0;
+    setEvents([]);
+    async function poll() {
+      try {
+        const page = await call<{ session: LiveSession; events: SessionEvent[] }>(
+          `/api/projects/${projectId}/sessions/${sessionId}/events?after=${last.current}`);
+        if (stop) return;
+        if (page.events.length) {
+          last.current = page.events[page.events.length - 1].sequence;
+          setEvents(prev => [...prev, ...page.events]);
+        }
+        setLive(page.session.live);
+        if (page.session.live || page.events.length === 500) setTimeout(() => void poll(), 1000);
+      } catch (e) { if (!stop) setError((e as Error).message); }
+    }
+    void poll();
+    return () => { stop = true; };
+  }, [projectId, sessionId]);
+  const shown = events.filter(e => !QUIET.has(e.kind));
+  return <div className="timeline" aria-label="Session timeline">
+    {error && <p className="error" role="alert">{error}</p>}
+    <ol className="events">{shown.map(e => <li key={e.sequence}><b>{e.kind}</b> {describe(e)}</li>)}</ol>
+    <small>{live ? "Live…" : `${shown.length} events`}</small>
+  </div>;
+}
+
+/** Every task of a run with its live session; open any session, cancel one or all (C19). */
+export function RunPanel({ projectId, runId, onChange }: { projectId: string; runId: string; onChange: () => void }) {
+  const base = `/api/projects/${projectId}`;
+  const run = useQuery({ queryKey: ["run", runId], retry: false, queryFn: () => call<RunDetail>(`${base}/runs/${runId}`),
+    refetchInterval: q => (q.state.data && (q.state.data.state === "active"
+      || q.state.data.entries.some(e => e.session?.live)) ? 1000 : false) });
+  const [open, setOpen] = useState("");
+  const [error, setError] = useState("");
+  const [integrated, setIntegrated] = useState<IntegrateResult | null>(null);
+  const local = run.data?.mode === "local";
+  const targets = useQuery({ queryKey: ["branches", projectId], enabled: local, retry: false,
+    queryFn: () => call<Targets>(`${base}/branches`) });
+  const [confirmAll, setConfirmAll] = useState(false);
+  async function cancel(url: string) {
+    setError("");
+    try { await call(url, "POST"); await run.refetch(); onChange(); } catch (e) { setError((e as Error).message); }
+  }
+  const data = run.data;
+  if (!data) return null;
+  const parallel = data.entries.filter(e => e.session?.live).length;
+  const findingsOf = (e: Execution | null) => e?.output?.findings ?? e?.output?.violations ?? [];
+  const reviewable = data.entries.filter(({ session: a }) => a && !a.live
+    && (a.outcome === "proposed" || a.outcome === "blocked"));
+  const anyBlocked = reviewable.some(({ session: a }) => a?.outcome === "blocked");
+  async function integrate() {
+    setError(""); setIntegrated(null);
+    try { setIntegrated(await branchCall<IntegrateResult>(`${base}/runs/${runId}/integrate`, { confirm: anyBlocked && confirmAll })); }
+    catch (e) { setError((e as Error).message); }
+  }
+  return <div className="run-panel" aria-label="Run view">
+    <div className="exec-bar">
+      <span className={"state " + data.state}>run {data.state}</span>
+      <small>{parallel} of {data.concurrency} running in parallel · {data.mode === "local" ? "own worktree and branch per task" : "disposable workspaces"}</small>
+      {data.state === "active" && <button className="ghost" onClick={() => void cancel(`${base}/runs/${data.id}/cancel`)}>Cancel all</button>}
+    </div>
+    {data.detail && <small>{data.detail}</small>}
+    {error && <p className="error" role="alert">{error}</p>}
+    <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a }) => <li key={task_key}>
+      <span className={"state " + (e?.state ?? "waiting")}>{e?.state ?? "waiting"}</span> <b>{task_key}</b>
+      {e && <> · {e.provider}{e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}</>}
+      {a && <> · {a.live ? `turn ${a.turns} · ${a.tool_calls} tool calls` : a.outcome ?? a.state}
+        {a.waiting_approvals > 0 && <> · <span className="warn">waiting for approval</span></>}
+        {a.branch && (a.live || a.outcome === "proposed" || a.outcome === "blocked") && <> · <code>{a.branch}</code></>}
+        {tokens(a.telemetry) && <> · {tokens(a.telemetry)}</>}</>}
+      {e?.output?.status === "blocked" && <> · <span className="warn">review gate: {findingsOf(e).length} finding(s)</span></>}
+      {e?.error_text && <> · {e.error_text}</>}
+      {a && <button className="ghost" onClick={() => setOpen(open === a.id ? "" : a.id)}>{open === a.id ? "Close" : "Open"}</button>}
+      {e && ACTIVE.includes(e.state) && <button className="ghost" onClick={() => void cancel(`${base}/tasks/${e.id}/cancel`)}>Cancel</button>}
+      {a && open === a.id && <SessionTimeline projectId={projectId} sessionId={a.id} />}
+      {a && a.branch && data.mode === "local" && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") &&
+        <BranchActions base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
+          targets={targets.data}
+          onDone={() => { void run.refetch(); onChange(); }} />}
+    </li>)}</ul>
+    {data.mode === "local" && data.state !== "active" && reviewable.length > 1 && <div className="exec-bar">
+      {anyBlocked && <label><input type="checkbox" checked={confirmAll} onChange={ev => setConfirmAll(ev.target.checked)} />
+        {" "}Include branches with review findings</label>}
+      <button className="ghost" disabled={anyBlocked && !confirmAll} onClick={() => void integrate()}>
+        Build integration branch</button>
+      <small>Merges every task branch, in dependency order, into <code>vf/run-{runId}</code>; your branches are not touched.</small>
+    </div>}
+    {integrated && (integrated.failed
+      ? <p className="error" role="alert">Integration stopped at {integrated.failed} on conflicts ({integrated.conflicts.join(", ")}); the partial branch was removed.</p>
+      : <small>Built <code>{integrated.branch}</code> from {integrated.merged.length} branch(es) at <code>{short(integrated.commit)}</code>.</small>)}
+  </div>;
+}
 const short = (sha?: string | null) => (sha ?? "").slice(0, 10);
 
 export function useTasks(projectId: string, conversationId?: string) {
@@ -59,9 +259,14 @@ export function PlanActivity({ projectId, conversationId, version, approved, ena
   const tasks = useTasks(projectId, conversationId);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  // "Approve all and run" starts a run from the plan card's footer: pick it up.
+  const { refetch } = tasks;
+  useEffect(() => { void refetch(); }, [approved, refetch]);
   const runs = tasks.data?.runs ?? [];
   const active = runs.find(r => r.state === "active");
   const interrupted = runs.find(r => r.state === "interrupted");
+  const shownRun = runs.find(r => r.plan_version === version);  // newest run of this plan version
+  const local = tasks.data?.policy.mode === "local";
   const latest = new Map<string, Execution>();
   [...(tasks.data?.executions ?? [])].reverse().filter(e => e.plan_version === version)
     .forEach(e => latest.set(e.task_key, e));
@@ -89,11 +294,17 @@ export function PlanActivity({ projectId, conversationId, version, approved, ena
         onClick={() => void act(() => call(`${base}/runs/${active.id}/cancel`, "POST"))}>Cancel run</button>}
       {!active && interrupted && <button className="ghost" disabled={busy}
         onClick={() => void act(() => call(`${base}/runs/${interrupted.id}/resume`, "POST"))}>Resume interrupted run</button>}
-      <small>{active ? "Running in disposable workspaces…" : !approved ? "Approve the plan and its tasks to run them."
-        : "Work runs in disposable clones. Patches are proposed only; nothing is applied to the project."}</small>
+      <small>{local
+        ? (active ? "Tasks run in parallel, each in its own worktree and branch…" : !approved ? "Approve the plan and its tasks to run them."
+          : "Each task works on its own branch. Nothing reaches your main branch until you merge.")
+        : (active ? "Running in disposable workspaces…" : !approved ? "Approve the plan and its tasks to run them."
+          : "Work runs in disposable clones. Patches are proposed only; nothing is applied to the project.")}</small>
     </div>
+    {tasks.data?.policy.allow_full_access && <p className="warn full-access" role="note">Full access is allowed for
+      sessions you start yourself in this project. Task runs never use it: they stay in Ask mode inside their worktree.</p>}
     {error && <p className="error" role="alert">{error}</p>}
-    {latest.size > 0 && <ul className="exec-list">
+    {shownRun && <RunPanel projectId={projectId} runId={shownRun.id} onChange={() => { void tasks.refetch(); onChange(); }} />}
+    {!shownRun && latest.size > 0 && <ul className="exec-list">
       {[...latest.values()].map(e => <li key={e.id}>
         <span className={"state " + e.state}>{e.state}</span> <b>{e.task_key}</b> · attempt {e.attempt} · {e.provider}
         {e.patch && <> · patch <code>{short(e.patch.sha256)}</code> ({e.patch.files} file{e.patch.files === 1 ? "" : "s"})</>}

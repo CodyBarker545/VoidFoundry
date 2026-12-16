@@ -88,3 +88,37 @@ def writable(path: str, allow, task, deny) -> tuple[bool, str]:
     if not matches(path, task):
         return False, "GP-CORE-2 outside task write scope"
     return True, "allowed"
+
+
+WILDCARD = re.compile(r"[*?\[]")
+
+
+def _prefix(pattern: str) -> tuple[list[str], bool]:
+    """Literal leading segments of a glob, and whether a wildcard follows them."""
+    literal = []
+    for part in valid_glob(pattern).casefold().split("/"):
+        if WILDCARD.search(part):
+            return literal, True
+        literal.append(part)
+    return literal, False
+
+
+def globs_overlap(a: str, b: str) -> bool:
+    """Whether some path could match both globs. Conservative: false only when the
+    literal leading segments diverge, or a literal path cannot match the other glob's
+    longer literal prefix. Used for write-scope leases (C18)."""
+    (pa, wild_a), (pb, wild_b) = _prefix(a), _prefix(b)
+    if not wild_a and not wild_b:
+        return pa == pb
+    n = min(len(pa), len(pb))
+    if pa[:n] != pb[:n]:
+        return False
+    if not wild_a and len(pa) < len(pb):  # "src" can never match "src/ui/**"
+        return False
+    if not wild_b and len(pb) < len(pa):
+        return False
+    return True
+
+
+def scopes_overlap(a, b) -> bool:
+    return any(globs_overlap(x, y) for x in a for y in b)

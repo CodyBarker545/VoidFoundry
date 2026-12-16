@@ -51,6 +51,10 @@ function server() {
         JSON.stringify({ type: "done", message: messages[1] }),
       ].join("\n"));
     }
+    if (url.endsWith("/plan/approve-all")) {
+      plan = { ...(plan as object), approvals: { rules: "approved", vfx: "approved", plan: "approved" } };
+      return reply({ plan, run_id: null, problems: [] });
+    }
     if (url.endsWith("/plan/approve")) {
       plan = { ...(plan as object), approvals: { rules: "approved", vfx: "pending", plan: "pending" } };
       return reply(plan);
@@ -83,6 +87,13 @@ test("sends, streams, renders grounded answer, plan and assignments", async () =
   fireEvent.click(screen.getAllByText("Approve task")[0]);
   await waitFor(() => expect(screen.getAllByText("approved").length).toBe(1));
   expect(calls.some(c => c.url.endsWith("/plan/approve") && (c.body as { target: string }).target === "rules")).toBe(true);
+  // One action approves the plan and every remaining task (execution is off here, so no run).
+  expect(screen.queryByText("Approve all and run")).toBeNull();
+  fireEvent.click(screen.getByText("Approve plan and all tasks"));
+  await waitFor(() => expect(screen.getAllByText("approved").length).toBe(2));  // both tasks
+  expect(screen.getByText("Plan approved")).toBeTruthy();
+  expect(calls.find(c => c.url.endsWith("/plan/approve-all"))?.body).toEqual({ version: 1, run: false });
+  expect(screen.queryByText("Approve plan and all tasks")).toBeNull();
 });
 
 test("renames inline without native prompts and opens panels", async () => {

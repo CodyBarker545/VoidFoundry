@@ -136,3 +136,14 @@
 .files { list-style: none; padding: 0; font-size: 13px; }
 .chg { display: inline-block; min-width: 64px; opacity: .8; }
 .chg.added { color: #7be0a4; } .chg.deleted { color: #ff8a8a; } .chg.modified { color: #e8c56d; }
+.run-panel { margin-top: 8px; }
+.timeline { margin: 6px 0 4px 18px; padding: 6px 10px; border-left: 2px solid rgba(124,196,255,.35); }
+.timeline .events { margin: 0 0 4px; padding-left: 18px; font-size: 12px; max-height: 260px; overflow: auto; }
+.state.waiting { color: #b8b8b8; }
+/* style.css draws every <b> as a 36px icon badge; execution views use <b> for emphasis. */
+.exec b, .exec-page b { display: inline; width: auto; height: auto; place-items: normal; background: none;
+  color: inherit; border-radius: 0; font-weight: 600; }
+.branch-actions { margin: 6px 0 4px 18px; display: grid; gap: 4px; font-size: 12.5px; }
+.branch-actions .findings { margin: 0; padding-left: 18px; }
+.branch-actions label, .run-panel label { font-size: 12.5px; }
+.full-access { font-size: 12.5px; margin: 4px 0; }

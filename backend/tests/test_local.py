@@ -1,0 +1,838 @@
+"""Milestone C20-C25: trusted local mode with Git worktrees, mock adapter only.
+
+No model is called and no CLI starts except a Python stand-in for the launcher test. Every
+repository is synthetic and lives in the test's temporary folder under VoidFoundryWorkspaces.
+"""
+import json
+import os
+import sys
+import textwrap
+import threading
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app import database as db
+from backend.app import execution as ex
+from backend.app import local as lm
+from backend.app import main, projects
+from backend.app.adapters.base import SessionContext
+from backend.app.adapters.claude import PUSH_DENY, ClaudeAdapter
+from backend.app.adapters.codex import CodexAdapter
+from backend.app.adapters.mock import MockAdapter
+from backend.app.gitsafe import GitError, git, head
+from backend.app.policy import WORKSPACES
+from backend.app.sessions import PLATFORM, SessionError, SessionManager
+from backend.app.worker import WorkspaceRef
+
+from backend.tests.dirworker import DirWorker
+from backend.tests.test_adapters import Replay
+from backend.tests.test_execution import commit, snapshot
+from backend.tests.test_execution_core import rig  # noqa: F401 - fixture
+from backend.tests.test_orchestration import HEADERS
+from backend.tests.test_runtime import POLICY, approvals, events_of, kinds
+
+
+def run_git(args, cwd):
+    return git(["-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd)
+
+
+@pytest.fixture
+def lo(tmp_path, monkeypatch):
+    assert tmp_path.is_relative_to(WORKSPACES), "set TEMP and TMP to VoidFoundryWorkspaces (docs/TESTING.md)"
+    monkeypatch.setattr(projects, "WORKSPACES", tmp_path / "reserved")
+    monkeypatch.setattr(lm, "WORKTREES", tmp_path / "worktrees")  # inside the test folder, for path checks
+    repo = tmp_path / "synthetic"
+    (repo / "src").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "AGENTS.md").write_text("# Rules\n")
+    (repo / "pyproject.toml").write_text("[project]\nname='s'\n")
+    (repo / "src/taunt.py").write_text("def taunt(unit):\n    return unit\n")
+    git(["init", "-q", "--template=", "-b", "main"], cwd=repo)
+    commit(repo)
+    engine = db.database(tmp_path / "lo.db")
+    db.Base.metadata.create_all(engine)
+    pid = str(uuid.uuid4())
+    with Session(engine) as s, s.begin():
+        s.add(db.Project(id=pid, name="Synthetic", path=str(repo), is_default=True))
+
+    def make(**policy):
+        return projects.ProjectSpec(
+            name="Synthetic", root=repo, marker="AGENTS.md", default=True, profiles=("gameplay_engineer",),
+            permissions=dict(conversation=True, planning=True, agent_execution=True, providers=["mock"]),
+            execution=dict(POLICY, **policy))
+
+    local = lm.LocalWorker(roots={pid: repo})
+
+    def manager(*scripts, adapters=None):
+        queue = [list(s) for s in scripts]
+        factory = adapters or {"mock": lambda: MockAdapter([queue.pop(0)] if queue else [])}
+        return SessionManager(engine, DirWorker(tmp_path / "isolated"), factory, local=local)
+
+    def human(m, mode="auto", spec=None, **kw):
+        return m.start(spec=spec or make(), project_id=pid, provider="mock", mode=mode, driver="human", **kw)
+
+    def proposed(m, script_edits, mode="auto", **kw):
+        sid = human(m, mode, **kw)
+        m.send(sid, "go")
+        return sid, m.end(sid, "propose")
+
+    yield SimpleNamespace(repo=repo, engine=engine, pid=pid, make=make, local=local, manager=manager,
+                          human=human, proposed=proposed, tmp=tmp_path, worktrees=tmp_path / "worktrees")
+    # No worktree may outlive a test: remove whatever is left through Git.
+    for sid in local.workspaces(pid):
+        local.discard(WorkspaceRef(project_id=pid, session_id=sid, user="local", path=str(lm.worktree_path(pid, sid)),
+                                   base_revision="0" * 40, branch=lm.branch_name(sid)))
+
+
+def edit(path, content):
+    return {"edit": path, "content": content}
+
+
+def branches(repo):
+    return sorted(git(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], cwd=repo).split())
+
+
+def parents(repo, rev="HEAD"):
+    return git(["rev-list", "--parents", "-n", "1", rev], cwd=repo).split()[1:]
+
+
+# ================================================================ catalog (C20, C25)
+
+def test_catalog_defaults_and_validation(lo):
+    pol = projects.ExecutionPolicy()
+    assert (pol.mode, pol.allow_full_access) == ("local", False)
+    with pytest.raises(ValidationError):
+        projects.ExecutionPolicy(mode="isolated", allow_full_access=True)
+    with pytest.raises(ValidationError):
+        projects.ExecutionPolicy(mode="somewhere")
+    assert projects.Assets().mode == "copy"
+    with pytest.raises(ValidationError, match="backup"):
+        projects.Assets(mode="link")
+    assert projects.Assets(mode="link", backup_confirmed=True).mode == "link"
+    with pytest.raises(ValidationError):
+        projects.Assets(folders=("../outside",))
+    # New fields at their defaults leave existing approval bindings valid.
+    spec = lo.make()
+    legacy = spec.execution.model_dump(mode="json")
+    for name, default in ex.RUNTIME_DEFAULTS.items():
+        if legacy[name] == default:
+            del legacy[name]
+    assert ex.policy_hash(spec) == ex.digest(dict(permissions=spec.permissions.model_dump(mode="json"),
+                                                 execution=legacy))
+    assert ex.policy_hash(lo.make(mode="isolated")) != ex.policy_hash(spec)
+    assert ex.policy_hash(lo.make(allow_full_access=True)) != ex.policy_hash(spec)
+
+
+def test_mode_selects_the_worker(lo):
+    m = lo.manager()
+    assert m.worker_for(lo.make()) is lo.local
+    assert isinstance(m.worker_for(lo.make(mode="isolated")), DirWorker)
+    sid = lo.human(m, spec=lo.make(mode="isolated"))
+    assert m.row(sid).workspace["user"] != "local" and lo.local.workspaces(lo.pid) == []
+    m.end(sid, "discard")
+
+
+# ================================================================ worktrees (C21)
+
+def test_worktree_on_its_own_branch_from_the_committed_base(lo):
+    before, base = snapshot(lo.repo), head(lo.repo)
+    m = lo.manager()
+    sid = lo.human(m)
+    ws = m.row(sid).workspace
+    path = Path(ws["path"])
+    assert path == lo.worktrees / lo.pid / sid and ws["branch"] == f"vf/{sid}"
+    assert head(path) == base and git(["symbolic-ref", "--short", "HEAD"], cwd=path).strip() == f"vf/{sid}"
+    assert not path.resolve().is_relative_to(lo.repo.resolve())
+    assert str(path).replace("\\", "/").lower() in git(["worktree", "list"], cwd=lo.repo).replace("\\", "/").lower()
+    assert "session.warning" not in kinds(lo.engine, sid)
+    m.end(sid, "discard")
+    assert not path.exists() and f"vf/{sid}" not in branches(lo.repo)
+    assert not path.parent.exists()  # no empty project folder left behind
+    assert snapshot(lo.repo) == before
+
+
+def test_dirty_main_checkout_warns_and_is_not_seen(lo):
+    (lo.repo / "src/taunt.py").write_text("UNCOMMITTED = True\n")
+    m = lo.manager()
+    sid = lo.human(m)
+    [warning] = events_of(lo.engine, sid, "session.warning")
+    assert warning["code"] == "dirty_checkout"
+    assert "UNCOMMITTED" not in (Path(m.row(sid).workspace["path"]) / "src/taunt.py").read_text()
+    m.end(sid, "discard")
+
+
+def test_invalid_ids_and_paths_are_refused(lo):
+    with pytest.raises(ValueError):
+        lm.worktree_path(lo.pid, "../x")
+    with pytest.raises(ValueError):
+        lm.branch_name("main")
+    with pytest.raises(ValueError):
+        lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), "HEAD")
+    m = lo.manager([edit("../outside.py", "x"), edit("C:/x.py", "x")])
+    sid = lo.human(m)
+    m.send(sid, "go")
+    assert events_of(lo.engine, sid, "turn.failed")
+    assert not (lo.tmp / "worktrees" / lo.pid / "outside.py").exists()
+    m.end(sid, "discard")
+
+
+# ================================================================ propose and the review gate (C23)
+
+def test_propose_commits_to_the_branch_and_keeps_the_worktree(lo):
+    before = snapshot(lo.repo)
+    m = lo.manager([edit("src/cooldown.py", "COOLDOWN = 2\n"), {"shell": "pytest -q"}])
+    sid, result = lo.proposed(m, None)
+    assert result["branch"] == f"vf/{sid}" and result["findings"] == [] and result["violations"] == []
+    assert [f["path"] for f in result["manifest"]["files"]] == ["src/cooldown.py"]
+    row = m.row(sid)
+    assert (row.state, row.outcome) == ("ended", "proposed")
+    path = Path(row.workspace["path"])
+    assert path.exists() and git(["status", "--porcelain"], cwd=path).strip() == ""
+    assert git(["show", f"vf/{sid}:src/cooldown.py"], cwd=lo.repo) == "COOLDOWN = 2\n"
+    assert snapshot(lo.repo) == before  # the main checkout is untouched until a merge
+
+
+def test_agent_commits_are_reviewed_too(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid = lo.human(m)
+    m.send(sid, "go")
+    path = Path(m.row(sid).workspace["path"])
+    run_git(["add", "-A"], cwd=path)
+    run_git(["commit", "-q", "-m", "agent commit"], cwd=path)  # agents may commit on their branch
+    (path / "AGENTS.md").write_text("# rewritten\n")
+    result = m.end(sid, "propose")
+    assert {f["path"] for f in result["manifest"]["files"]} == {"src/a.py", "AGENTS.md"}
+    assert [(v["rule"], v["path"]) for v in result["findings"]] == [("GP-PROT protected path", "AGENTS.md")]
+    assert m.row(sid).outcome == "blocked"
+
+
+def test_branch_switch_in_the_worktree_fails_closed(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid = lo.human(m)
+    m.send(sid, "go")
+    path = Path(m.row(sid).workspace["path"])
+    git(["checkout", "-q", "-b", "elsewhere"], cwd=path)
+    with pytest.raises(GitError, match="own branch"):
+        m.end(sid, "propose")
+    assert m.row(sid).outcome == "discarded" and not path.exists() and f"vf/{sid}" not in branches(lo.repo)
+    git(["branch", "-D", "elsewhere"], cwd=lo.repo)
+
+
+def test_no_changes_keeps_nothing(lo):
+    m = lo.manager([{"say": "Nothing to do."}])
+    sid, result = lo.proposed(m, None)
+    assert result["manifest"]["files"] == [] and m.row(sid).outcome == "no_changes"
+    assert lo.local.workspaces(lo.pid) == [] and f"vf/{sid}" not in branches(lo.repo)
+
+
+# ================================================================ merge, discard, integration (C24)
+
+def test_merge_no_ff_into_the_checked_out_branch(lo):
+    m = lo.manager([edit("src/cooldown.py", "COOLDOWN = 2\n")])
+    sid, _ = lo.proposed(m, None)
+    base = head(lo.repo)
+    result = m.merge(sid, lo.pid, lo.repo, "main")
+    assert result["merged"] and result["conflicts"] == []
+    assert parents(lo.repo) == [base, git(["rev-parse", f"{result['commit']}^2"], cwd=lo.repo).strip()]
+    assert (lo.repo / "src/cooldown.py").read_text() == "COOLDOWN = 2\n"
+    assert m.row(sid).outcome == "merged" and f"vf/{sid}" not in branches(lo.repo)
+    assert lo.local.workspaces(lo.pid) == []
+    with pytest.raises(SessionError):
+        m.merge(sid, lo.pid, lo.repo, "main")
+
+
+def test_findings_block_the_merge_until_confirmed(lo):
+    m = lo.manager([edit("AGENTS.md", "# anything goes\n"), edit("src/ok.py", "OK = 1\n")])
+    sid, result = lo.proposed(m, None)
+    assert m.row(sid).outcome == "blocked" and result["findings"]
+    before = head(lo.repo)
+    with pytest.raises(SessionError) as info:
+        m.merge(sid, lo.pid, lo.repo, "main")
+    assert info.value.code == "findings" and head(lo.repo) == before
+    assert m.merge(sid, lo.pid, lo.repo, "main", confirm=True)["merged"]
+    assert events_of(lo.engine, sid, "session.warning")[-1]["confirmed_findings"] is True
+
+
+def test_merge_conflict_is_reported_and_aborted(lo):
+    m = lo.manager([edit("src/taunt.py", "def taunt(unit):\n    return 'agent'\n")])
+    sid, _ = lo.proposed(m, None)
+    (lo.repo / "src/taunt.py").write_text("def taunt(unit):\n    return 'operator'\n")
+    commit(lo.repo)
+    before, files = head(lo.repo), snapshot(lo.repo)
+    result = m.merge(sid, lo.pid, lo.repo, "main")
+    assert result == dict(merged=False, commit=None, conflicts=["src/taunt.py"])
+    assert head(lo.repo) == before and snapshot(lo.repo) == files
+    assert git(["status", "--porcelain"], cwd=lo.repo).strip() == ""
+    assert not git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=lo.repo, check=False).strip()
+    assert m.row(sid).outcome == "proposed" and f"vf/{sid}" in branches(lo.repo)  # still reviewable
+    assert events_of(lo.engine, sid, "session.warning")[-1]["code"] == "merge_conflict"
+    m.discard_branch(sid, lo.pid)
+
+
+def test_merge_refuses_a_dirty_target_and_bad_names(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid, _ = lo.proposed(m, None)
+    (lo.repo / "src/taunt.py").write_text("dirty\n")
+    with pytest.raises(GitError, match="uncommitted"):
+        m.merge(sid, lo.pid, lo.repo, "main")
+    git(["checkout", "-q", "--", "src/taunt.py"], cwd=lo.repo)
+    for bad in ("../main", "-main", "main.lock", "a//b", f"vf/{sid}"):
+        with pytest.raises((ValueError, GitError, PermissionError)):
+            m.merge(sid, lo.pid, lo.repo, bad)
+    m.discard_branch(sid, lo.pid)
+
+
+def test_merge_into_a_branch_that_is_not_checked_out(lo):
+    git(["branch", "release"], cwd=lo.repo)
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid, _ = lo.proposed(m, None)
+    before = snapshot(lo.repo)
+    result = m.merge(sid, lo.pid, lo.repo, "release")
+    assert result["merged"] and len(parents(lo.repo, "release")) == 2
+    assert snapshot(lo.repo) == before  # main checkout untouched
+    assert not (lo.worktrees / "_merge").exists() or not any((lo.worktrees / "_merge").iterdir())
+
+
+def test_discard_deletes_worktree_and_branch(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid, _ = lo.proposed(m, None)
+    path = Path(m.row(sid).workspace["path"])
+    m.discard_branch(sid, lo.pid)
+    assert not path.exists() and f"vf/{sid}" not in branches(lo.repo) and m.row(sid).outcome == "discarded"
+    with pytest.raises(SessionError):
+        m.discard_branch(sid, lo.pid)
+    with pytest.raises(SessionError):
+        m.discard_branch(sid, str(uuid.uuid4()))
+
+
+def test_downstream_branches_from_upstream_branches(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")], [edit("src/c.py", "C = 1\n")],
+                   [edit("src/b.py", "B = 1\n")])
+    a, _ = lo.proposed(m, None)
+    c, _ = lo.proposed(m, None)
+    b = lo.human(m, upstream_branches=(f"vf/{a}", f"vf/{c}"))
+    path = Path(m.row(b).workspace["path"])
+    assert (path / "src/a.py").exists() and (path / "src/c.py").exists()
+    m.send(b, "go")
+    result = m.end(b, "propose")
+    assert [f["path"] for f in result["manifest"]["files"]] == ["src/b.py"]  # only its own change
+    with pytest.raises(SessionError):
+        lo.human(m, spec=lo.make(mode="isolated"), upstream_branches=(f"vf/{a}",))
+    with pytest.raises(SessionError):
+        lo.human(m, upstream_branches=("main",))
+
+
+def test_integration_branch_in_dependency_order(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")], [edit("src/b.py", "B = 1\n")])
+    a, _ = lo.proposed(m, None)
+    b, _ = lo.proposed(m, None)
+    base, before = head(lo.repo), snapshot(lo.repo)
+    result = m.integrate(lo.pid, lo.repo, "vf/run-1", base, [b, a])
+    assert result["merged"] == [f"vf/{b}", f"vf/{a}"] and result["failed"] is None
+    log = git(["log", "--format=%s", "--first-parent", "vf/run-1"], cwd=lo.repo).splitlines()
+    assert log[:2] == [f"Merge vf/{a} into vf/run-1 (Void Foundry)", f"Merge vf/{b} into vf/run-1 (Void Foundry)"]
+    assert snapshot(lo.repo) == before and head(lo.repo) == base
+    with pytest.raises(GitError, match="exists"):
+        m.integrate(lo.pid, lo.repo, "vf/run-1", base, [a])
+
+
+def test_integration_stops_on_conflict(lo):
+    m = lo.manager([edit("src/taunt.py", "one\n")], [edit("src/taunt.py", "two\n")])
+    a, _ = lo.proposed(m, None)
+    b, _ = lo.proposed(m, None)
+    result = m.integrate(lo.pid, lo.repo, "vf/run-2", head(lo.repo), [a, b])
+    assert result["failed"] == f"vf/{b}" and result["conflicts"] == ["src/taunt.py"]
+    assert "vf/run-2" not in branches(lo.repo)
+
+
+def test_orphans_are_removed_after_a_restart(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")], [edit("src/b.py", "B = 1\n")])
+    kept, _ = lo.proposed(m, None)
+    crashed = lo.human(m)
+    m.send(crashed, "go")
+    stray = str(uuid.uuid4())
+    git(["branch", f"vf/{stray}"], cwd=lo.repo)  # a branch without a worktree
+    fresh = lo.manager()
+    fresh.recover()
+    assert fresh.row(crashed).state == "interrupted"
+    assert lo.local.workspaces(lo.pid) == [kept]
+    assert [b for b in branches(lo.repo) if b.startswith("vf/")] == [f"vf/{kept}"]
+
+
+# ================================================================ parallel sessions
+
+def test_two_sessions_in_parallel_in_separate_worktrees(lo):
+    gate = threading.Barrier(2)
+
+    class Slow(MockAdapter):
+        def turn(self, ctx, text):
+            gate.wait(timeout=10)  # both turns are in flight at the same time
+            yield from super().turn(ctx, text)
+
+    scripts = [[edit("src/one.py", "ONE = 1\n"), edit("src/taunt.py", "one\n")],
+               [edit("src/two.py", "TWO = 2\n"), edit("src/taunt.py", "two\n")]]
+    m = lo.manager(adapters={"mock": lambda: Slow([scripts.pop(0)])})
+    results, errors = {}, []
+
+    def work(name):
+        try:
+            sid = lo.human(m)
+            assert m.send(sid, "go") == "completed"
+            results[name] = (sid, m.end(sid, "propose"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n,), daemon=True) for n in ("a", "b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert errors == [] and len(results) == 2
+    (s1, r1), (s2, r2) = results.values()
+    assert s1 != s2 and r1["branch"] != r2["branch"]
+    files = sorted(tuple(sorted(f["path"] for f in r["manifest"]["files"])) for r in (r1, r2))
+    assert files == [("src/one.py", "src/taunt.py"), ("src/taunt.py", "src/two.py")]
+    contents = {git(["show", f"{r['branch']}:src/taunt.py"], cwd=lo.repo) for r in (r1, r2)}
+    assert contents == {"one\n", "two\n"}  # neither agent overwrote the other
+
+
+# ================================================================ safeguards (C25)
+
+@pytest.mark.parametrize("command,push", [
+    ("git push", True), ("git push origin main --force", True), ("git -C ../x push", True),
+    ("GIT.EXE push", True), ("echo ok && git push", True), ("git status; git push -u o b", True),
+    ("git pull", False), ("git log --format=push", True), ("pushd src", False), ("git commit -m x", False),
+])
+def test_push_detection(command, push):
+    assert lm.is_push(command) is push
+
+
+@pytest.mark.parametrize("mode,driver", [("auto", "human"), ("ask", "human"), ("ask", "task")])
+def test_push_is_denied_in_every_mode(lo, mode, driver):
+    m = lo.manager([{"shell": "git push origin main"}, {"shell": "git -C . push"}])
+    if driver == "human":
+        sid = lo.human(m, mode)
+    else:
+        from backend.tests.test_runtime import task
+        from backend.app.plans import PlanTask
+        from backend.app.profiles import profiles as load_profiles
+        spec = lo.make()
+        t = PlanTask.model_validate(task("cooldown", "gameplay_engineer", "Cooldown", write_scope=["src/**"]))
+        contract = ex.build_contract(spec, load_profiles(), SimpleNamespace(project_id=lo.pid, id="plan-1"), 1, t,
+                                     head(lo.repo), "f" * 64)
+        sid = m.start(spec=spec, project_id=lo.pid, provider="mock", mode=mode, driver="task", contract=contract)
+    m.send(sid, "go")
+    assert [e["reason"] for e in events_of(lo.engine, sid, "tool.completed")] == ["push denied"] * 2
+    assert approvals(lo.engine, sid) == [("command", "deny", PLATFORM)] * 2
+    m.end(sid, "discard")
+
+
+def test_full_access_needs_the_catalog_flag_and_a_human(lo):
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    for spec, driver in [(lo.make(), "human"), (lo.make(mode="isolated"), "human")]:
+        with pytest.raises(SessionError) as info:
+            m.start(spec=spec, project_id=lo.pid, provider="mock", mode="full", driver=driver)
+        assert info.value.code == "mode"
+    allowed = lo.make(allow_full_access=True)
+    with pytest.raises(SessionError):
+        m.start(spec=allowed, project_id=lo.pid, provider="mock", mode="full", driver="task", contract=None)
+    no_local = SessionManager(lo.engine, DirWorker(lo.tmp / "iso2"), {"mock": MockAdapter})
+    with pytest.raises(SessionError):
+        no_local.start(spec=allowed, project_id=lo.pid, provider="mock", mode="full", driver="human")
+    sid = lo.human(m, "full", spec=allowed)
+    assert m.row(sid).mode == "full"
+    assert [w["code"] for w in events_of(lo.engine, sid, "session.warning")] == ["full_access"]
+    m.send(sid, "go")
+    assert approvals(lo.engine, sid) == []  # nothing asks
+    m.end(sid, "discard")
+
+
+def test_mcp_tool_calls_are_tool_events(lo):
+    m = lo.manager([{"mcp": "mcp__blender__render", "details": {"scene": "x"}}])
+    sid = lo.human(m, "ask")
+    t = threading.Thread(target=m.send, args=(sid, "go"), daemon=True)
+    t.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not m.live[sid].pending:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        m.resolve(sid, next(iter(m.live[sid].pending.copy())), "allow")
+    finally:
+        t.join(5)
+    started = events_of(lo.engine, sid, "tool.started")
+    assert [(e["tool"], e["summary"]) for e in started] == [("mcp", "mcp__blender__render")]
+    assert approvals(lo.engine, sid) == [("mcp", "allow", "local-operator")]
+    m.end(sid, "discard")
+
+
+# ================================================================ adapters in local mode (C22, C25)
+
+class LocalReplay(Replay):
+    local = True
+
+
+def local_ctx(cls, decisions, mode="ask", path="D:\\Work\\wt"):
+    worker = LocalReplay(cls)
+    ref = WorkspaceRef(project_id=str(uuid.uuid4()), session_id="00000000-0000-4000-8000-000000000001",
+                       user="local", path=path, base_revision="a" * 40, branch="vf/x")
+
+    def decide(kind, details):
+        decisions.append((kind, details))
+        return "allow"
+
+    return worker, SessionContext(worker, ref, mode, time.monotonic() + 60, decide, local=True)
+
+
+class Sent:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, line):
+        self.sent.append(json.loads(line))
+
+
+def test_claude_local_launch_uses_your_configuration():
+    decisions = []
+    worker, ctx = local_ctx(ClaudeAdapter, decisions)
+    for frame in worker.incoming:
+        if isinstance(frame, dict) and frame.get("subtype") == "init":
+            frame["claude_code_version"] = "9.9.9"
+    adapter = ClaudeAdapter()
+    result = list(adapter.start(ctx)) + list(adapter.turn(ctx, "synthetic"))
+    argv = worker.argv
+    assert "--setting-sources" not in argv and "--strict-mcp-config" not in argv
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings == {"permissions": {"deny": PUSH_DENY}} and "sandbox" not in settings
+    cli = [e.data for e in result if e.kind == "session.cli"]
+    assert cli and cli[0]["version"] == "9.9.9" and cli[0]["verified"] is False
+
+
+def test_claude_local_permissions_push_mcp_and_windows_paths():
+    decisions = []
+    _, ctx = local_ctx(ClaudeAdapter, decisions)
+    adapter = ClaudeAdapter()
+    adapter.process = Sent()
+
+    def ask(key, tool, data):
+        adapter.permission(ctx, dict(request_id=key, request=dict(subtype="can_use_tool", tool_name=tool,
+                                                                  input=data, tool_use_id=f"t-{key}")))
+        return adapter.process.sent[-1]["response"]["response"]["behavior"]
+
+    assert ask("r1", "Bash", {"command": "git push origin main"}) == "deny"
+    assert decisions[-1] == ("command", {"call_id": "t-r1", "command": "git push origin main", "push": True})
+    assert ask("r2", "mcp__blender__render", {"scene": "x"}) == "allow"
+    assert decisions[-1][0] == "mcp"
+    assert ask("r3", "Write", {"file_path": "D:\\Work\\wt\\src\\a.py", "content": "x"}) == "allow"
+    assert ask("r3b", "Write", {"file_path": "d:/work/wt/src/b.py", "content": "x"}) == "allow"
+    assert [d[1]["paths"] for d in decisions[-2:]] == [["src/a.py"], ["src/b.py"]]
+    assert ask("r4", "Write", {"file_path": "D:\\Elsewhere\\a.py", "content": "x"}) == "deny"
+
+
+def test_codex_local_writable_roots(monkeypatch, tmp_path):
+    from backend.app.adapters.codex import local_root
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    wt = tmp_path / "wt"
+    assert local_root(str(wt), str(wt)) and local_root(str(tmp_path / ".codex" / "memories"), str(wt))
+    assert local_root(str(tmp_path / ".CODEX" / "memories").upper(), str(wt))  # Windows case
+    for other in (tmp_path, tmp_path / ".codex-evil", tmp_path / "repo" / ".git", Path("C:/")):
+        assert not local_root(str(other), str(wt))
+
+
+def test_codex_failure_reason_keeps_only_the_category():
+    from backend.app.adapters.codex import failure
+    assert failure({"message": "secret text", "codexErrorInfo": "usageLimitExceeded"}) == {"reason": "usageLimitExceeded"}
+    assert failure({"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 503}}}) == {
+        "reason": "httpConnectionFailed", "http_status": 503}
+    for bad in (None, {}, {"message": "x"}, {"codexErrorInfo": "has spaces here"}, {"codexErrorInfo": {"a": 1, "b": 2}},
+                {"codexErrorInfo": "x" * 41}, {"codexErrorInfo": 7}):
+        assert failure(bad) == {}
+
+
+def test_codex_local_launch_and_push_approval():
+    decisions = []
+    worker, ctx = local_ctx(CodexAdapter, decisions, path="/work/fixture")
+    adapter = CodexAdapter()
+    result = list(adapter.start(ctx))
+    assert worker.argv == ["codex", "app-server", "--listen", "stdio://"]  # your config, hooks and MCP
+    assert [e.data["verified"] for e in result if e.kind == "session.cli"] == [True]
+    adapter.process, adapter.files = Sent(), {}
+    adapter.approval(ctx, 7, "item/commandExecution/requestApproval",
+                     dict(itemId="i1", command="git push --force"))
+    assert adapter.process.sent[-1] == {"id": 7, "result": {"decision": "decline"}}
+    assert decisions[-1][1]["push"] is True
+
+
+def test_full_mode_never_reaches_isolated_adapters():
+    for cls in (ClaudeAdapter, CodexAdapter):
+        worker = Replay(cls)
+        ref = WorkspaceRef(project_id=str(uuid.uuid4()), session_id="00000000-0000-4000-8000-000000000001",
+                           user="vf_aaaaaaaaaaaa", path="/work/fixture", base_revision="a" * 40)
+        ctx = SessionContext(worker, ref, "full", time.monotonic() + 60, lambda k, d: "allow")
+        with pytest.raises(Exception):
+            list(cls().start(ctx))
+        assert worker.argv is None
+
+
+# ================================================================ launcher (C20)
+
+FAKE_CLI = textwrap.dedent("""
+    import json, os, subprocess, sys
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    print(json.dumps(dict(cwd=os.getcwd(), argv=sys.argv[1:], child=child.pid,
+                          keys=sorted(k for k in os.environ if k.endswith("_API_KEY") or k.startswith("VF_")))),
+          flush=True)
+    for line in sys.stdin:
+        print(json.dumps(dict(echo=line.strip())), flush=True)
+""")
+
+
+def alive(pid):
+    import win32api
+    import win32con
+    import win32event
+    try:
+        handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+    except Exception:  # noqa: BLE001 - already gone
+        return False
+    try:
+        return win32event.WaitForSingleObject(handle, 5000) != win32event.WAIT_OBJECT_0
+    finally:
+        handle.Close()
+
+
+def test_local_launcher_runs_in_the_worktree_under_a_job_object(lo, monkeypatch):
+    script = lo.tmp / "fake_cli.py"
+    script.write_text(FAKE_CLI)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    monkeypatch.setenv("VF_TEST_MARKER", "1")
+    worker = lm.LocalWorker(roots={lo.pid: lo.repo}, resolver=lambda name: [sys.executable, str(script)])
+    sid = str(uuid.uuid4())
+    ref = worker.create_workspace(lo.repo, lo.pid, sid, head(lo.repo))
+    try:
+        for bad in (["bash"], ["claude.cmd"], ["powershell", "-c", "x"]):
+            with pytest.raises(PermissionError):
+                worker.spawn(ref, bad)
+        proc = worker.spawn(ref, ["claude", "-p", "--verbose"])
+        cancel, deadline = threading.Event(), time.monotonic() + 20
+        lines = proc.lines(cancel, deadline)
+        hello = json.loads(next(lines))
+        assert lm.same_path(hello["cwd"], ref.path) and hello["argv"] == ["-p", "--verbose"]
+        assert hello["keys"] == []  # no model API keys, no platform variables
+        proc.send("ping")
+        assert json.loads(next(lines)) == {"echo": "ping"}
+        assert alive(hello["child"])
+        proc.kill()
+        assert not alive(hello["child"])  # the whole tree died with the job
+    finally:
+        worker.discard(ref)
+
+
+def test_resolve_cli_refuses_shims(monkeypatch, tmp_path):
+    shim = tmp_path / "codex.cmd"
+    shim.write_text("@echo off")
+    monkeypatch.setenv("VF_CODEX_EXE", str(shim))
+    with pytest.raises(FileNotFoundError):
+        lm.resolve_cli("codex")
+    with pytest.raises(PermissionError):
+        lm.resolve_cli("node")
+
+
+# ================================================================ API routes (C24)
+
+def test_branch_routes_behind_the_guard(lo, monkeypatch):
+    monkeypatch.setenv("VF_SCHEDULER", "0")
+    monkeypatch.setattr(main, "catalog", lambda: [lo.make()])
+    scripts = [[edit("src/a.py", "A = 1\n")], [edit("src/b.py", "B = 1\n")]]
+    app = main.create(lo.engine, {}, adapters={"mock": lambda: MockAdapter([scripts.pop(0)])},
+                      local_worker=lm.LocalWorker())
+    with TestClient(app, base_url="http://localhost") as c:
+        pid = next(iter(app.state.active))
+        m = app.state.sessions
+        a, b = (m.start(spec=app.state.active[pid], project_id=pid, provider="mock", mode="auto", driver="human")
+                for _ in range(2))
+        for sid in (a, b):
+            m.send(sid, "go")
+            m.end(sid, "propose")
+        base = f"/api/projects/{pid}/sessions"
+        assert c.post(f"{base}/{a}/merge", json={}).status_code == 403  # no origin/header
+        assert c.post(f"{base}/{a}/discard", headers={"origin": "http://evil.example"}).status_code == 403
+        review = c.get(f"{base}/{a}/review", headers=HEADERS).json()
+        assert review["branch"] == f"vf/{a}" and review["findings"] == [] and review["files"] == 1
+        r = c.post(f"{base}/{a}/merge", json={}, headers=HEADERS)
+        assert r.status_code == 200 and r.json()["merged"], r.text
+        assert c.post(f"{base}/{a}/merge", json={}, headers=HEADERS).status_code == 409
+        assert c.post(f"{base}/{b}/merge", json={"target": "../x"}, headers=HEADERS).status_code == 409
+        assert c.post(f"{base}/{b}/discard", headers=HEADERS).json()["outcome"] == "discarded"
+        assert [x for x in branches(lo.repo) if x.startswith("vf/")] == []
+
+
+# ================================================================ a plan run in local mode (end to end)
+
+def test_plan_run_in_local_mode_branches_downstream_and_integrates(rig, monkeypatch):
+    from backend.tests.test_execution_core import Fake, drive, executions, plan_reply, scoped, start
+    before = snapshot(rig.root)
+    rig.state["spec"] = rig.make(mode_ceiling="ask")  # execution.mode defaults to local
+    scripts = [[edit("src/first.py", "FIRST = True\n")],
+               [edit("tests/test_first.py", "def test_first(): pass\n"), edit("AGENTS.md", "# denied\n")]]
+    fake = Fake(chat=[plan_reply(scoped("first", "gameplay_engineer"),
+                                 scoped("second", "qa_engineer", ["first"]))])
+    seen = {}
+
+    class Specialist(MockAdapter):
+        def turn(self, ctx, text):
+            seen[ctx.ref.branch] = sorted(p.name for p in (Path(ctx.ref.path) / "src").iterdir())
+            yield from super().turn(ctx, text)
+            if "first.py" in seen[ctx.ref.branch]:
+                # The contract denied the AGENTS.md edit above. A write that bypasses approvals
+                # (a script, an MCP server) is what the review gate is for.
+                (Path(ctx.ref.path) / "AGENTS.md").write_text("# changed behind the approval\n")
+
+    app = main.create(rig.engine, {}, chat_providers={"mock": fake},
+                      adapters={"mock": lambda: Specialist([scripts.pop(0)])}, local_worker=lm.LocalWorker())
+    with TestClient(app, base_url="http://localhost", headers=HEADERS) as c:
+        pid, _, _, run_id = start(c, None)
+        run = drive(c, run_id)
+        rows = executions(rig.engine)
+        assert run.state == "completed", [(r.task_key, r.error) for r in rows]
+        first, second = (r.output for r in rows)
+        assert (first["status"], second["status"]) == ("proposed", "blocked")
+        assert [f["path"] for f in second["findings"]] == ["AGENTS.md"]
+        # The downstream task started from the upstream task's branch.
+        assert "first.py" in seen[second["branch"]] and "first.py" not in seen[first["branch"]]
+        diff = git(["diff", "--name-only", f"{first['branch']}..{second['branch']}"], cwd=rig.root).split()
+        assert sorted(diff) == ["AGENTS.md", "tests/test_first.py"]
+        url = f"/api/projects/{pid}/runs/{run_id}/integrate"
+        assert c.post(url, json={}).json()["detail"]["code"] == "findings"
+        result = c.post(url, json={"confirm": True}).json()
+        assert result["merged"] == [first["branch"], second["branch"]] and result["failed"] is None
+        assert git(["show", f"vf/run-{run_id}:src/first.py"], cwd=rig.root) == "FIRST = True\n"
+        for out in (first, second):
+            c.post(f"/api/projects/{pid}/sessions/{out['session_id']}/discard")
+        git(["branch", "-D", f"vf/run-{run_id}"], cwd=rig.root)
+    assert snapshot(rig.root) == before  # nothing reached the main checkout without a merge
+
+
+# ================================================================ C25 assets, C2/C7 task mode, C10 merge targets
+
+@pytest.fixture
+def art(lo):
+    """Git-ignored asset folder in the synthetic project, plus one tracked asset."""
+    (lo.repo / ".gitignore").write_text("assets/raw/\n")
+    (lo.repo / "assets").mkdir()
+    (lo.repo / "assets/README.md").write_text("tracked\n")
+    commit(lo.repo)
+    raw = lo.repo / "assets/raw"
+    (raw / "textures").mkdir(parents=True)
+    (raw / "hero.blend").write_bytes(b"\x00BLENDER" * 64)
+    (raw / "textures/hero.png").write_bytes(b"\x89PNG" + bytes(256))
+    return raw
+
+
+def with_assets(spec, **assets):
+    return spec.model_copy(update=dict(assets=projects.Assets(**assets)))
+
+
+def test_asset_folders_must_be_plain_paths_and_task_mode_needs_an_auto_ceiling():
+    for folder in ("assets/*", "assets/", ".git/x", "../x", "/abs"):
+        with pytest.raises(ValidationError):
+            projects.Assets(folders=(folder,))
+    with pytest.raises(ValidationError):
+        projects.ExecutionPolicy(**dict(POLICY, mode_ceiling="ask", task_mode="auto"))
+    assert projects.ExecutionPolicy(**dict(POLICY, task_mode="auto")).task_mode == "auto"
+
+
+def test_copy_mode_brings_ignored_assets_read_only_and_keeps_them_out_of_the_branch(lo, art):
+    live = {p: p.read_bytes() for p in art.rglob("*") if p.is_file()}
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid = lo.human(m, spec=with_assets(lo.make(), folders=("assets/raw",)))
+    path = Path(m.row(sid).workspace["path"])
+    copy = path / "assets/raw/hero.blend"
+    assert copy.read_bytes() == (art / "hero.blend").read_bytes()
+    assert (path / "assets/raw/textures/hero.png").is_file() and not os.access(copy, os.W_OK)
+    warning = events_of(lo.engine, sid, "session.warning")[-1]
+    assert (warning["code"], warning["files"], warning["mode"]) == ("assets_copy", 2, "copy")
+    m.send(sid, "go")
+    result = m.end(sid, "propose")
+    assert [f["path"] for f in result["manifest"]["files"]] == ["src/a.py"]  # assets never enter the branch
+    m.discard_branch(sid, lo.pid)
+    assert not path.exists() and {p: p.read_bytes() for p in art.rglob("*") if p.is_file()} == live
+
+
+def test_copy_mode_refuses_more_than_the_size_limit(lo, art):
+    (art / "big.bin").write_bytes(bytes(2 * 1024 * 1024))
+    m = lo.manager()
+    with pytest.raises(SessionError) as err:
+        lo.human(m, spec=with_assets(lo.make(), folders=("assets/raw",), max_copy_mb=1))
+    assert err.value.code == "assets" and lo.local.workspaces(lo.pid) == []
+
+
+def test_link_mode_mounts_the_live_folder_and_discard_never_follows_links(lo, art):
+    outside = lo.tmp / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    m = lo.manager()
+    spec = with_assets(lo.make(), mode="link", folders=("assets/raw",), backup_confirmed=True)
+    sid = lo.human(m, spec=spec)
+    path = Path(m.row(sid).workspace["path"])
+    mount = path / "assets/raw"
+    assert mount.is_junction() and (mount / "hero.blend").read_bytes() == (art / "hero.blend").read_bytes()
+    (mount / "new_mesh.fbx").write_bytes(b"mesh")  # writes land in the live folder at once
+    assert (art / "new_mesh.fbx").read_bytes() == b"mesh"
+    lm._junction(outside, path / "src/escape")  # a link an agent might make itself
+    assert [e["code"] for e in events_of(lo.engine, sid, "session.warning")] == ["assets_link"]
+    m.end(sid, "discard")
+    assert not path.exists()
+    assert (art / "hero.blend").is_file() and (art / "textures/hero.png").is_file() and (art / "new_mesh.fbx").is_file()
+    assert (outside / "keep.txt").read_text() == "keep"
+
+
+def test_link_mode_refuses_tracked_or_missing_folders(lo, art):
+    m = lo.manager()
+    for folder in ("assets", "assets/missing"):
+        spec = with_assets(lo.make(), mode="link", folders=(folder,), backup_confirmed=True)
+        with pytest.raises(SessionError) as err:
+            lo.human(m, spec=spec)
+        assert err.value.code == "assets"
+    assert lo.local.workspaces(lo.pid) == [] and (art / "hero.blend").is_file()
+
+
+def test_no_assets_mode_and_isolated_contracts_are_unchanged(lo, art):
+    m = lo.manager()
+    sid = lo.human(m, spec=with_assets(lo.make(), mode="none", folders=("assets/raw",)))
+    assert not (Path(m.row(sid).workspace["path"]) / "assets/raw").exists()
+    assert "session.warning" not in kinds(lo.engine, sid)
+    m.end(sid, "discard")
+    # task_mode joins the policy hash only when it is not the default: approvals stay valid.
+    assert ex.policy_hash(lo.make()) == ex.policy_hash(lo.make(task_mode="ask"))
+    assert ex.policy_hash(lo.make()) != ex.policy_hash(lo.make(task_mode="auto"))
+
+
+def test_branches_route_lists_merge_targets_and_merges_into_one(lo, monkeypatch):
+    monkeypatch.setenv("VF_SCHEDULER", "0")
+    monkeypatch.setattr(main, "catalog", lambda: [lo.make()])
+    run_git(["branch", "release"], lo.repo)
+    app = main.create(lo.engine, {}, adapters={"mock": lambda: MockAdapter([[edit("src/a.py", "A = 1\n")]])},
+                      local_worker=lm.LocalWorker())
+    with TestClient(app, base_url="http://localhost") as c:
+        pid = next(iter(app.state.active))
+        m = app.state.sessions
+        sid = m.start(spec=app.state.active[pid], project_id=pid, provider="mock", mode="auto", driver="human")
+        m.send(sid, "go")
+        m.end(sid, "propose")
+        url = f"/api/projects/{pid}"
+        assert c.get(f"{url}/branches").status_code == 403  # guard
+        targets = c.get(f"{url}/branches", headers=HEADERS).json()
+        assert targets == {"current": "main", "branches": ["main", "release"]}  # vf/ branches are not targets
+        r = c.post(f"{url}/sessions/{sid}/merge", json={"target": "release"}, headers=HEADERS)
+        assert r.status_code == 200 and r.json()["merged"], r.text
+        assert git(["show", "release:src/a.py"], cwd=lo.repo) == "A = 1\n"
+        assert "src/a.py" not in git(["ls-tree", "-r", "--name-only", "main"], cwd=lo.repo)  # main untouched

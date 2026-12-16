@@ -17,6 +17,8 @@ from .adapters.codex import CodexAdapter
 from .adapters.mock import MockAdapter
 from .sessions import SessionManager
 from .worker import WslWorker
+from .local import LocalWorker
+from . import branches
 from .profiles import profiles
 from . import intelligence, onboarding
 from .registry import seed_profiles
@@ -48,7 +50,8 @@ def seed(engine, specs=None):
     return agents
 
 
-def create(engine, providers, chat_providers=None, *, worker=None, adapters=None, restricted_mode=False):
+def create(engine, providers, chat_providers=None, *, worker=None, adapters=None, restricted_mode=False,
+           local_worker=None):
     """chat_providers serve Main Chat. The mock is always the labelled ChatMock."""
     if chat_providers is None:
         chat_providers = {**{k: v for k, v in providers.items() if k != "mock"}, "mock": ChatMock()}
@@ -76,8 +79,11 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
                 status="interrupted", meta=func.json_set(func.coalesce(db.Message.meta, "{}"),
                                                          "$.error", "interrupted")))
         factories = {"mock": MockAdapter, "claude": ClaudeAdapter, "codex": CodexAdapter}
+        local = local_worker if local_worker is not None else LocalWorker()
+        local.roots.update({pid: spec.root for pid, spec in app.state.active.items()})
         app.state.sessions = SessionManager(engine, worker or WslWorker(),
-                                            factories if adapters is None else adapters, app.state.budget)
+                                            factories if adapters is None else adapters, app.state.budget,
+                                            local=local)
         app.state.executor = Executor(engine, app, sessions=None if restricted_mode else app.state.sessions)
         app.state.executor.recover()
         if os.environ.get("VF_SCHEDULER", "1") != "0":
@@ -95,6 +101,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
     api.include_router(chat.router(engine))
     api.include_router(intelligence.router(engine))
     api.include_router(tasks.router(engine))
+    api.include_router(branches.router(engine))
 
     @api.get("/api/health")
     def health():

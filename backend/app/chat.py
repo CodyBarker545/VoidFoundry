@@ -65,6 +65,12 @@ class Approve(Strict):
     target: Key
 
 
+class ApproveAll(Strict):
+    """One action for the plan, every task and optionally the run (C18)."""
+    version: int
+    run: bool = False
+
+
 def summary(row):
     return dict(id=row.id, title=row.title, archived=row.archived,
                 revision=row.revision, updated_at=row.updated_at)
@@ -567,6 +573,40 @@ def router(engine):
                                   fingerprint=prints[data.target], binding=binding, decided_by=OPERATOR))
             s.commit()
             return plan_view(s, cid, request, spec)
+
+    @api.post("/{cid}/plan/approve-all")
+    def approve_all(request: Request, project_id: str, cid: str, data: ApproveAll, scope=Depends(project)):
+        spec, _ = scope
+        if not spec.permissions.planning:
+            raise HTTPException(403, "Development planning is disabled for this project")
+        if data.run and not spec.permissions.agent_execution:
+            raise HTTPException(403, "Agent execution is disabled for this project")
+        with Session(engine) as s:
+            thread(s, project_id, cid)
+            plan, body = current_plan(s, cid)
+            if plan is None:
+                raise HTTPException(404)
+            if data.version != plan.current_version:
+                raise HTTPException(409, "Plan changed")
+            prints = fingerprints(body)
+            bindings = current_bindings(spec, request.app.state.profiles, body)
+            existing = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
+            state = valid_approvals(body, existing, bindings)
+            # Each target is approved exactly as by a separate click: bound to its content,
+            # base revision, policy and profile version.
+            for target, fingerprint in prints.items():
+                if state.get(target) != "approved":
+                    s.add(db.PlanApproval(plan_id=plan.id, version=plan.current_version, target=target,
+                                          fingerprint=fingerprint, binding=bindings[target], decided_by=OPERATOR))
+            s.commit()
+        run_id, problems = None, []
+        if data.run:
+            try:
+                run_id = request.app.state.executor.create_run(project_id, cid, data.version, [])
+            except ValueError as exc:
+                problems = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [str(exc)]
+        with Session(engine) as s:
+            return dict(plan=plan_view(s, cid, request, spec), run_id=run_id, problems=problems)
 
     return api
 

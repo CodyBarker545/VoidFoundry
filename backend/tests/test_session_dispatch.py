@@ -16,7 +16,7 @@ from backend.tests.test_runtime import approvals, kinds
 
 
 def launch(rig, scripts, *tasks, ready=True, mode="ask"):
-    rig.state["spec"] = rig.make(mode_ceiling=mode)
+    rig.state["spec"] = rig.make(mode_ceiling=mode, mode="isolated")  # DirWorker stands in for vf-worker
     fake = Fake(chat=[plan_reply(*tasks)])
     worker = DirWorker(rig.tmp / "wk", ready=ready)
     prompts = []
@@ -52,7 +52,7 @@ def test_three_task_plan_through_session_manager(rig):
         rows = executions(rig.engine)
         assert run.state == "completed", [(r.task_key, r.error) for r in rows]
         assert [r.task_key for r in rows] == ["first","second","third"]
-        assert rows[0].usage == {"input_tokens":13}
+        assert rows[0].usage == {"input_tokens":13, "turns":1}
         assert not fake.executed and len(prompts) == 3
         assert "src/first.py" in prompts[-1] and "tests/test_first.py" in prompts[-1]
         assert all("Plan it" not in p and "vf-edits" not in p and str(rig.root) not in p for p in prompts)

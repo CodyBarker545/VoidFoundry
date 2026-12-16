@@ -35,7 +35,7 @@ from .planning import Key, Strict
 from .plans import Line, PlanBody, digest, fingerprints
 from .policy import WORKSPACES, checked
 from .providers import Request as ProviderRequest
-from .scope import normalize, writable
+from .scope import normalize, scopes_overlap, writable
 from .secretscan import find_secret
 
 log = logging.getLogger("void_foundry.execution")
@@ -55,6 +55,7 @@ ERRORS = {
     "conflict": "Upstream patches did not apply cleanly to the base revision.",
     "approval": "An approval was missing or no longer valid when the task was dispatched.",
     "attempts": "The attempt limit for this task at this plan version was reached.",
+    "assets": "The project's asset folders could not be provided to the task's worktree.",
 }
 
 
@@ -91,6 +92,7 @@ class TaskContract(Strict):
     profile_version: str
     fingerprint: str
     limits: Limits
+    permission_mode: Literal["ask", "auto"] = "ask"  # older contracts were always Ask
 
 
 # LEGACY RESTRICTED MODE (2026-12-15, Milestone C0). Part of the tool-less vf-edits path:
@@ -120,7 +122,8 @@ class ExecutionOutput(Strict):
 
 # Runtime fields added in Milestone C. At their defaults they are left out of the hash, so
 # approvals bound before they existed stay valid; any non-default value changes the hash.
-RUNTIME_DEFAULTS = dict(mode_ceiling="plan", max_turns=20, max_tool_calls=400, session_timeout=1800)
+RUNTIME_DEFAULTS = dict(mode_ceiling="plan", max_turns=20, max_tool_calls=400, session_timeout=1800,
+                        mode="local", allow_full_access=False, task_mode="ask")
 
 
 def policy_hash(spec) -> str:
@@ -172,7 +175,8 @@ def build_contract(spec, profiles, plan, version, task, base, fingerprint) -> Ta
         read_hints=task.read_hints, base_revision=base, policy_hash=policy_hash(spec),
         profile_version=profiles[task.role].version, fingerprint=fingerprint,
         limits=Limits(max_files=pol.max_files, max_file_bytes=pol.max_file_bytes,
-                      max_prompt_chars=pol.max_prompt_chars, timeout=pol.timeout))
+                      max_prompt_chars=pol.max_prompt_chars, timeout=pol.timeout),
+        permission_mode=pol.task_mode)
 
 
 # ---------------------------------------------------------------- workspaces
@@ -387,6 +391,10 @@ class Cancelled(Exception):
     pass
 
 
+class ScopeBusy(Exception):
+    """A running task's write scope overlaps this task's: wait for it (C18)."""
+
+
 class Failed(Exception):
     def __init__(self, code):
         super().__init__(code)
@@ -399,6 +407,7 @@ class Executor:
         self.sessions = sessions
         self.cancels: dict[str, threading.Event] = {}
         self.lock = threading.Lock()
+        self.dispatch_lock = threading.Lock()  # scope check and lease insert are one step
         self.wake = threading.Event()
         self.stop_flag = threading.Event()
         self.thread = None
@@ -577,8 +586,11 @@ class Executor:
             latest = self.latest(s, plan.id, run.plan_version)
             order = [k for k in TopologicalSorter({k: tasks[k].dependencies for k in tasks}).static_order()
                      if k in selected]
-            running = s.scalar(select(func.count()).select_from(db.TaskExecution).where(
-                db.TaskExecution.project_id == run.project_id, db.TaskExecution.state.in_(ACTIVE))) or 0
+            active = s.scalars(select(db.TaskExecution).where(
+                db.TaskExecution.project_id == run.project_id, db.TaskExecution.state.in_(ACTIVE))).all()
+            running = len(active)
+            # Write scopes held by running tasks and by tasks chosen in this pass (C18).
+            claimed = [(ex.task_key, ex.contract.get("write_task") or ["**"]) for ex in active]
             pending, failed = [], []
             for key in order:
                 ex = latest.get(key)
@@ -600,8 +612,13 @@ class Executor:
                         pending.append(key)
                     continue
                 pending.append(key)
+                holder = next((k for k, scope in claimed if scopes_overlap(tasks[key].write_scope, scope)), None)
+                if holder is not None:
+                    run.detail = f"{key} waits for {holder}: overlapping write scope"
+                    continue  # does not take a slot from an independent task
                 if running < spec.execution.concurrency:
                     dispatch.append(key)
+                    claimed.append((key, tasks[key].write_scope))
                     running += 1
             if not pending:
                 run.state = "failed" if failed else "completed"
@@ -616,7 +633,19 @@ class Executor:
         for key in dispatch:
             self.dispatch(run_id, key)
 
+    def scope_holder(self, s, project_id, scope):
+        """The task key of a running execution whose write scope overlaps `scope`."""
+        for other in s.scalars(select(db.TaskExecution).where(db.TaskExecution.project_id == project_id,
+                                                              db.TaskExecution.state.in_(ACTIVE))):
+            if scopes_overlap(scope, other.contract.get("write_task") or ["**"]):
+                return other.task_key
+        return None
+
     def dispatch(self, run_id, key):
+        with self.dispatch_lock:
+            return self._dispatch(run_id, key)
+
+    def _dispatch(self, run_id, key):
         with Session(self.engine) as s:
             try:
                 with s.begin():
@@ -634,6 +663,14 @@ class Executor:
                     contract = build_contract(spec, self.app.state.profiles, plan, run.plan_version, task,
                                               run.selection["base_revision"], fingerprints(body)[key])
                     provider = self.provider_for(spec, task.role)
+                    # Write-scope lease (C18): parallel tasks never edit the same files, even on
+                    # separate branches, so their branches merge cleanly.
+                    holder = self.scope_holder(s, run.project_id, contract.write_task)
+                    if holder is not None:
+                        raise ScopeBusy(holder)
+                    waiting = f"{key} waits for "
+                    if run.detail and run.detail.startswith(waiting):
+                        run.detail = None
                     ex = db.TaskExecution(run_id=run.id, project_id=run.project_id, plan_id=plan.id,
                                           plan_version=run.plan_version, task_key=key, attempt=attempt,
                                           state="queued", contract=contract.model_dump(mode="json"),
@@ -667,6 +704,11 @@ class Executor:
                         execution_id = ex.id
             except IntegrityError:
                 return  # resources busy; the scheduler retries on its next tick
+            except ScopeBusy as busy:
+                with s.begin():
+                    run = s.get(db.PlanRun, run_id)
+                    run.detail = f"{key} waits for {busy.args[0]}: overlapping write scope"
+                return
         if execution_id:
             cancel = threading.Event()
             with self.lock:
@@ -825,7 +867,8 @@ class Executor:
             patch = s.scalar(select(db.Patch).filter_by(execution_id=ex.id)) if ex else None
             result.append(dict(task=key, summary=(ex.output or {}).get("summary", "") if ex else "",
                                files=[f["path"] for f in patch.manifest["files"]] if patch else [],
-                               diff=patch.diff if patch else ""))
+                               diff=patch.diff if patch else "",
+                               branch=patch.manifest.get("branch") if patch else None))
         return result
 
     def finish(self, execution_id, state, error, output, usage):
@@ -838,7 +881,14 @@ class Executor:
             conversation_id = s.scalar(select(db.Plan.conversation_id).filter_by(id=ex.plan_id))
             role = ex.contract["role"]
             name = self.app.state.profiles[role].name
-            if state == "completed":
+            out = output or {}
+            if state == "completed" and out.get("branch"):  # local mode: the work is on a branch
+                text = (f"**{name}** finished task `{ex.task_key}` (attempt {ex.attempt}). " + {
+                    "proposed": f"Changes are on branch `{out['branch']}` for your review; nothing is merged yet.",
+                    "blocked": f"Changes are on branch `{out['branch']}`, held by {len(out.get('findings') or [])} "
+                               "review-gate finding(s) that you must confirm before merging.",
+                }.get(out.get("status"), "No file changes were needed."))
+            elif state == "completed":
                 text = (f"**{name}** finished task `{ex.task_key}` (attempt {ex.attempt}). "
                         + (f"Proposed patch `{patch.sha256[:12]}` changes {len(patch.manifest['files'])} file(s) "
                            "in a disposable workspace. It has not been applied to the project."

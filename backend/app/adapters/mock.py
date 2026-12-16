@@ -7,7 +7,9 @@ Script: one list of steps per turn. Steps:
   {"reasoning": text}                reasoning summary
   {"edit": path, "content": text}    write a file      (plan: refused; ask: approval; auto: direct)
   {"delete": path}                   delete a file     (same rules)
-  {"shell": "command line"}          simulated command (plan: refused; ask: approval; auto: direct); nothing runs
+  {"shell": "command line"}          simulated command (plan: refused; ask: approval; auto/full: direct); nothing runs.
+                                     `git push` is always refused, as in the real adapters
+  {"mcp": "tool", "details": {...}}  MCP tool call: tool events plus an `mcp` approval in every mode but plan
   {"ask": kind, "details": {...}}    explicit approval request (network, mode_change, mcp, ...)
   {"todo": [items]}                  plan.updated
   {"usage": {...}}                   provider usage for the turn
@@ -18,6 +20,7 @@ import time
 import uuid
 
 from ..events import event
+from ..local import is_push
 
 
 class MockAdapter:
@@ -73,12 +76,24 @@ class MockAdapter:
             elif "shell" in step:
                 call = str(uuid.uuid4())
                 yield event("tool.started", call_id=call, tool="shell", summary=step["shell"])
+                if is_push(step["shell"]):
+                    ctx.decide("command", dict(command=step["shell"], push=True)) if ctx.mode != "plan" else None
+                    yield event("tool.completed", call_id=call, status="refused", reason="push denied")
+                    continue
                 refused = self._gated(ctx, "command", dict(command=step["shell"]))
                 if refused:
                     yield event("tool.completed", call_id=call, status="refused", reason=refused)
                     continue
                 yield event("tool.output", call_id=call, text="(mock: no command was run)")
                 yield event("tool.completed", call_id=call, status="ok", exit_code=0)
+            elif "mcp" in step:
+                call = str(uuid.uuid4())
+                yield event("tool.started", call_id=call, tool="mcp", summary=step["mcp"])
+                if ctx.mode == "plan" or ctx.decide("mcp", dict(tool=step["mcp"], **step.get("details", {}))) != "allow":
+                    yield event("tool.completed", call_id=call, status="refused", reason="denied")
+                    continue
+                yield event("tool.output", call_id=call, text="(mock MCP result)")
+                yield event("tool.completed", call_id=call, status="ok")
             elif "ask" in step:
                 decision = ctx.decide(step["ask"], step.get("details", {}))
                 yield event("message.completed", text=f"Request {step['ask']} was {decision}.")

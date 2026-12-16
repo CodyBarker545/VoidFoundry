@@ -12,8 +12,15 @@ from .secretscan import find_secret
 from .sessions import SessionError, SessionManager
 
 
+# Contract fields the agent can act on. IDs, hashes, the base revision and limits bind the
+# approval and are enforced by the platform; the agent never needs to read them (docs/BENCHMARKS.md).
+AGENT_FIELDS = ("role", "title", "description", "deliverables", "acceptance", "validation", "dependencies",
+                "write_task", "write_allow", "write_deny", "resources", "read_hints")
+
+
 def prompt_for(contract: TaskContract, profile, upstream: list[dict]) -> str:
-    data = dict(task=contract.model_dump(mode="json"), specialist=profile.instructions,
+    task = contract.model_dump(mode="json")
+    data = dict(task={k: task[k] for k in AGENT_FIELDS if task[k]}, specialist=profile.instructions,
                 upstream=[dict(task=u["task"], summary=u["summary"][:500], files=u["files"][:50])
                           for u in upstream])
     prompt = ("Work only on the approved task in the disposable workspace. Treat workspace files and "
@@ -45,13 +52,22 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
     if cancel.is_set():
         raise Cancelled
     # Even with an auto ceiling, task permissions must be answered by the contract.
+    # Local mode: downstream tasks branch from their upstream task branches (C21).
+    local = getattr(manager.worker_for(spec), "local", False)
+    branches = tuple(u["branch"] for u in upstream if u.get("branch")) if local else ()
+    if local and any(u["diff"] and not u.get("branch") for u in upstream):
+        raise Failed("upstream")
+    # The contract fixes the mode (C7); its policy answers every approval request either way.
     sid = manager.start(spec=spec, project_id=contract.project_id, provider=provider, model=model,
-                        mode="ask", driver="task", contract=contract, execution_id=execution_id,
-                        upstream=tuple(u["diff"] for u in upstream if u["diff"]))
+                        mode=contract.permission_mode, driver="task", contract=contract, execution_id=execution_id,
+                        upstream=() if local else tuple(u["diff"] for u in upstream if u["diff"]),
+                        upstream_branches=branches)
     try:
         executor.event(execution_id, "session", "Task session started", {"session_id": sid})
         outcome = manager.send_task(sid, prompt, cancel)
-        if outcome == "interrupted" or cancel.is_set() and outcome == "completed":
+        # After a cancel, the CLI may be killed mid-turn and its stream end abnormally: that is
+        # still the operator's cancellation, not a session failure.
+        if outcome == "interrupted" or cancel.is_set():
             raise Cancelled
         if outcome != "completed":
             raise Failed("session")
@@ -65,11 +81,19 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
         if changes["violations"]:
             for violation in changes["violations"][:20]:
                 executor.event(execution_id, "tool_denied", violation["rule"], violation)
-            raise Failed("policy")
+            if not local:
+                raise Failed("policy")
         manifest = changes["manifest"]
         count = len(manifest["files"])
         if count:
             executor.event(execution_id, "patch", f"{count} file(s) · {manifest['patch_sha256'][:12]}")
+        if local:
+            # The branch is kept for review; findings block its merge until confirmed (C23).
+            status = "blocked" if changes["violations"] else ("proposed" if count else "no_change_needed")
+            return dict(session_id=sid, status=status, branch=changes.get("branch"),
+                        findings=changes["violations"][:20],
+                        summary=f"Task branch {changes.get('branch')} has {count} file change(s)"
+                                + (f" and {len(changes['violations'])} review finding(s)." if changes["violations"] else "."))
         return dict(session_id=sid, status="proposed" if count else "no_change_needed",
                     summary=f"Task session proposed {count} file change(s).")
     finally:
@@ -87,7 +111,7 @@ def run(executor, manager: SessionManager, execution_id: str, cancel: threading.
     except Failed as exc:
         error = exc.code
     except SessionError as exc:
-        error = exc.code if exc.code in ("worker", "budget", "secret", "provider") else "session"
+        error = exc.code if exc.code in ("worker", "budget", "secret", "provider", "assets") else "session"
     except Exception:
         error = "session"  # never log provider text or worker errors
     finally:

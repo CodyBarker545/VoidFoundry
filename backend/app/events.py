@@ -18,6 +18,9 @@ Kind = Literal[
     "file.changed", "approval.requested", "approval.resolved",
     "plan.updated", "context.usage", "usage", "attachment.added", "checkpoint.created",
     "provider.other",
+    # Local mode (C21, C22): platform warnings (dirty main checkout, full access, unverified
+    # CLI version) and the CLI version a session actually ran.
+    "session.warning", "session.cli",
 ]
 ToolKind = Literal["shell", "read", "search", "edit", "write", "web", "mcp", "todo", "subagent", "other"]
 ApprovalKind = Literal["command", "file_change", "network", "mode_change", "mcp", "other"]

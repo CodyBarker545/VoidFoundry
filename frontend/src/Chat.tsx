@@ -212,6 +212,17 @@ export default function Chat({ project }: { project: Project }) {
     catch (e) { report(explain(e)); }
   }
 
+  async function approveAll(version: number, run: boolean) {
+    report("");
+    try {
+      const result = await api(url + "/plan/approve-all", "POST", { version, run }) as { problems?: string[] };
+      if (result.problems?.length) report("Approved, but the run did not start: " + result.problems.join(" · "));
+    } catch (e) {
+      report(explain(e));
+    }
+    await history.refetch();
+  }
+
   async function approve(version: number, target: string) {
     report("");
     try {
@@ -289,7 +300,7 @@ export default function Chat({ project }: { project: Project }) {
           {row.messages.length === 0 && !live && <div className="empty"><p>No messages yet.</p></div>}
           {row.messages.map(m => <Bubble key={m.id} message={m} team={team} live={live?.id === m.id ? live : null}
             plan={row.plan} version={m.meta.plan ? versions.get(m.meta.plan.version) : undefined}
-            onApprove={approve} planning={!!perms?.planning}
+            onApprove={approve} onApproveAll={approveAll} planning={!!perms?.planning}
             exec={{ projectId: project.id, conversationId: row.id, refresh: () => void history.refetch() }} />)}
           <div ref={bottom} />
         </>}
@@ -330,9 +341,10 @@ function Badge({ on, label }: { on: boolean; label: string }) {
   return <span className={"badge " + (on ? "on" : "off")}>{on ? "●" : "○"} {label} {on ? "on" : "off"}</span>;
 }
 
-function Bubble({ message: m, team, live, plan, version, onApprove, planning, exec }: {
+function Bubble({ message: m, team, live, plan, version, onApprove, onApproveAll, planning, exec }: {
   message: Message; team: Record<string, Member>; live: Live | null; plan: Plan | null;
-  version?: Version; onApprove: (v: number, t: string) => void; planning: boolean; exec?: Exec }) {
+  version?: Version; onApprove: (v: number, t: string) => void; onApproveAll: (v: number, run: boolean) => void;
+  planning: boolean; exec?: Exec }) {
   const meta = m.meta ?? {};
   if (m.role === "user") return <div className="msg user">
     <div className="who">You{meta.intent && meta.intent !== "auto" ? " · " + (meta.intent === "ask" ? "ask only" : "plan") : ""}
@@ -358,7 +370,7 @@ function Bubble({ message: m, team, live, plan, version, onApprove, planning, ex
         <span className="kind">{s.kind === "instructions" ? "instructions" : s.authority}</span></span>)}
     </div>}
     {version && plan && <PlanCard plan={plan} version={version} changes={meta.plan?.changes ?? null}
-      team={team} onApprove={onApprove} planning={planning} exec={exec} />}
+      team={team} onApprove={onApprove} onApproveAll={onApproveAll} planning={planning} exec={exec} />}
     {(usage || meta.context) && <div className="usage">
       {usage && <span>{usage}</span>}
       {meta.context && <span>context {meta.context.characters.toLocaleString()} chars · {meta.context.sources} sources · {meta.context.history_turns} prior turns</span>}
@@ -366,9 +378,10 @@ function Bubble({ message: m, team, live, plan, version, onApprove, planning, ex
   </div>;
 }
 
-function PlanCard({ plan, version, changes, team, onApprove, planning, exec }: {
+function PlanCard({ plan, version, changes, team, onApprove, onApproveAll, planning, exec }: {
   plan: Plan; version: Version; changes: Changes; team: Record<string, Member>;
-  onApprove: (v: number, t: string) => void; planning: boolean; exec?: Exec }) {
+  onApprove: (v: number, t: string) => void; onApproveAll: (v: number, run: boolean) => void;
+  planning: boolean; exec?: Exec }) {
   const executable = new Set(plan.executable_roles ?? []);
   const current = version.version === plan.current_version;
   const body = version.body;
@@ -422,6 +435,11 @@ function PlanCard({ plan, version, changes, team, onApprove, planning, exec }: {
     {current && planning && <div className="plan-foot">
       <span className={"state " + status("plan")}>Plan {status("plan")}</span>
       {status("plan") !== "approved" && <button className="ghost" onClick={() => onApprove(version.version, "plan")}>Approve plan v{version.version}</button>}
+      {body.tasks.some(t => status(t.key) !== "approved") || status("plan") !== "approved"
+        ? plan.execution_enabled && exec
+          ? <button className="primary" onClick={() => onApproveAll(version.version, true)}>Approve all and run</button>
+          : <button className="ghost" onClick={() => onApproveAll(version.version, false)}>Approve plan and all tasks</button>
+        : null}
       <small>{plan.execution_enabled ? "Approvals are bound to this content, base revision, policy and profiles."
         : "Approval records intent only. Nothing is scheduled or executed."}</small>
     </div>}
