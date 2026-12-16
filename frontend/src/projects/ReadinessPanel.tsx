@@ -61,14 +61,15 @@ export function ReadinessPanel({ project }: {
   });
   const [note, setNote] = useState("");
   const activation = useMutation({
-    mutationFn: (value: string) => jsonCall<Activation>(base + "/activation", {}, "POST",
-      { level: 1, ...(value ? { note: value } : {}) }),
+    mutationFn: ({ level, note }: { level: Level; note: string }) =>
+      jsonCall<Activation>(base + "/activation", {}, "POST", { level, ...(note ? { note } : {}) }),
     onSuccess: async () => {
       setNote("");
       await query.refetch();
     },
   });
   const readiness = query.data;
+  const nextLevel = readiness?.next_level ?? null;
   const busy = query.isFetching || activation.isPending;
   const canActivate = readiness?.can_activate && readiness.execution_enabled && !query.isError &&
     readiness.items.every(item => item.status !== "missing" && item.status !== "blocked");
@@ -81,7 +82,7 @@ export function ReadinessPanel({ project }: {
     {query.isFetching && <p role="status">Checking readiness…</p>}
     {query.isError && <p role="alert">{query.error.message}</p>}
     {activation.isError && <p role="alert">{activation.error.message}</p>}
-    {activation.isSuccess && <p role="status">Level 1 activation recorded.</p>}
+    {activation.isSuccess && <p role="status">Level {activation.data.level} activation recorded.</p>}
     {readiness && <>
       <p role="status" aria-label="Readiness status"><strong>{stateLabels[readiness.state]}</strong>{readiness.level > 0 && ` · Level ${readiness.level} recorded`}</p>
       <ul aria-label="Readiness checklist">
@@ -95,16 +96,16 @@ export function ReadinessPanel({ project }: {
           </li>;
         })}
       </ul>
-      <div>
+      {nextLevel !== null && <div>
         <label htmlFor="activation-note">Activation note (optional)</label>
         <textarea id="activation-note" rows={2} maxLength={1000} disabled={busy || !canActivate}
           value={note} onChange={event => setNote(event.target.value)} />
         <button type="button" disabled={busy || !canActivate} onClick={() => {
-          if (canActivate && !busy && window.confirm(`Record level 1 activation for ${project.name}?`)) {
-            activation.mutate(note.trim());
+          if (canActivate && !busy && window.confirm(`Record level ${nextLevel} activation for ${project.name}?`)) {
+            activation.mutate({ level: nextLevel, note: note.trim() });
           }
-        }}>Record level 1 activation</button>
-      </div>
+        }}>Record level {nextLevel} activation</button>
+      </div>}
       <p>Each later level requires a separate decision.</p>
       <ul>
         <li>Level 2 · Validated</li>

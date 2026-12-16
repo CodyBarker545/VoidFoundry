@@ -17,30 +17,39 @@ function mount({
   name = "Synthetic",
   executionEnabled = true,
   status = "warning",
+  initialLevel = 0,
   failure,
-}: { name?: string; executionEnabled?: boolean; status?: string; failure?: unknown } = {}) {
+}: { name?: string; executionEnabled?: boolean; status?: string; initialLevel?: number; failure?: unknown } = {}) {
   const writes: unknown[] = [];
   const confirm = vi.fn(() => true);
   vi.stubGlobal("confirm", confirm);
-  let state = executionEnabled ? "ready" : "not_ready";
+  let state = executionEnabled ? (initialLevel > 0 ? "activated" : "ready") : "not_ready";
+  let level = initialLevel;
+  const activations = Array.from({ length: initialLevel }, (_, index) => ({
+    ...record, id: `activation-${initialLevel - index}`, level: initialLevel - index, note: null as string | null,
+  }));
   const reads = vi.fn();
   vi.stubGlobal("fetch", async (url: string, request: RequestInit) => {
     expect(request.headers).toMatchObject({ "X-Void-Foundry": "local" });
     if (request.method === "POST") {
       expect(url).toBe("/api/projects/sample/activation");
-      writes.push(JSON.parse(String(request.body)));
+      const body = JSON.parse(String(request.body)) as { level: number; note?: string };
+      writes.push(body);
       if (failure) return { ok: false, status: 409, json: async () => failure };
       state = "activated";
-      return { ok: true, json: async () => record };
+      level = body.level;
+      const saved = { ...record, id: `activation-${level}`, level, note: body.note ?? null };
+      activations.unshift(saved);
+      return { ok: true, json: async () => saved };
     }
     expect(url).toBe("/api/projects/sample/readiness");
     reads();
     return { ok: true, json: async () => ({
-      project_id: "sample", name, state, level: writes.length ? 1 : 0, next_level: writes.length ? 2 : 1,
+      project_id: "sample", name, state, level, next_level: level === 4 ? null : level + 1,
       execution_enabled: executionEnabled, can_activate: executionEnabled, settings_hash: "settings",
       items: [{ id: "repository", label: "Repository", auto: true, status,
         detail: "Example file warning", files: ["<img src=x>"] }],
-      activations: writes.length ? [record] : [],
+      activations: [...activations],
     }) };
   });
   render(<QueryClientProvider client={new QueryClient()}>
@@ -49,7 +58,7 @@ function mount({
   return { confirm, reads, writes, markActive: () => { state = "active"; } };
 }
 
-const recordButton = () => screen.findByRole<HTMLButtonElement>("button", { name: "Record level 1 activation" });
+const recordButton = (level = 1) => screen.findByRole<HTMLButtonElement>("button", { name: `Record level ${level} activation` });
 
 test("reads readiness on open, then records only after confirmation and refreshes history", async () => {
   const { confirm, reads, writes, markActive } = mount();
@@ -73,6 +82,23 @@ test("reads readiness on open, then records only after confirmation and refreshe
   expect(await screen.findByText("Active")).toBeTruthy();
   expect(screen.getByRole("status", { name: "Readiness status" }).textContent).toContain("Active");
   expect(writes).toHaveLength(1);
+});
+
+test("confirms and posts the displayed next level, then refetches readiness", async () => {
+  const { confirm, reads, writes } = mount({ initialLevel: 1 });
+  fireEvent.click(await recordButton(2));
+  expect(confirm).toHaveBeenCalledExactlyOnceWith("Record level 2 activation for Synthetic?");
+  expect(await screen.findByText("Level 2 activation recorded.")).toBeTruthy();
+  expect(writes).toEqual([{ level: 2 }]);
+  expect(reads).toHaveBeenCalledTimes(2);
+  expect((await recordButton(3)).disabled).toBe(false);
+  expect(screen.queryByRole("button", { name: "Record level 2 activation" })).toBeNull();
+});
+
+test("hides the activation button when there is no next level", async () => {
+  mount({ initialLevel: 4 });
+  expect(await screen.findByText(/Level 4 recorded/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Record level \d activation/ })).toBeNull();
 });
 
 test.each(["Pawns of Divinity", "ChampionsInsight"])("shows execution disabled for %s", async name => {
