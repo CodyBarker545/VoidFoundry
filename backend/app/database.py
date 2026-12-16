@@ -265,6 +265,7 @@ class AgentSession(Base):
     driver = col(String, nullable=False)
     provider = col(String, nullable=False)
     model = col(String)
+    effort = col(String)  # reasoning effort requested; None: provider default
     mode = col(String, nullable=False)
     # starting, active, ended, failed, interrupted
     state = col(String, nullable=False)

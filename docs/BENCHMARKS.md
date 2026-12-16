@@ -2,6 +2,22 @@
 
 Token efficiency is an architectural requirement: Void Foundry should add as little as possible on top of the native coding agents. This file records measurements, the method behind them, and what changed as a result. Raw prompts, model output and CLI streams are never recorded here.
 
+## 2026-12-16 · First real parallel run: Claude Code and Codex together (local mode)
+
+Operator-approved, one synthetic repository, budget capped at 4 model calls (all 4 used). Planning was a scripted Main Chat reply (no model call). Two independent tasks, Ask mode, concurrency 2: `cooldown` (gameplay_engineer → Claude Code 2.1.347) adds `cooldown_remaining()` to `src/taunt.py`; `taunt_tests` (qa_engineer → Codex 0.178.0, `gpt-6.2-sol`) adds `tests/test_taunt.py`. Commands are denied in task runs; edits are answered by the task contract.
+
+| Task | Provider | Outcome | Requests | Uncached in | Cache write | Cache read | Output | CLI cost |
+|---|---|---|---|---|---|---|---|---|
+| taunt_tests | Codex | proposed, 0 findings, 1 file | unavailable | 21,110 | unavailable | 77,255 | 705 (9 reasoning) | unavailable (ChatGPT plan) |
+| cooldown (attempt 1) | Claude | failed at start: no reply to `initialize`, ~2 min, no model call | 0 | 0 | 0 | 0 | 0 | none |
+| cooldown (attempt 2) | Claude | failed: empty `thinking_delta` rejected as `protocol` after its edit | not recorded | not recorded | not recorded | not recorded | not recorded | not recorded |
+| cooldown (attempt 3) | Claude | failed: same cause, now diagnosed | not recorded | not recorded | not recorded | not recorded | not recorded | not recorded |
+| cooldown (plan v2) | Claude | proposed, 0 findings, 1 file | 3 | 6 | 13,290 | 70,736 | 932 | $0.139 |
+
+Both tasks ran at the same time on separate branches. Each made a live file-change approval request that the task contract allowed. Both branches were merged into the synthetic `main` (`--no-ff`, no conflicts; Claude's through the Run view's Merge button), and Codex's tests pass against Claude's code. Failed turns record no usage (the CLI reports it only in its final result), so the Claude spend on attempts 2 and 3 is unknown; Claude's own estimate for the successful turn was $0.139.
+
+Findings: (1) Claude streams empty `thinking_delta` chunks when its reasoning is redacted or summarized; the adapter rejected empty strings and killed the turn. Fixed (empty stream chunks are skipped, non-strings still fail closed). This was the intermittent `protocol` failure of the 2026-12-15 benchmark. (2) `turn.failed` now records the exception type, the adapter file and line, and the message's type and subtype (never content). (3) One Claude start hung before answering `initialize`; it did not reproduce in isolation or with a simultaneous Codex start. Open. (4) Codex 0.178.0 moved its executable within the npm package; Void Foundry now finds both layouts.
+
 ## 2026-12-15 · Claude Code and Codex, native CLI vs Void Foundry local mode
 
 ### Method

@@ -28,6 +28,8 @@ colorama==0.4.6
     # via pytest
 distro==1.9.0
     # via langsmith
+execnet==2.1.2
+    # via pytest-xdist
 fastapi==0.168.1
     # via -r backend/requirements.in
 h11==0.16.0
@@ -102,7 +104,9 @@ packaging==26.4
     #   langsmith
     #   pytest
 pluggy==1.7.0
-    # via pytest
+    # via
+    #   pytest
+    #   pytest-xdist
 pydantic==2.14.4
     # via
     #   -r backend/requirements.in
@@ -115,6 +119,10 @@ pydantic-core==2.50.5
 pygments==2.21.0
     # via pytest
 pytest==9.2.0
+    # via
+    #   -r backend/requirements.in
+    #   pytest-xdist
+pytest-xdist==3.9.0
     # via -r backend/requirements.in
 python-dotenv==1.2.4
     # via uvicorn

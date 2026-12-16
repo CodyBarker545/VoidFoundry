@@ -8,6 +8,11 @@ from ..events import SessionEvent
 from ..worker import Worker, WorkspaceRef
 
 
+# Reasoning effort levels both Claude Code (`--effort`) and Codex (`turn/start` `effort`)
+# accept; None keeps the provider's own default.
+EFFORTS = ("low", "medium", "high", "xhigh")
+
+
 @dataclass
 class SessionContext:
     """What an adapter may use. `decide` is the only way to get an approval, and the session
@@ -19,6 +24,7 @@ class SessionContext:
     decide: Callable[[str, dict], str]
     cancel: threading.Event = field(default_factory=threading.Event)
     model: str | None = None
+    effort: str | None = None
     mode_ceiling: str | None = None
     allowed_models: tuple[str, ...] = ()
     # Trusted local mode (C20, C22): the operator's own CLI configuration, sign-ins and MCP
@@ -29,6 +35,7 @@ class SessionContext:
 class Adapter(Protocol):
     name: str
     real: bool  # real adapters spend VF_MODEL_CALL_BUDGET, one call per turn
+    efforts: tuple[str, ...]  # reasoning effort levels it can apply; () when none
 
     def start(self, ctx: SessionContext) -> Iterator[SessionEvent]: ...
     def turn(self, ctx: SessionContext, text: str) -> Iterator[SessionEvent]: ...

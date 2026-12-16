@@ -8,6 +8,7 @@ from ..events import event
 from ..local import is_push
 from ..scope import normalize
 from ..secretscan import find_secret
+from .base import EFFORTS
 from .wire import Wire, counts, identifier, model_name, relative, require, string
 
 MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits", "full": "bypassPermissions"}
@@ -23,6 +24,7 @@ IMAGES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
 class ClaudeAdapter(Wire):
     name = "claude"
+    efforts = EFFORTS
     version = "2.1.347"
 
     def __init__(self, *, resume=None, fork=False):
@@ -72,6 +74,9 @@ class ClaudeAdapter(Wire):
         argv.extend(["--settings", json.dumps(settings, separators=(",", ":"))])
         if ctx.model:
             argv.extend(["--model", model_name(ctx.model)])
+        if ctx.effort:
+            require(ctx.effort in EFFORTS)
+            argv.extend(["--effort", ctx.effort])
         if self.resume:
             argv.extend(["--resume", self.resume])
         if self.fork:
@@ -242,10 +247,16 @@ class ClaudeAdapter(Wire):
                 part = msg["event"]
                 if part["type"] == "content_block_delta":
                     delta = part["delta"]
+                    # Streamed chunks may be empty (Claude sends empty thinking deltas when its
+                    # reasoning is redacted or summarized): skip those, still require a string.
                     if delta["type"] == "text_delta":
-                        yield event("message.delta", text=string(delta["text"]))
+                        require(isinstance(delta["text"], str))
+                        if delta["text"]:
+                            yield event("message.delta", text=string(delta["text"]))
                     elif delta["type"] == "thinking_delta":
-                        yield event("reasoning.delta", text=string(delta["thinking"]))
+                        require(isinstance(delta["thinking"], str))
+                        if delta["thinking"]:
+                            yield event("reasoning.delta", text=string(delta["thinking"]))
                     else:
                         yield event("provider.other", method=string(delta["type"]))
                 elif part["type"] == "message_start":

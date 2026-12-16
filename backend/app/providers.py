@@ -165,10 +165,12 @@ class CLI:
                 ROOT / "tools/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
             )
         else:
-            default = (
-                Path(os.environ["APPDATA"])
-                / "npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe"
-            )
+            # The npm package moved its executable from vendor/<target>/codex/ (0.130) to
+            # vendor/<target>/bin/ (0.178): use whichever exists, newest layout first.
+            vendor = (Path(os.environ["APPDATA"])
+                      / "npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc")
+            candidates = [vendor / "bin/codex.exe", vendor / "codex/codex.exe"]
+            default = next((c for c in candidates if c.is_file()), candidates[0])
             self.exe = Path(os.environ.get("VF_CODEX_EXE", default))
         if not self.exe.is_absolute() or self.exe.suffix.lower() != ".exe":
             raise ValueError("expected native executable")

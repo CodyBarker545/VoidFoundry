@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import select
@@ -32,6 +33,7 @@ from backend.app.policy import WORKSPACES
 from backend.app.sessions import PLATFORM, SessionError, SessionManager
 from backend.app.worker import WorkspaceRef
 
+from backend.tests.conftest import schema_copy
 from backend.tests.dirworker import DirWorker
 from backend.tests.test_adapters import Replay
 from backend.tests.test_execution import commit, snapshot
@@ -45,7 +47,7 @@ def run_git(args, cwd):
 
 
 @pytest.fixture
-def lo(tmp_path, monkeypatch):
+def lo(tmp_path, monkeypatch, schema_template):
     assert tmp_path.is_relative_to(WORKSPACES), "set TEMP and TMP to VoidFoundryWorkspaces (docs/TESTING.md)"
     monkeypatch.setattr(projects, "WORKSPACES", tmp_path / "reserved")
     monkeypatch.setattr(lm, "WORKTREES", tmp_path / "worktrees")  # inside the test folder, for path checks
@@ -57,8 +59,7 @@ def lo(tmp_path, monkeypatch):
     (repo / "src/taunt.py").write_text("def taunt(unit):\n    return unit\n")
     git(["init", "-q", "--template=", "-b", "main"], cwd=repo)
     commit(repo)
-    engine = db.database(tmp_path / "lo.db")
-    db.Base.metadata.create_all(engine)
+    engine = schema_copy(schema_template, tmp_path / "lo.db")
     pid = str(uuid.uuid4())
     with Session(engine) as s, s.begin():
         s.add(db.Project(id=pid, name="Synthetic", path=str(repo), is_default=True))
