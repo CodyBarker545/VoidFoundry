@@ -305,7 +305,8 @@ class WslWorker:
 
     def agent_write(self, ref, rel, text):
         # Mock adapter only: the equivalent of an agent's own edit tool, run as the project user.
-        args = [f"{BIN}/vf-run", ref.session_id, "--", f"{BIN}/vf-mock-write", rel]
+        op = "delete" if text is None else "write"
+        args = [f"{BIN}/vf-run", ref.session_id, "--", f"{BIN}/vf-mock-write", op, rel]
         self._run(ref.user, args, cwd=ref.path, stdin=None if text is None else text.encode("utf-8"))
 
     def spawn(self, ref, argv):

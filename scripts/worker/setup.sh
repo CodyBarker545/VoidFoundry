@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export DEBIAN_FRONTEND=noninteractive PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 apt-get update -q
+apt-get upgrade -y -q
 apt-get install -y -q --no-install-recommends git nftables ca-certificates procps util-linux coreutils
 # Platform files: root-owned, not writable by anyone else. Strip CR in case of a CRLF checkout.
 install -d -m 755 /opt/vf /opt/vf/bin /opt/vf/lib /opt/vf/share

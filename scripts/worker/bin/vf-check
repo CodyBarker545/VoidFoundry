@@ -10,7 +10,10 @@ interop_disabled() {
   done
   ! command -v cmd.exe && ! command -v powershell.exe
 }
-egress_denied() { ! runuser -u nobody -- timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'; }
+egress_denied() {
+  ! runuser -u nobody -- timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' \
+    && ! runuser -u nobody -- timeout 5 getent ahosts example.com
+}
 hardlinks_protected() { [ "$(sysctl -n fs.protected_hardlinks)" = 1 ] && [ "$(sysctl -n fs.protected_symlinks)" = 1 ]; }
 platform_files_root_owned() {
   [ -z "$(find /opt/vf /var/lib/vf/gate /etc/wsl.conf \( ! -user root -o -perm /022 \) -print -quit)" ]

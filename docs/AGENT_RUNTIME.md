@@ -1,52 +1,72 @@
 # Agent runtime and workbench
 
-Design for how Void Foundry runs coding agents. It covers interactive sessions in the general UI (the **workbench**, Milestone C.5) and approved plan tasks run headlessly (Milestone C). Both use one runtime. Security rules in [SECURITY.md](SECURITY.md) take precedence. Status lives in [MILESTONE.md](MILESTONE.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md).
+Design for how Void Foundry runs coding agents. It covers interactive sessions in the general UI (the **workbench**, Milestone C.5) and approved plan tasks run as parallel subagents (Milestone C). Both use one runtime. Security rules in [SECURITY.md](SECURITY.md) take precedence. Status lives in [MILESTONE.md](MILESTONE.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
-Adopted 2026-12-15. It replaces the earlier tool-less design, where the CLI had no tools, received bounded file content in the prompt and answered with a `vf-edits` JSON block. That path (`execution.build_prompt`, `parse_output`, `apply_edits`) is kept as legacy **restricted mode**: a fallback and test fixture that is not extended. See [DECISIONS.md](DECISIONS.md).
+Adopted 2026-12-15 and revised the same day. The operator's projects are personal, so the default is **trusted local mode**: agents run directly on Windows in Git worktrees, one branch per agent, and Git is the safety net. The isolated WSL2 worker (§3) is kept as an optional mode, not a requirement. The earlier tool-less path (`execution.build_prompt`, `parse_output`, `apply_edits`) remains as legacy **restricted mode**: a fallback and test fixture that is not extended. See [DECISIONS.md](DECISIONS.md).
 
 ## 1. Principles
 
-1. **Agents work like Claude Code and Codex do.** They have a real tool loop: they read files, search, edit, run commands and tests, look at the results and try again. A single-shot generator that never sees its own test output is not the target.
-2. **The boundary is the worker, not the prompt.** The agent may do anything *inside* a disposable, isolated worker. It cannot reach the real project, other projects, the platform, the Windows host or the open network.
-3. **The platform owns the exit.** Nothing leaves the worker except a diff that the platform computes, re-checks and stores as a hashed patch. Applying a patch to a real tree is a separate human decision (Milestone D, then G).
-4. **One runtime, two drivers.** The workbench (a person drives the session) and the task runner (an approved task contract drives it) share workers, adapters, events, approvals and the exit gate.
-5. **Model output never grants authority.** Permission modes, tool grants, network access, write scope and approvals come from operator policy and the human in the UI. An agent can *ask*: for example, Claude's request to leave plan mode or Codex's approval requests are shown to the human, never auto-accepted.
+1. **Agents work like Claude Code and Codex do.** They have a real tool loop: they read files, search, edit, run commands and tests, look at the results and try again.
+2. **Every agent gets its own branch.** Each session or task works in its own Git worktree on its own branch (`vf/<session-or-task-id>`), created from a committed base. Parallel agents never share a checkout, and every change is visible, reviewable and disposable as a branch.
+3. **Nothing reaches your main branch without you.** Void Foundry shows the diff, runs checks and reviews, and you merge. No automatic merge, push or force-push.
+4. **One runtime, two drivers.** The workbench (a person drives the session) and the task runner (an approved plan drives many sessions in parallel) share adapters, events, approvals and the review gate.
+5. **Model output never grants authority.** Permission modes, tool grants and approvals come from operator settings and the human in the UI. An agent can *ask*; Void Foundry shows the request and never auto-accepts it.
+6. **Isolation is a dial, not a wall.** Trusted local mode protects against mistakes on your main branch and agents clobbering each other. The isolated mode (§3) adds protection against damage outside the repository and data leaving the machine, for code or content you don't trust. Projects choose per catalog entry.
 
-## 2. Architecture
+## 2. Architecture and execution modes
 
 ```mermaid
 flowchart LR
-  subgraph Host[Windows host - Void Foundry]
-    UI[React workbench<br/>and Main Chat] <-->|HTTP + NDJSON/WebSocket| API[FastAPI]
-    API --> SM[Session manager]
-    SM --> AD1[Claude adapter<br/>stream-json control protocol]
-    SM --> AD2[Codex adapter<br/>app-server JSON-RPC]
-    SM --> EV[(Event log, approvals,<br/>attachments, patches)]
-    SM --> EG[Exit gate<br/>diff, scope, secrets, hash]
-    PX[Egress proxy<br/>allowlist]
-  end
-  subgraph W[Worker - WSL2 distro vf-worker<br/>no Windows drives, no interop]
-    CLI1[claude CLI<br/>native sandbox on]
-    CLI2[codex app-server<br/>workspace-write sandbox]
-    WS[Disposable workspace<br/>clone at base revision]
-    CLI1 --> WS
-    CLI2 --> WS
-  end
-  AD1 <-->|stdio via wsl.exe| CLI1
-  AD2 <-->|stdio via wsl.exe| CLI2
-  WS -->|git bundle in / diff out over stdio| EG
-  W -->|all egress| PX
+  UI[React workbench<br/>and Main Chat] <-->|HTTP + NDJSON/WebSocket| API[FastAPI]
+  API --> SM[Session manager]
+  SM --> AD1[Claude adapter<br/>stream-json control protocol]
+  SM --> AD2[Codex adapter<br/>app-server JSON-RPC]
+  SM --> EV[(Event log, approvals,<br/>attachments, results)]
+  SM --> RG[Review gate<br/>diff, checks, hash]
+  AD1 <-->|stdio| CLI1[claude CLI]
+  AD2 <-->|stdio| CLI2[codex app-server]
+  CLI1 --> WT[Git worktree<br/>branch vf/id]
+  CLI2 --> WT
+  WT --> RG
+  RG --> You[You review and merge]
 ```
 
 | Component | Responsibility |
 |---|---|
-| Session manager | Creates, resumes, forks, interrupts and ends sessions. Allocates a workspace and a lease. Applies the operator policy ceiling. Persists events. Enforces budgets. |
-| Provider adapters | Translate between the normalized event model (§5) and each CLI's protocol. One adapter per provider; mock adapter for tests. |
-| Worker | Linux environment where the CLIs and every command they start run. Holds the workspace. |
-| Exit gate | Computes the diff against the base revision, re-checks every path, scans for secrets, enforces size and count limits, stores the patch with its SHA-256. Generalizes today's `execution.collect`. |
-| Egress proxy | The worker's only route out. Allows provider endpoints always, package registries only when the session or task enables them, and nothing else. |
+| Session manager | Creates, resumes, forks, interrupts and ends sessions. Allocates a workspace (worktree) and a write-scope lease. Applies the project's permission ceiling. Persists events. Enforces budgets. |
+| Provider adapters | Translate between the normalized event model (§5) and each CLI's protocol. One adapter per provider; ACP for others; mock adapter for tests. |
+| Launcher | Starts the CLI for a session: on Windows in the worktree (local mode) or through `wsl.exe` in the worker (isolated mode). Same adapters either way. |
+| Review gate | Computes the branch diff against its base, checks paths against write scope and protected files, scans for secrets, enforces size limits, hashes the result. In local mode findings are warnings and blocks shown before merge; in isolated mode it is the only way out (the exit gate). Generalizes today's `exitgate.py` and `execution.collect`. |
+
+### Execution modes
+
+| | **Trusted local (default)** | **Isolated (optional)** |
+|---|---|---|
+| Where agents run | Windows, your installed `claude` and `codex` | WSL2 distribution `vf-worker` (§3) |
+| Workspace | `git worktree` of the real repository under `VoidFoundryWorkspaces/worktrees/<project>/<id>`, branch `vf/<id>` from the chosen base commit | Bundle clone inside the worker |
+| CLI configuration | Your own settings, sign-ins and MCP servers (Blender, Godot), plus the project's `CLAUDE.md` and `AGENTS.md` | Platform-written settings only |
+| OS sandbox | Codex `workspace-write` (native Windows sandbox) rooted at the worktree; Claude Code has no OS sandbox on native Windows, so its commands follow permission prompts and allow-lists | Both CLI sandboxes inside the worker |
+| Network | Normal | Allowlist proxy |
+| Assets | Copy or link into the worktree (§13) | Read-only overlay (§13) |
+| Result | The branch plus its diff; you merge | A patch through the exit gate |
+| Protects against | Bad changes on your main branch, parallel agents overwriting each other, losing track of what changed | Also damage outside the repo, secrets or code leaving the machine |
+| Does not protect | Files outside the repository, git-ignored assets in link mode, uncommitted work in other checkouts, pushes you allow | Kernel-level escapes |
+
+The project catalog chooses the mode (`execution.mode: local | isolated`, default `local`).
+
+### Local mode safeguards
+
+These are cheap and checked by the platform; they turn most accidents into "delete the branch".
+
+1. **Committed base.** A session starts from a commit. If your main checkout has uncommitted changes, Void Foundry warns that the agent will not see them.
+2. **Own worktree per agent.** Never the main checkout. Worktrees live outside the repository folder and are removed when the session is discarded or merged.
+3. **No pushing.** Agents may commit to their own branch but not push: `git push` is denied in Claude Code permission rules and needs approval in Codex. Branches stay local until you push.
+4. **Backups for things Git does not cover.** For projects whose assets are git-ignored, the Projects page asks you to confirm an asset backup (for example a scheduled copy to another drive) before link mode is allowed (§13). A configured remote is recommended and shown as a warning if missing.
+5. **No full-access modes by default.** Claude `bypassPermissions` and Codex `danger-full-access` are available only if the project catalog sets `allow_full_access: true`, and the UI marks such sessions.
 
 ## 3. Worker isolation
+
+**Optional isolated mode.** Not required for personal projects; trusted local mode (§2) is the default. The setup scripts exist (`scripts/worker/`) but nothing is installed until a project chooses `execution.mode: isolated`. Use it for code or content you don't trust, or when nothing may leave the machine except provider traffic.
 
 Claude Code's built-in sandbox does not run on native Windows; it runs on macOS, Linux and WSL2. Codex has a native Windows sandbox. To give both providers the same, testable boundary, the default worker is a **dedicated WSL2 distribution** (`vf-worker`) owned by Void Foundry.
 
@@ -59,7 +79,7 @@ Required configuration (verified by tests in Milestone C):
 | Users | CLIs run as an unprivileged user per project, `vf_<first 12 hex of sha256(project id)>`, so one project's agent cannot read another's workspaces or session store. Setup, helpers (`/opt/vf/bin`) and network rules are root-owned and not writable by project users. |
 | Workspace transfer | In: the platform creates a `git bundle` at the bound base revision and streams it in over stdio. Out: the platform computes the diff in the worker against a root-owned gate Git directory (the agent's own `.git` is never consulted) and streams it back. No shared folder. |
 | Workspaces | One directory per session or task attempt under `/work/<project user>/<session-id>`, deleted when the session ends or is discarded. |
-| Network | Default-deny egress except to the platform proxy. The proxy allowlist is operator-owned. Provider endpoints are always allowed; package registries per task or session; operator-registered local model servers (§12) through the proxy; arbitrary hosts never. |
+| Network | Default-deny egress except to the platform proxy. The proxy allowlist is operator-owned. Provider endpoints are always allowed; package registries per task or session; operator-registered local model servers (§12) through the proxy; arbitrary hosts never.  Loopback is matched by address (127.0.0.0/8, ::1), because WSL's DNS tunneling resolver also sits on `lo` and forwards to Windows. |
 | CLI sandbox | Enabled as defence in depth: Claude Code sandbox with `failIfUnavailable`, Codex `workspace-write`. Never `bypassPermissions` or `danger-full-access`. |
 | CLI configuration | Platform-written settings only. Project `.claude/settings*.json`, `.codex/config.toml`, project hooks and project `.mcp.json` are not loaded as configuration (they stay data). `CLAUDE.md` and `AGENTS.md` are loaded as instructions, which is intended. |
 | Resources | CPU, memory and disk limits per worker; wall-clock limit per session and per task. |
@@ -77,20 +97,22 @@ Windows-only toolchains (for example a Windows-only build or export step) cannot
 
 ### Claude Code
 
-* Launch: `wsl.exe -d vf-worker -u vfagent --cd <workspace> -- claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` plus platform flags (model, permission mode, strict MCP config, platform settings source).
+* Launch (local mode): `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` started on Windows with the worktree as its working directory, under the existing job-object process control, using your normal settings and MCP servers.
+* Launch (isolated mode): `wsl.exe -d vf-worker -u vfagent --cd <workspace> -- claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages` plus platform flags (model, permission mode, strict MCP config, platform settings source).
 * Protocol: the Agent SDK wire protocol. User messages, including image content blocks, go in on stdin as NDJSON. Control requests handle interrupt, permission-mode change, model change and tool permission prompts (`can_use_tool`). Prefer the official `claude-agent-sdk` Python package if it can launch through the worker launcher; otherwise implement the protocol in `adapters/claude.py` against recorded, sanitized fixtures.
 * Streaming input keeps one CLI process per live session, so the user can send follow-ups, attach images, interrupt and steer without restarting.
-* Sessions persist in the worker (`vfagent` home, per project). Resume and fork use the session ID. This replaces `--no-session-persistence` for workbench and task sessions; the tool-less planning chat keeps it.
+* Sessions persist in the CLI's own session store: your normal one in local mode (so you can also resume a session from the terminal), the per-project worker home in isolated mode. Resume and fork use the session ID. This replaces `--no-session-persistence` for workbench and task sessions; the tool-less planning chat keeps it.
 
 ### Codex
 
-* Launch: `wsl.exe -d vf-worker -u vfagent --cd <workspace> -- codex app-server` (stdio JSONL, JSON-RPC 2.0 without the `jsonrpc` header).
+* Launch (local mode): `codex app-server` on Windows with the worktree as working directory and `workspace-write` sandbox rooted there, using your normal configuration and MCP servers.
+* Launch (isolated mode): `wsl.exe -d vf-worker -u vfagent --cd <workspace> -- codex app-server` (stdio JSONL, JSON-RPC 2.0 without the `jsonrpc` header).
 * Protocol: thread and turn requests, streamed notifications, and server-to-client approval requests for command execution and file changes. Generate the schema for the pinned version (`codex app-server generate-json-schema`) and test the adapter against it and against recorded fixtures.
 * This replaces `codex exec --json`, whose real-call protocol failure is still undiagnosed ([PROVIDER_INTEGRATION.md](PROVIDER_INTEGRATION.md)).
 
 ### Other agents through ACP
 
-Any further agent (for example Gemini CLI, OpenCode, Goose, Qwen Code, OpenHands) is added through one generic adapter for the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), an open JSON-RPC protocol between clients and coding agents. Many agents speak it natively, and adapters exist for Claude Code and Codex. Void Foundry is the ACP client; the agent runs in the worker exactly like the CLIs above.
+Any further agent (for example Gemini CLI, OpenCode, Goose, Qwen Code, OpenHands) is added through one generic adapter for the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP), an open JSON-RPC protocol between clients and coding agents. Many agents speak it natively, and adapters exist for Claude Code and Codex. Void Foundry is the ACP client; the agent runs in its worktree (or the worker) exactly like the CLIs above.
 
 * `adapters/acp.py` maps ACP sessions, prompts (text and images), streamed updates, tool calls, file edits, plans, permission requests and cancellation onto the normalized events (§5).
 * The direct Claude Code and Codex adapters stay, because they expose features ACP may not (Claude control requests, Codex `app-server` threads). If ACP later covers what the workbench needs, they can be retired in favour of it; F measures this.
@@ -98,7 +120,7 @@ Any further agent (for example Gemini CLI, OpenCode, Goose, Qwen Code, OpenHands
 
 ### Common rules
 
-* CLI versions are pinned inside the worker. Upgrading is an operator step followed by the adapter fixture tests and one approved smoke.
+* The CLI version is recorded on every session. In local mode you update your CLIs as usual and Void Foundry warns when a version has not passed the adapter fixture tests; in isolated mode versions are pinned inside the worker.
 * Unknown events are kept as `provider.other` (bounded, sanitized) and never interpreted as approvals or permissions.
 * A missing terminal event, malformed frame or nonzero exit ends the turn as an error and fails closed.
 * `VF_MODEL_CALL_BUDGET` counts turns for real providers. Each session and task also has turn, time and tool-call caps.
@@ -130,13 +152,14 @@ The operator sets a **ceiling** per project. The human chooses a **mode** per se
 |---|---|---|---|
 | Plan | Read and search only. Produces a plan. | `plan` | read-only sandbox, approvals on request |
 | Ask | Every edit and command asks the human. | `default` + permission prompts | `workspace-write`, approval `untrusted` |
-| Auto in sandbox | Edits and commands inside the workspace run without asking. Network beyond the allowlist, out-of-scope writes and mode changes still ask. | `acceptEdits` + sandboxed Bash auto-allow | `workspace-write`, approval `on-request` |
+| Auto | Edits inside the worktree run without asking; commands on the project's allow-list run without asking (local mode) or everything inside the sandbox runs (isolated mode); pushes, mode changes and out-of-scope writes still ask | `acceptEdits` + allow-listed commands (local) or sandboxed Bash (isolated) | `workspace-write`, approval `on-request` |
+| Full access (opt-in) | Nothing asks | `bypassPermissions` | `danger-full-access` |
 
-Never offered: Claude `bypassPermissions`, Codex `danger-full-access` or approval `never` combined with full access.
+Full access exists only in local mode and only for projects whose catalog sets `allow_full_access: true`; the UI marks those sessions. Isolated mode never offers it.
 
 Approval requests appear inline in the session with Allow once, Allow for this session (same command prefix or path pattern) and Deny. Decisions are stored with `decided_by`. In task runs there is no human in the loop, so the task contract's policy answers every request, and anything it does not cover is denied and recorded.
 
-Write scope: inside the worker the agent can write anywhere in its workspace. `file.changed` events are checked against the task's write scope and protected path classes as they happen, so the UI and the agent see violations early. The exit gate is the enforcement point: a patch with an out-of-scope or protected change is rejected as a whole, and the session is told why.
+Write scope: the agent can write anywhere in its worktree or workspace. `file.changed` events are checked against the task's write scope and protected path classes as they happen, so the UI and the agent see violations early. The review gate reports the final result: in local mode out-of-scope or protected changes block the merge button until you confirm them; in isolated mode the patch is rejected as a whole. Either way the session is told why.
 
 ## 7. Workbench feature parity
 
@@ -144,7 +167,7 @@ The workbench is a general UI for any project (games and ordinary software). Tar
 
 | Feature | How Void Foundry provides it | Milestone |
 |---|---|---|
-| Real agent loop (read, edit, run, test, iterate) | Provider CLI with its own tools in the worker | C |
+| Real agent loop (read, edit, run, test, iterate) | Provider CLI with its own tools in the worktree (or worker) | C |
 | Streaming text and reasoning | `message.delta`, `reasoning.delta` | C.5 |
 | Tool timeline: commands with output, file reads, searches, edits with inline diffs | `tool.*`, `file.changed` | C.5 |
 | Paste, drag-and-drop or attach images (screenshots, mockups, diagrams) | Attachment upload, validation, image content to provider (§9) | C.5 |
@@ -159,16 +182,16 @@ The workbench is a general UI for any project (games and ordinary software). Tar
 | Context meter and compaction (`/compact`) | `context.usage`; provider compaction | C.5 |
 | Slash commands | Platform commands (`/help`, `/model`, `/mode`, `/compact`, `/clear`, `/review`, `/diff`, `/cost`) plus approved project commands and skills as data | C.5 |
 | Project memory (`CLAUDE.md`, `AGENTS.md`) | Loaded by the CLI from the workspace | C |
-| Diff view of all session changes, accept or discard | Exit gate patch, then Changes page | C.5, D |
+| Diff view of all session changes, merge or discard | Branch diff through the review gate, then Changes page | C.5, D |
 | Code review of a diff | `/review` runs a read-only review session; D adds independent review | C.5, D |
-| Terminal panel (user-run commands in the workspace) | Operator-allowed commands executed in the worker by the platform | C.5 |
+| Terminal panel (user-run commands in the workspace) | Commands run by the platform in the session's worktree | C.5 |
 | Parallel sessions | One workspace per session; concurrency from policy | C.5 |
 | Done and needs-approval notifications | Browser notifications | C.5 |
-| Web search and fetch | Off by default; per-session toggle through the proxy; content marked untrusted | C.5 |
-| Subagents (Claude) | Allowed inside the same worker and policy; shown nested in the timeline | C.5 |
-| MCP servers | Platform-launched, granted per tool | E |
-| Hooks | Operator-owned only; project hooks are data | E |
-| Commit message, branch, PR | Agent may draft; commits, merges and pushes are human actions after D/G | D, G |
+| Web search and fetch | Per-session toggle (through the proxy in isolated mode); content marked untrusted | C.5 |
+| Subagents (Claude) | Allowed inside the same session and policy; shown nested in the timeline | C.5 |
+| MCP servers | Local mode: your own MCP configuration (Blender, Godot) works as on the desktop, calls shown in the timeline. Isolated mode: platform-launched, granted per tool | C (local), E (isolated) |
+| Hooks | Local mode: your own hooks. Isolated mode: operator-owned only | C, E |
+| Commit, merge, PR | Agent may commit to its own branch and draft messages; merging and pushing are your actions (Void Foundry can merge on your click) | C, D |
 | Usage and cost display | `usage` per turn and session; analytics in F | C.5, F |
 
 ## 8. Budgets and token efficiency
@@ -185,40 +208,119 @@ Agent loops use more tokens than single calls. Controls: per-session and per-tas
 
 ## 10. Exit and hand-off
 
-A session or task ends with one of: **Discard** (workspace deleted), **Keep working** (workspace kept, lease held, time limit applies) or **Propose changes**. Propose runs the exit gate and creates a patch with manifest and hash, which goes to the Changes page and, from Milestone D, to validation, review and human change approval. The agent may draft a commit message; it never commits, merges or pushes in a real repository.
+Code and text come back as the session's branch (local mode) or a patch (isolated mode); binary assets (models, textures, audio) leave through the asset exit (§13). A session or task ends with one of: **Discard** (worktree and branch deleted), **Keep working** (worktree kept, lease held) or **Propose changes**. Propose commits any remaining changes to the session branch, runs the review gate and shows the result on the Changes page; from Milestone D it also gets independent validation and review. You then **merge** (Void Foundry runs `git merge --no-ff` into the target branch on your click, or you merge yourself) or discard. In isolated mode Propose produces a patch through the exit gate instead, applied the same way. Agents never push.
 
 ## 11. Verification
 
 * Adapters: fixture tests for every event type, approval round-trips, interrupt, malformed and truncated streams, unknown events.
-* Worker: escape tests (no Windows drives, no interop, no egress except the proxy, no access to another project's workspace or session store), process cleanup on cancel and crash, orphan cleanup.
-* Exit gate: the C adversarial cases (traversal, protected names, hardlinks, symlinks, oversize, secrets, out-of-scope writes, binary files).
+* Local mode: worktree creation and cleanup, branch naming, base-commit checks, push denial, parallel sessions in separate worktrees, process cleanup on cancel and crash, orphan worktree cleanup.
+* Isolated mode (when used): worker escape tests (no Windows drives, no interop, no egress except the proxy, no access to another project's workspace or session store).
+* Review and exit gate: the C adversarial cases (traversal, protected names, hardlinks, symlinks, oversize, secrets, out-of-scope writes, binary files).
 * End to end: mock adapter on a synthetic repository; real provider runs only with operator approval and a call budget.
 
 ## 12. Adding agents and local models
 
-The worker boundary does not depend on the agent, so more agents add capability without adding trust. Each agent is still another program to install, sign in, pin and re-test, so the default stays one agent plus an independent reviewer; extra agents earn a place through F's measurements.
+Every agent runs the same way: in its own worktree and branch (local mode) or inside the worker (isolated mode), with the same events, approvals and review gate. Adding agents adds capability without changing how changes reach your main branch. Each agent is still another program to install, sign in, pin and re-test, so the default stays one agent plus an independent reviewer; extra agents earn a place through F's measurements.
 
 ### Agent registry
 
-Agents are operator-owned entries in a worker agent registry (`backend/worker_agents.json`), never profile fields or model output:
+Agents are operator-owned entries in an agent registry (`backend/worker_agents.json`), never profile fields or model output:
 
 | Field | Meaning |
 |---|---|
 | `id`, `name` | Stable ID and display name |
 | `adapter` | `claude`, `codex` or `acp` |
-| `command` | Fixed command and arguments inside the worker, version-pinned (package name, version and hash) |
+| `command` | Fixed command and arguments: the Windows executable in local mode, the pinned package inside the worker in isolated mode |
 | `models` | Allowed models; for local models the registered model server and model names |
-| `sandbox` | Whether the agent has its own sandbox. Agents without one still run only inside the worker, and their commands are confined by worker users and the egress rules |
+| `sandbox` | Whether the agent has its own OS sandbox. In local mode, agents without one rely on permission prompts and their branch; projects can require isolated mode for them |
 | `features` | Capabilities the adapter verified (images, interrupt, plan mode, approvals, reasoning, todo list, sessions) so the UI shows only what works |
-| `egress` | Provider endpoints or local model server IDs it may reach |
+| `egress` | Isolated mode: provider endpoints or local model server IDs it may reach |
 | `enabled` | Operator switch; new entries start disabled |
 
-Adding an agent: install the pinned version in the worker, sign it in if it needs a cloud account, add the registry entry disabled, run the adapter fixture tests and the worker escape tests with it, make one operator-approved smoke, then enable it. Removing it is disabling the entry and uninstalling it from the worker.
+Adding an agent: install it (on Windows for local mode, pinned in the worker for isolated mode), sign it in, add the registry entry disabled, run the adapter fixture tests, make one operator-approved smoke, then enable it. Removing it is disabling the entry and uninstalling it from the worker.
 
 ### Local models
 
 * **Model server.** Ollama, LM Studio, vLLM or any OpenAI-compatible server runs on the Windows host (where the GPU and its drivers are) or inside WSL2 with GPU support. It listens on loopback only.
-* **Reaching it.** The worker never talks to the host directly. The platform egress proxy forwards requests for a registered local model server to its loopback address. Each server is an operator-registered endpoint with an ID, URL and allowed model names.
-* **Agents.** Agents that can point at a local OpenAI-compatible server run in the same worker, with the same boundary, permission modes, events and exit gate.
+* **Reaching it.** In local mode agents use the loopback address directly. In isolated mode the worker never talks to the host directly: The platform egress proxy forwards requests for a registered local model server to its loopback address. Each server is an operator-registered endpoint with an ID, URL and allowed model names.
+* **Agents.** Agents that can point at a local OpenAI-compatible server run the same way as other agents, with the same permission modes, events and review gate.
 * **Privacy.** A session or task that uses only local models sends no project content to a cloud provider. Projects can be restricted to local-only agents in the catalog (`permissions.providers`), which is useful for sensitive or managed projects.
 * **Quality.** Local models are usually weaker over long agent loops. D's independent validation applies unchanged, and F reports cost and verified-task rate per agent and model before a local agent becomes a default for any task type.
+
+## 13. Assets: in and out of the worker
+
+Patches suit code and text. Models, textures, animations and audio are binary, often large, often git-ignored or in Git LFS, and are judged by looking at them. They get their own path.
+
+### Local mode
+
+A Git worktree contains only tracked files, so git-ignored assets are missing unless provided. Each project chooses `assets.mode`:
+
+| Mode | What the agent sees | Where its outputs go | Undo |
+|---|---|---|---|
+| `copy` (default) | A snapshot copy of the approved asset folders in the worktree (cached per project; LFS files materialized) | `vf-out/assets/` with a manifest, then preview, approval and placement as in "Out" below | Discard the worktree |
+| `link` | A directory link to your live asset folders | Straight into your real asset folders (Blender MCP and Meshy outputs land there directly) | Only your backups; requires the backup confirmation in §2 |
+| `none` | Tracked files only | `vf-out/assets/` | Discard the worktree |
+
+Assets tracked in Git or Git LFS travel with the branch like code and are reviewed in the diff, with previews for model and image files.
+
+The sections below describe isolated mode in full; in local `copy` mode, "In" is the snapshot copy and "Out" is identical.
+
+### In
+
+* The worker's Git bundle contains only committed, tracked files. Uncommitted work and git-ignored assets are **not** included.
+* Assets a task needs are provided as a **read-only asset overlay**: the platform copies the operator-approved asset folders (or the files a task's read set names) into the workspace, records their hashes and marks them read-only. Large overlays are cached per project and revision in the worker so they are not copied every time.
+* Git LFS files are materialized into the overlay by the platform; the agent never needs LFS credentials.
+
+### Out (asset exit)
+
+1. Agents write new or changed assets only under a declared output folder in the workspace (default `vf-out/assets/`, configurable per project), with the intended project destination in a small manifest (`vf-out/assets.json`: path, destination, source, tool used, prompt or script).
+2. Changed files inside the read-only overlay are rejected. Assets written anywhere else are reported and ignored.
+3. The platform copies the output folder out of the worker, checks each file (type by content against an allowlist such as `.glb`, `.gltf`, `.fbx`, `.obj`, `.blend`, `.png`, `.jpg`, `.ktx2`, `.wav`, `.ogg`; size caps; no executables or scripts disguised as assets), records SHA-256, size and provenance (session, agent, tool, Meshy job ID or Blender script hash), and stores it in platform storage.
+4. The Assets page and the session show each asset with a preview (Three.js for models, animation playback, image and audio previews) next to the source that produced it (Blender script, Meshy prompt).
+5. The human approves or rejects each asset. Approval binds to the hash.
+6. Approved assets are written into the project by the platform in the project's storage mode: committed files, Git LFS, or the git-ignored asset folder. The project's asset registry (for example the Pawns registry) is updated by its adapter. The human commits as usual. This uses the same apply, backup and rollback rules as patches (D), and the same activation rules for managed projects (G).
+
+Engine import files that the engine generates (for example Godot `.import` metadata) are produced by running the engine's import headlessly in the worker after the asset is placed, and come back as part of the normal patch.
+
+## 14. Tools: MCP, Blender, Godot, Meshy
+
+The operator's current desktop setup is Codex with a Blender MCP, a Godot MCP in both clients, and the Meshy API.
+
+**Local mode (default).** Agents use that setup as it is: the CLIs load your own MCP configuration, so Codex's Blender MCP talks to your desktop Blender and both clients use the Godot MCP. Void Foundry adds what the desktop lacks: tool calls in the timeline, asset previews and approval (§13), and a record of Meshy jobs and their cost when Meshy calls go through a Void Foundry tool. To give Claude Code the Blender MCP as well, add it to Claude Code's MCP configuration. Your Meshy key stays where you keep it today; keep it out of repositories.
+
+**Isolated mode.** The same tools run under platform control (Milestone E):
+
+| Tool | Where it runs | How the agent uses it | Controls |
+|---|---|---|---|
+| Godot (.NET build) | Linux build inside the worker, headless | Godot MCP server inside the worker, platform-launched; fixed CLI commands for import, build, tests and export | Version pinned; write tools only for roles and paths in scope |
+| Blender | Linux build inside the worker, background mode | Fixed Blender Python scripts, and a Blender MCP server where it works against a platform-started Blender instance in the worker. If a chosen Blender MCP needs a desktop Blender, use the Windows worker (OD11) instead | Scripts and MCP tools allowlisted; outputs only through the asset exit |
+| Meshy (paid API) | Meshy's cloud | A platform-owned MCP tool (`meshy.generate`, `meshy.status`) in the worker that calls Meshy through the egress proxy | The API key stays on the host: the proxy adds it only to granted requests to Meshy's API. Off by default, per-use approval showing the expected cost, per-project budget, results through the asset exit |
+| Other MCP servers | Inside the worker | Platform-launched, vendored and hashed, via the CLI's strict MCP configuration | Granted per tool; project `.mcp.json` is data |
+
+In isolated mode both Claude Code and Codex get the same tools in the worker, so any agent can do Blender, Godot or Meshy work.
+
+## 15. Subagents and parallel work
+
+The aim is faster and better output: several agents working at once, and agents checking each other. Two levels:
+
+**Inside one session (provider subagents).** Claude Code's subagents and Codex's equivalents may run inside a session. They share the session's worktree, permission mode and budget, and appear nested in the timeline.
+
+**Across sessions (Void Foundry subagents).** This is the main lever:
+
+1. You describe the work in Main Chat. The tool-less orchestrator turns it into a plan: tasks, roles (the specialist profiles, such as gameplay, VFX, UI, QA), dependencies and write scopes.
+2. You approve the plan (one action can approve the plan, all its tasks and the run together).
+3. The executor starts every task whose dependencies are met **in parallel**, each in its own worktree, branch and session, with the provider chosen per task (for example Claude Code for gameplay code, Codex for Blender scripting). Write-scope leases stop two tasks editing the same files.
+4. Each finished task goes through the review gate and D's independent validation. Downstream tasks branch from their upstream task's branch.
+5. Results arrive as branches (and assets) for your approval. You merge task by task, or Void Foundry assembles an integration branch that merges the run's branches in dependency order for you to review and merge once.
+
+Patterns that improve quality, all optional per task or project:
+
+| Pattern | What it does | Default |
+|---|---|---|
+| Cross-provider review | A Codex session reviews Claude's branch, or the reverse, in Plan mode | On for protected paths and large patches |
+| Best of two | The same task runs on Claude Code and Codex in parallel; D validates both; the reviewer or you pick one | Off; opt-in for hard tasks |
+| Planner then implementer | A Plan-mode session writes a short plan the implementer follows | On for tasks over a size threshold |
+| Test author separate from implementer | QA role writes tests in a separate task first | Opt-in |
+| Specialist instructions | Role profiles give each subagent focused instructions and context | On |
+
+Limits: parallelism is capped per project (`execution.concurrency`) and, in practice, by each provider plan's rate limits. Every pattern is measured in F (verified tasks per hour, tokens per verified task, review findings caught) so the defaults follow evidence.

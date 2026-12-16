@@ -34,7 +34,7 @@ Automated verification passed 33 backend and 2 frontend tests. Migration check a
 
 ## Planned protocols for agent sessions (Milestone C)
 
-Adopted 2026-12-15 ([AGENT_RUNTIME.md §4](AGENT_RUNTIME.md#4-provider-adapters)). Both CLIs will be installed at pinned versions inside the `vf-worker` WSL2 distribution and signed in there by the operator.
+Adopted 2026-12-15 ([AGENT_RUNTIME.md §4](AGENT_RUNTIME.md#4-provider-adapters)). In trusted local mode (default) the adapters drive your installed Windows CLIs with your own sign-ins, settings and MCP servers, one process per session with the session's worktree as working directory. In the optional isolated mode, pinned copies inside `vf-worker` are used, signed in there by the operator.
 
 - **Claude Code**: `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`, using the Agent SDK control protocol for interrupt, permission prompts and mode or model changes. Streaming input is how images are attached. Since June 15, 2026, Agent SDK and `claude -p` usage on subscription plans draws from a separate monthly Agent SDK credit. Native sandbox enabled with `failIfUnavailable`.
 - **Codex**: `codex app-server` over stdio JSONL (JSON-RPC 2.0 without the header), with server-to-client approval requests for commands and file changes. Generate the schema for the pinned version with `codex app-server generate-json-schema` and keep it with the adapter fixtures. Sandbox `workspace-write`.

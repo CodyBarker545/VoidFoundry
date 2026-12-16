@@ -2,9 +2,48 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 15, 2026 · Trusted local mode becomes the default (documentation only)
+
+The operator chose Git-based safety over isolation for personal projects. Updated AGENT_RUNTIME.md (principles, §2 architecture and execution modes, local safeguards, adapters, permission modes, §7, §10–15), MILESTONE_C (C20–C25 local mode, isolated mode optional, revised requirements, acceptance and next steps), C.5, D (branch merge and revert, correction default 2 per project), E (local-mode priority on assets), G (rewritten as a short per-project checklist with levels), MILESTONE.md (table, order, rules, next steps, OD17–OD18), SECURITY.md (local and isolated modes), MULTI_PROJECT.md, PROVIDER_INTEGRATION.md, AGENT_STANDARDS.md, PLATFORM_WORKFLOWS.md, ORCHESTRATION.md, DECISIONS.md. No code changed, no model called. `vf-worker` stays installed but parked.
+
+## December 15, 2026 · Assets, tools and parallel subagents (documentation only)
+
+Added the asset exit and read-only asset overlay (AGENT_RUNTIME.md §13), tool placement for Godot, Blender, MCP and brokered Meshy (§14), and parallel subagents with quality patterns (§15). Updated MILESTONE_C (C18–C19), D (cross-provider review default, best of two), E (Meshy, overlay, asset exit, acceptance), G (overlay provisioning), MILESTONE.md (agents rule, OD15–OD16), DECISIONS.md. No code changed, no model called.
+
 ## December 15, 2026 · Multiple agents and local models (documentation only)
 
 Added ACP as the generic adapter route, an operator-owned worker agent registry and local model servers behind the egress proxy: [AGENT_RUNTIME.md](AGENT_RUNTIME.md) §4 and §12, MILESTONE_C rows C15–C17, MILESTONE_F agent comparison, OD13–OD14, SECURITY.md egress rule, DECISIONS.md. No code changed, no model called.
+
+## December 15, 2026 · vf-worker installed and escape-tested (C4, mock only)
+
+Operator-approved. Image: `ubuntu-24.04.5-wsl-amd64.wsl`, supplied by the operator; SHA-256 `bb415d82…6039e` re-checked before import (matched). Installed as `vf-worker` (WSL 2.6.3, version 2) at `D:\SoftwareEng\VoidFoundryWorkspaces\wsl\vf-worker`. No admin rights used. Nothing signed in, no provider CLI installed, no model called. Undo: `wsl --unregister vf-worker`.
+
+Setup: `setup.sh` ran as root in the distribution: 164 packages upgraded (`apt-get upgrade` added to the script for the 2024 base), `git`, `nftables`, `ca-certificates` installed, platform files installed root-owned, distribution restarted.
+
+Escape tests (`backend/tests/test_worker_escape.py`, opt-in with `VF_WORKER_TESTS=1`): **14 passed, 1 failed**. Probes run as per-project users in workspaces created through `WslWorker`.
+
+| Probe | Result |
+|---|---|
+| No Windows drive letters mounted (`/mnt/c`, `/mnt/d` empty, nothing in `/proc/mounts`) | Pass |
+| No Windows-backed file systems at all | **Fail**: `/usr/lib/wsl/drivers` (9p, read-only), the Windows driver store WSL mounts for GPU support. Not settable in `wsl.conf`; see decision below |
+| Windows programs: none on `PATH`, `WSLInterop` disabled, a copied `whoami.exe` does not run | Pass |
+| Egress: 1.1.1.1:443, 8.8.8.8:53, IPv6, DNS lookup, Windows host ports 445 and 135 | Pass (after the DNS fix below) |
+| Project user cannot flush the firewall or use `sudo` | Pass |
+| Platform files (`/opt/vf`, `/etc/wsl.conf`, `/etc/nftables.conf`, sysctls) not writable; gate directory not readable | Pass |
+| Project A cannot list or read project B's workspace or home | Pass |
+| `vf-run` refuses `bash`, `/bin/sh`, `python3`, `../claude` | Pass |
+| A mock edit leaves only through the gate diff | Pass |
+| `WslWorker.status()` reports every required check | Pass |
+
+`vf-check`: every check true except `no_windows_mounts` (same drivers mount), so `WslWorker.status().ready` is false and sessions still refuse to start. `proxy` is false.
+
+Found and fixed on the real worker:
+
+* **DNS leak.** WSL's DNS tunneling resolver (`10.255.255.254`) is on the `lo` interface and forwards to Windows; the firewall accepted all loopback traffic, so `getent ahosts example.com` resolved. Loopback is now matched by address (`127.0.0.0/8`, `::1`); `vf-check` now also tests a DNS lookup.
+* **Corrupted setup copy.** Windows PowerShell 5.1 re-encodes bytes piped between native programs, so the `tar` stream into the distribution broke. `setup.ps1` now pipes through `cmd.exe` and verifies the copied `setup.sh` hash. The first run imported the distribution before failing; the remaining steps were run by hand with the fixed commands (all 17 files verified by hash) rather than unregistering and re-importing.
+* **`agent_write` argument mismatch.** `WslWorker.agent_write` omitted the `write|delete` operation `vf-mock-write` expects. The host-side `DirWorker` mirrors the Python side, so it could not catch this.
+
+Leftovers: five empty synthetic project users (`vf_<hash>`) from test runs; no workspace, gate or transfer files. Empty `/mnt/c`, `/mnt/d`, `/mnt/f` folders from the first boot (nothing mounted).
 
 ## December 15, 2026 · Milestone C runtime core (mock only, no WSL distribution)
 

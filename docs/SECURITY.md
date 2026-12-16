@@ -4,7 +4,7 @@
 
 Main Chat persists plaintext messages in local SQLite. Omit secrets. The project chat API requires the X-Void-Foundry header with value local. Mutating requests and knowledge searches require the exact Vite loopback origin on port 5173, or on the additional port set by an operator in VF_UI_PORT. These checks protect against foreign browser origins. Other local clients can impersonate the operator. Only active registrations are accessible. Chat cannot dispatch tasks or alter project configuration.
 
-When a project's catalog entry enables `permissions.conversation`, chat sends retrieved project text (approved Markdown, AGENTS.md and CLAUDE.md, recent history and plans) to the selected provider's service. For the planning chat, the CLI runs with no tools in an empty disposable repository and never receives a project path. Agent sessions and task runs are different: they run with tools inside the isolated worker described below. Real calls also need a nonzero VF_MODEL_CALL_BUDGET. Model output can only produce a plan proposal. Strict schemas, the registered team and graph checks validate it, and it is never dispatched. `apply_changes` is typed `Literal[False]`. `agent_execution` became an operator boolean in Milestone C work (in progress, untested). It permits execution only in disposable workspace clones, and no catalog entry enables it. See [ORCHESTRATION.md](ORCHESTRATION.md) and [milestones/MILESTONE_C.md](milestones/MILESTONE_C.md). The secret filter covers knowledge and instruction files. C work also scans user messages and outgoing prompts (`chat.py`), but that scan has no tests yet. Codex's tool removal rests on help and feature-list evidence only. Claude's `--restricted --tools ""` was exercised in three approved chat calls. See [implementation status](IMPLEMENTATION.md) for knowledge limits and residual risks.
+When a project's catalog entry enables `permissions.conversation`, chat sends retrieved project text (approved Markdown, AGENTS.md and CLAUDE.md, recent history and plans) to the selected provider's service. For the planning chat, the CLI runs with no tools in an empty disposable repository and never receives a project path. Agent sessions and task runs are different: they run with tools, in trusted local mode or the optional isolated mode described below. Real calls also need a nonzero VF_MODEL_CALL_BUDGET. Model output can only produce a plan proposal. Strict schemas, the registered team and graph checks validate it, and it is never dispatched. `apply_changes` is typed `Literal[False]`. `agent_execution` became an operator boolean in Milestone C work (in progress, untested). It permits execution only in disposable workspace clones, and no catalog entry enables it. See [ORCHESTRATION.md](ORCHESTRATION.md) and [milestones/MILESTONE_C.md](milestones/MILESTONE_C.md). The secret filter covers knowledge and instruction files. C work also scans user messages and outgoing prompts (`chat.py`), but that scan has no tests yet. Codex's tool removal rests on help and feature-list evidence only. Claude's `--restricted --tools ""` was exercised in three approved chat calls. See [implementation status](IMPLEMENTATION.md) for knowledge limits and residual risks.
 
 Single trusted Windows operator. Loopback only, trusted host filter, no CORS grants, WebSocket origin allowlist and no HTTP execution or configuration endpoints. Other local programs can read metadata. Never expose these development servers over a LAN or tunnel. React renders strings as text.
 
@@ -23,11 +23,26 @@ Keep managed repositories disjoint from the platform and workspace root. See MUL
 
 ## Agent sessions and task execution (Milestones C and C.5)
 
-Target model adopted 2026-12-15; design in [AGENT_RUNTIME.md](AGENT_RUNTIME.md). Runtime core implemented and tested with a host-side test worker (exit gate, session manager, mode ceiling, contract-answered approvals); the `vf-worker` distribution is not installed. Until the worker exists and its escape tests pass, no agent may run with tools.
+Design in [AGENT_RUNTIME.md](AGENT_RUNTIME.md). Revised 2026-12-15: the operator's projects are personal, so there are two execution modes per project (`execution.mode`).
+
+### Trusted local mode (default)
+
+The operator accepts that agents run on Windows with their own tools and the operator's own Claude Code and Codex configuration, MCP servers and sign-ins. The protection is Git and human review, not isolation:
+
+* Each session or task works in its own `git worktree` on its own branch (`vf/<id>`), created from a committed base, outside the repository folder. Parallel agents never share a checkout.
+* Agents may commit to their own branch but never push; `git push` is denied in Claude Code permission rules and needs approval in Codex. Merging into a real branch is a human click or a manual merge.
+* Codex runs with its native Windows `workspace-write` sandbox rooted at the worktree. Claude Code has no OS sandbox on native Windows; its commands follow permission prompts and the project's allow-list.
+* Full-access modes (`bypassPermissions`, `danger-full-access`) exist only when the project catalog sets `allow_full_access: true`, and those sessions are marked.
+* The review gate checks every branch diff (scope, protected files, credentials, size, links) and shows its findings before merge.
+* Not protected: files outside the repository, git-ignored assets when `assets.mode` is `link`, uncommitted work in other checkouts, and anything the provider services receive. The Projects page says so, and link mode requires an asset-backup confirmation.
+
+### Isolated mode (optional)
+
+For untrusted code or content, or when nothing may leave the machine except provider traffic. Runtime core implemented and tested; `vf-worker` installed and passing 14 of 15 escape tests, parked until a project chooses this mode.
 
 Agent execution is per-project and off by default. It needs `permissions.agent_execution` plus an operator `execution` policy listing at most 4 roles and their writable path classes. Plans and sessions can only narrow that scope.
 
-The agent has its provider's real tools (read, search, edit, shell, tests). The boundary is the worker, not the absence of tools:
+In isolated mode the agent has its provider's real tools (read, search, edit, shell, tests), and the boundary is the worker, not the absence of tools:
 
 * Agents run in a dedicated WSL2 distribution (`vf-worker`) as an unprivileged user. Windows drives are not mounted and Windows interop is disabled, so the worker cannot see the platform, other projects or the user profile, or start Windows programs.
 * The workspace is a disposable clone at the bound base revision, transferred in and out over stdio as a Git bundle and a diff. No shared folder.
@@ -46,7 +61,7 @@ Applying patches is impossible until Milestone D. The route returns 403 and the 
 
 The legacy tool-less mode (whole-file `vf-edits` proposals through the edit gateway: `execution.build_prompt`, `parse_output`, `apply_edits`) is called **restricted mode**. It remains as a restricted fallback and for tests, is marked as legacy in code, and is not extended (Milestone C0).
 
-### Residual risks of the agent runtime
+### Residual risks of isolated mode
 
 * CLI sign-in tokens live inside the worker so the CLIs can run there. A process in the worker could read them; egress through the allowlist limits where they could be sent. Use a provider account appropriate for this risk.
 * The worker shares the host kernel through WSL2. A WSL or kernel escape is outside what Void Foundry can test.

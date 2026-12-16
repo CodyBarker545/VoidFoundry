@@ -2,7 +2,7 @@
 
 Main Chat sends project questions and development requests to the selected project's orchestrator and streams the answer back. Plans are structured, validated and versioned. Chat itself dispatches nothing. Milestone C (in progress, untested) lets the operator enable disposable-workspace execution of approved tasks for a project; see [milestones/MILESTONE_C.md](milestones/MILESTONE_C.md). Applying changes to a project is disabled.
 
-This document covers the **planning orchestrator**, which stays tool-less on purpose: it is the cheap, safe path for questions and plans. Hands-on work happens in **agent sessions** (Milestones C and C.5), which run Claude Code or Codex with their real tool loop inside an isolated worker and appear in Main Chat next to planning conversations. See [AGENT_RUNTIME.md](AGENT_RUNTIME.md).
+This document covers the **planning orchestrator**, which stays tool-less on purpose: it is the cheap, safe path for questions and plans. Hands-on work happens in **agent sessions** (Milestones C and C.5), which run Claude Code or Codex with their real tool loop, each on its own Git branch and worktree (or in the optional isolated worker), and appear in Main Chat next to planning conversations. See [AGENT_RUNTIME.md](AGENT_RUNTIME.md).
 
 ~~~mermaid
 flowchart LR

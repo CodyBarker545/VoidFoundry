@@ -191,7 +191,7 @@ Default is one specialist per task. Additional reviewers or leads join only when
 flowchart LR
   Contract[Task contract<br/>version-bound approval] --> Lease[Write-scope lease]
   Session[Workbench session - C.5] --> Lease
-  Lease --> WS[Disposable workspace<br/>inside the isolated worker]
+  Lease --> WS[Own worktree and branch<br/>or isolated worker]
   WS --> Spec[Agent tool loop<br/>read, edit, run tests, iterate]
   Spec --> Gate[Exit gate<br/>platform diff, scope, protection,<br/>size, secrets, hash]
   Gate --> Val[Independent validation - D<br/>fresh workspace]
@@ -258,7 +258,7 @@ These apply to every milestone. Each milestone spec lists its own measures.
 
 Full design: [AGENT_RUNTIME.md](AGENT_RUNTIME.md). Summary:
 
-* Agents (Claude Code, Codex) run with their own tool loop inside an isolated WSL2 worker with no Windows drives, no interop and allowlisted egress. The worker, not a tool ban, is the boundary.
+* Agents (Claude Code, Codex) run with their own tool loop. Default trusted local mode: each agent in its own Git worktree and branch on Windows, with the operator's own CLI and MCP setup; the human merges. Optional isolated mode: the WSL2 worker with no Windows drives, no interop and allowlisted egress.
 * One runtime serves two drivers: the **workbench**, a general UI where a person works with an agent (image paste, live tool timeline and diffs, interrupt and steer, plan mode, approvals, sessions, checkpoints), and the **task runner**, which runs approved plan tasks from contracts.
 * Every session or task ends at the exit gate, which turns the workspace diff into a checked, hashed patch. Nothing reaches a real tree without D's validation and a human decision, and G's activation for managed projects.
 * The planning orchestrator in Main Chat stays tool-less: it is the cheap path for questions and plans.

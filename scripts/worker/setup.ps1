@@ -27,8 +27,13 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 wsl.exe --import $name $InstallDir $RootFs --version 2
 if ($LASTEXITCODE) { throw 'wsl --import failed' }
 $src = $PSScriptRoot
-tar.exe -C $src -cf - . | wsl.exe -d $name -u root --exec /bin/sh -c 'rm -rf /tmp/vf-setup && mkdir -p /tmp/vf-setup && tar -xf - -C /tmp/vf-setup'
+# Windows PowerShell re-encodes bytes piped between native programs, which corrupts a tar
+# stream. cmd.exe pipes raw bytes.
+cmd.exe /c "tar.exe -C `"$src`" -cf - . | wsl.exe -d $name -u root --exec /bin/sh -c `"rm -rf /tmp/vf-setup && mkdir -p /tmp/vf-setup && tar -xf - -C /tmp/vf-setup`""
 if ($LASTEXITCODE) { throw 'copying setup files failed' }
+$want = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $src 'setup.sh')).Hash.ToLower()
+$got = ((wsl.exe -d $name -u root --exec sha256sum /tmp/vf-setup/setup.sh) -split ' ')[0]
+if ($got -ne $want) { throw 'setup files arrived corrupted' }
 wsl.exe -d $name -u root --exec /bin/bash -c "sed -i 's/\r$//' /tmp/vf-setup/setup.sh && bash /tmp/vf-setup/setup.sh && rm -rf /tmp/vf-setup"
 if ($LASTEXITCODE) { throw 'setup.sh failed' }
 wsl.exe --terminate $name

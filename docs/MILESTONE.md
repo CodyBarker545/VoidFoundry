@@ -2,7 +2,7 @@
 
 Authoritative list of platform milestones. Each milestone has a detailed specification in [docs/milestones/](milestones/). Verification evidence and dated progress live in [IMPLEMENTATION.md](IMPLEMENTATION.md). Target architecture and diagrams live in [PLATFORM_WORKFLOWS.md](PLATFORM_WORKFLOWS.md); the agent runtime and workbench design lives in [AGENT_RUNTIME.md](AGENT_RUNTIME.md). [ROADMAP.md](ROADMAP.md) is kept for its historical Phase 2 proposal only.
 
-Last reconciled: 2026-12-15 (documentation only; no functionality changed). Revised the same day: agents get a real tool loop inside an isolated worker, a new workbench milestone (C.5) adds a general Codex/Claude Code-style UI, and the order of work changed to build a thin end-to-end slice (C → C.5 → D) before project intelligence (B.5). Design: [AGENT_RUNTIME.md](AGENT_RUNTIME.md).
+Last reconciled: 2026-12-15 (documentation only; no functionality changed). Revised the same day: agents get a real tool loop inside an isolated worker, a new workbench milestone (C.5) adds a general Codex/Claude Code-style UI, and the order of work changed to build a thin end-to-end slice (C → C.5 → D) before project intelligence (B.5). Design: [AGENT_RUNTIME.md](AGENT_RUNTIME.md). Revised again later that day: **trusted local mode** is the default (agents run on Windows in Git worktrees, one branch per agent, with the operator's own Claude Code, Codex and MCP setup); the WSL2 worker is an optional isolated mode; the goal is a web app that runs parallel subagents across Claude and OpenAI and gets the operator's own projects moving quickly.
 
 ## Vision
 
@@ -29,42 +29,40 @@ Verification is labelled **mock** (scripted or mock provider) or **real** (opera
 |---|---|---|---|---|
 | A | Foundation and architecture | `[x]` with open items | [MILESTONE_A](milestones/MILESTONE_A.md) | Independent repo, multi-project catalog, providers, SQLite + Alembic, security boundary, typed contracts, tests, docs. Codex real chat unverified. |
 | B | Conversational AI and project context | `[~]` functionally complete; mock re-verification green (C0) | [MILESTONE_B](milestones/MILESTONE_B.md) | Main Chat, streaming, routing, knowledge, context, plans, revisions, fingerprint approvals. Verified mock + real (Claude). Acceptance test fixed for the C plan-task fields and green again. |
-| C | Sandboxed agent runtime and task execution | `[~]` C0 and runtime core done (mock, uncommitted); `vf-worker` not installed; Claude Code and Codex adapters, proxy and UI not started | [MILESTONE_C](milestones/MILESTONE_C.md) | Stabilization checkpoint, isolated WSL2 worker, Claude Code and Codex adapters with their real tool loop, permission modes, exit gate, contracts, scheduling, leases, recovery, Tasks/Changes UI. |
+| C | Agent runtime and parallel task execution | `[~]` C0, runtime core, both adapters and session dispatch done (mock); local mode (C20–C25) next; optional `vf-worker` installed, 14/15 escape tests | [MILESTONE_C](milestones/MILESTONE_C.md) | Claude Code and Codex with their real tool loop in local mode (own worktree and branch per agent, your MCP setup), review gate, merge, parallel subagent runs, run view; optional isolated mode in WSL2. |
 | C.5 | Agent workbench | `[ ]` | [MILESTONE_C5](milestones/MILESTONE_C5.md) | General UI with Claude Code/Codex features: image paste, live tool timeline and diffs, interrupt and steer, plan mode, approvals, sessions, checkpoints, slash commands. |
-| D | Validation, review and correction | `[ ]` | [MILESTONE_D](milestones/MILESTONE_D.md) | Independent validation, review, failures fed back into the agent session (2 rounds on synthetic work, 0 on managed until G), change approval, apply and rollback. Completes the first end-to-end slice. |
+| D | Validation, review and correction | `[ ]` | [MILESTONE_D](milestones/MILESTONE_D.md) | Independent validation, cross-provider review, failures fed back into the agent session (2 rounds by default), approval before merge, conflict-safe merge and revert. |
 | B.5 | Project intelligence and teams | `[x]` core (mock, implemented ahead of D by request) | [MILESTONE_B5](milestones/MILESTONE_B5.md) | Onboarding, requirements, stack detection, operator-chosen team with suggestions, project roadmaps, traceability. AI-proposed profiles and automatic team changes deferred until F measures them. |
-| E | Asset studio and tool integration | `[ ]` | [MILESTONE_E](milestones/MILESTONE_E.md) | Controlled tool registry, MCP inside the worker, Blender/Godot, Windows worker if needed, asset browsing and previews, also for non-game projects. |
+| E | Asset studio and tool integration | `[ ]` | [MILESTONE_E](milestones/MILESTONE_E.md) | Asset preview and approval (Blender, Meshy outputs), asset modes, Meshy cost tracking; tool control for isolated mode; previews for non-game projects too. |
 | F | Operational completion and optimization | `[ ]` | [MILESTONE_F](milestones/MILESTONE_F.md) | Remaining pages, settings, usage analytics, evaluation and benchmarks, audit, recovery, templates, packaging. |
-| G | Managed project activation | `[ ]` | [MILESTONE_G](milestones/MILESTONE_G.md) | Readiness, baselines, policies, per-project isolation proof, activation in levels: supervised workbench first (after C, C.5, D), then tasks, tools and wider scope. |
+| G | Project activation | `[ ]` | [MILESTONE_G](milestones/MILESTONE_G.md) | Short per-project checklist (committed, pushed, AGENTS.md, asset backup) to turn agents on for real projects in local mode; then validated, assets and isolated levels. |
 
 ## Dependency order
 
 ```mermaid
 flowchart LR
-  A --> B --> C0[C0: stabilization] --> C1[C: worker + runtime]
-  C1 --> C5[C.5: workbench]
-  C1 --> D
+  A --> B --> C0[C0 + runtime core + adapters: done]
+  C0 --> CL[C local mode: C20-C25]
+  CL --> G1[G level 1: your projects in local mode]
+  CL --> CP[C parallel runs: C18-C19]
+  CL --> C5[C.5 workbench]
+  CP --> D[D: validation, cross-provider review]
   C5 --> D
-  D --> G1[G level 1: supervised workbench]
-  D --> B5[B.5 core]
-  B5 --> C2[C: team-aware dispatch]
-  C1 --> E
-  C5 --> E
-  D --> F
+  D --> E[E: assets and tools]
   E --> F
-  B5 --> F
-  F --> G2[G higher levels]
-  C2 --> G2
+  D --> F
+  B5[B.5 core: done] --> C2[C12-C14 team-aware]
+  C0 -.optional.-> ISO[C4 isolated mode]
 ```
 
-Build order: **C0 → C runtime → C.5 → D** is the first end-to-end slice: a sandboxed agent with a real tool loop, a usable workbench, and independently validated, human-applied patches. B.5 follows so that project intelligence is built on a working, measured base. C's team-aware parts (C12–C14) consume B.5 output. F's benchmarks decide whether B.5's deferred team features return.
+Build order: **C local mode (C20–C25) → G level 1 on a real project → parallel runs (C18–C19) and a basic workbench (C.5) → D → E**. Local mode lets agents work on the operator's projects as soon as it exists, with Git as the safety net. Isolated mode (C4) is optional and continues only if a project needs it.
 
 ## Cross-cutting rules
 
-- **Security.** [SECURITY.md](SECURITY.md) and [AGENT_STANDARDS.md](AGENT_STANDARDS.md) bind every milestone. Model output never grants permissions, selects executables, widens scope, approves or schedules work. `apply_changes` stays `Literal[False]` until D is verified and G activates a project.
-- **Managed projects.** Pawns of Divinity and ChampionsInsight stay registered for metadata only and execution-disabled until G approves each one individually. No milestone before G may modify either repository.
-- **Agent runtime.** Agents use their provider's real tool loop (read, edit, run, test, iterate) inside the isolated worker; the platform owns the exit through the exit gate ([AGENT_RUNTIME.md](AGENT_RUNTIME.md)). The planning orchestrator stays tool-less. Never `bypassPermissions` or `danger-full-access`.
-- **Agents.** Three levels: global registry, project team, task-level selection ([PLATFORM_WORKFLOWS.md §2](PLATFORM_WORKFLOWS.md#2-three-level-agent-model)). The 13 profiles are the initial registry, not a ceiling. One agent plus independent review is the default until F shows a team pays off. Profiles never carry permissions.
+- **Security.** [SECURITY.md](SECURITY.md) and [AGENT_STANDARDS.md](AGENT_STANDARDS.md) bind every milestone. Model output never grants permissions, selects executables, widens scope, approves or schedules work. Agents never push or merge; merging into a real branch is a human click, available once G's checklist enables a project.
+- **Real projects.** Pawns of Divinity and ChampionsInsight stay execution-disabled until the operator completes G's short checklist for each. Agents then work only on their own branches; the main branch changes only through the operator's merges.
+- **Agent runtime.** Agents use their provider's real tool loop. Default trusted local mode: own Git worktree and branch per agent on Windows, the operator's own CLI and MCP setup, review gate, human merge. Optional isolated mode: the WSL2 worker with exit gate ([AGENT_RUNTIME.md](AGENT_RUNTIME.md)). The planning orchestrator stays tool-less. Full-access modes only where a project's catalog allows them.
+- **Agents.** Three levels: global registry, project team, task-level selection ([PLATFORM_WORKFLOWS.md §2](PLATFORM_WORKFLOWS.md#2-three-level-agent-model)). The 13 profiles are the initial registry, not a ceiling. Each task gets one implementing agent; many tasks run in parallel as subagents with cross-provider review ([AGENT_RUNTIME.md §15](AGENT_RUNTIME.md#15-subagents-and-parallel-work)). Extra patterns (best of two, AI-proposed profiles, automatic teams) stay opt-in until F shows they pay off. Profiles never carry permissions.
 - **Token efficiency.** Deterministic code first; one agent when one suffices; references instead of documents; incremental analysis; budgets; measurement ([PLATFORM_WORKFLOWS.md §12](PLATFORM_WORKFLOWS.md#12-token-efficiency-rules)). Each spec has its own section.
 - **Complexity.** A new component, agent or model call needs a stated reason. From F onward, measured benefit is required before complexity becomes a default.
 - **Process.** Typed contracts, small modules, Alembic revisions, synthetic fixtures, no model calls or commits without explicit authorization ([AGENTS.md](../AGENTS.md), [TESTING.md](TESTING.md)).
@@ -84,16 +82,19 @@ Build order: **C0 → C runtime → C.5 → D** is the first end-to-end slice: a
 
 ## Recommended next step
 
-1. ~~**C0 stabilization checkpoint**~~ done 2026-12-15 (mock only; commit pending the operator's decision): fix the acceptance test fixture for the new plan-task fields, add mock tests for the code that carries over (contracts, bindings, scheduler, leases, workspaces, change collection, recovery), mark the `vf-edits` path as legacy, run the full [TESTING.md](TESTING.md) checks, record results in IMPLEMENTATION.md, and let the operator decide on a commit.
-2. **C runtime** (in progress): exit gate, worker launcher and setup scripts, session manager, permission modes and the mock adapter are done and tested without WSL. Next: install and escape-test the `vf-worker` distribution (needs operator approval), the egress proxy, then the Claude Code and Codex adapters and Executor dispatch through sessions.
-3. **C.5 workbench**, then **D**. At that point one sandboxed agent can do real work on a synthetic project end to end, and G level 1 can be considered for a real project.
-4. **B.5 core** was implemented early by request. The planned runtime dependencies still apply to C12–C14, E and F.
+Done: C0, the runtime core, both adapters with session dispatch (mock), B.5 core. Optional `vf-worker` installed (14/15 escape tests), parked.
+
+1. **C local mode (C20–C25)**: local launcher, worktree per session on branch `vf/<id>`, your own CLI and MCP configuration, review gate on branches, merge and discard, push denial. Then one approved real run per provider on a synthetic project.
+2. **G level 1** on one real project: commit or stash the working tree, push, back up git-ignored assets, write `AGENTS.md`, enable agents. Start using it for real work.
+3. **C18–C19 parallel runs and run view**, and a **basic C.5 workbench** (session view with timeline, approvals, image paste, diff and merge). Both can be built in parallel by two agents.
+4. **D**: independent validation and cross-provider review before merge.
+5. **E**: asset preview and approval for Blender and Meshy outputs. Then F.
 
 ## Outstanding architectural decisions
 
 | # | Decision | Recommended default |
 |---|---|---|
-| OD1 | Execution attempts vs corrections: C allows up to 3 human-resumed attempts per task; D's correction rounds (validation evidence sent back into the session) default to 2 on synthetic work, 0 on managed. Confirm attempts are not corrections. | Keep both; document attempts as human-initiated |
+| OD1 | Execution attempts vs corrections: C allows up to 3 human-resumed attempts per task; D's correction rounds (validation evidence sent back into the session) default to 2, configurable per project. Confirm attempts are not corrections. | Keep both; document attempts as human-initiated |
 | OD2 | Where profile revisions live once proposals exist: file (`profiles.json`) or database | Database table with the file as a read-only seed |
 | OD3 | Capability tag vocabulary for matching profiles | Small fixed list owned by the operator, extended by approval |
 | OD4 | Creating a new project root from the UI vs operator-only | Operator confirmation in UI, root under a configured projects parent only |
@@ -101,11 +102,15 @@ Build order: **C0 → C runtime → C.5 → D** is the first end-to-end slice: a
 | OD6 | Token budgets per call, per task, per project | Add after per-call usage is recorded everywhere (B.5) |
 | OD7 | Reviewer independence: different provider required or preferred | Preferred; required only for protected path classes |
 | OD8 | Provider bindings per profile class (inherited from agent-design D2) | Project preference, operator default; per-session choice in the workbench |
-| OD9 | Worker technology: dedicated WSL2 distribution vs container (Docker/Podman) vs Hyper-V VM | WSL2 distribution `vf-worker` (both CLIs sandbox there; no extra install beyond WSL2) |
+| OD9 | Worker technology for the optional isolated mode | WSL2 distribution `vf-worker` (installed; parked until a project needs isolation) |
+| OD17 | Default execution mode | **Decided 2026-12-15:** trusted local mode for the operator's own projects; isolated mode optional |
+| OD18 | Driver-store mount in `vf-worker` (`/usr/lib/wsl/drivers`) | Deferred with isolated mode |
 | OD10 | One worker distribution for all projects vs one per project | One distribution, per-project users and homes; per-project distributions if F or G finds cross-project risk |
 | OD11 | Windows-only toolchains | Prefer Linux builds in the worker; add a Windows worker (Codex elevated sandbox or restricted local account) in E only when a project needs it |
 | OD12 | Default web access in sessions | Off; per-session toggle through the proxy |
 | OD13 | Which additional agents to support first through ACP (C15) | One local-model-capable agent (for example OpenCode or Goose) to prove C17; others only when a task type needs them |
+| OD15 | Blender MCP in the worker vs Windows worker | Try the chosen Blender MCP against a background Blender in the worker first; fall back to fixed scripts, then the Windows worker |
+| OD16 | Meshy budget and approval | Per-use approval with expected cost, per-project monthly cap set by the operator |
 | OD14 | Where local model servers run | Windows host with GPU, loopback only, reached through the egress proxy; inside WSL2 only if the host option fails |
 | Others | Agent-design decisions D3–D14 remain open | See `agent-design/INTEGRATION_HANDOFF.md` §10 |
 

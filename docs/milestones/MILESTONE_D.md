@@ -2,7 +2,7 @@
 
 Status: `[ ]` pending. [Master roadmap](../MILESTONE.md). Architecture: [PLATFORM_WORKFLOWS.md §9](../PLATFORM_WORKFLOWS.md#9-execution-and-validation-workflow). Design input: `agent-design/SELF_CORRECTION.md`, `agent-design/GUARDRAIL_POLICIES.md` §15 and §18, [AGENT_RUNTIME.md](../AGENT_RUNTIME.md).
 
-Revised 2026-12-15: agents now test and fix their own work inside the C worker, so D's job is *independent* confirmation. Platform validation failures are fed back into the same agent session for a small, bounded number of rounds on synthetic and sandboxed work. C + C.5 + D together form the first end-to-end slice.
+Revised 2026-12-15: agents now test and fix their own work in their own worktree (or the C worker), so D's job is *independent* confirmation. Platform validation failures are fed back into the same agent session for a small, bounded number of rounds on synthetic and sandboxed work. C + C.5 + D together form the first end-to-end slice.
 
 ## Purpose
 Turn a C or C.5 patch into a change the studio director can trust: platform-run validation (the agent's own test runs do not count as evidence), independent review, bounded correction through the same agent session, explicit human approval and conflict-safe application with rollback.
@@ -18,24 +18,25 @@ C runtime and exit gate; C.5 for workbench proposals. Validation profiles are wr
 |---|---|
 | `[ ]` | Automated validation profiles: typed, allowlisted command invocations with timeouts and parsers, operator-owned |
 | `[ ]` | Project-specific validation requirements (from B.5 recommendations, approved by the human) |
-| `[ ]` | Independent review by a separate execution, preferably a different provider (OD7) |
+| `[ ]` | Independent review by a separate execution, preferably a different provider (OD7); cross-provider review on by default for protected paths and large patches |
+| `[ ]` | Best of two (opt-in): the same task on Claude Code and Codex in parallel, both validated, the reviewer or human picks |
 | `[ ]` | Structured review findings (severity, path, evidence, rule citation) |
 | `[ ]` | Deterministic failure classification (build, test, lint, environment, flake, timeout, policy) |
-| `[ ]` | Bounded correction: failing validation evidence and blocking review findings are sent back into the same agent session. Default **2 rounds** for synthetic projects and sandboxed work, **0** for managed projects until G; progress and abuse detection (no progress, scope expansion, test weakening) stop the loop and escalate |
+| `[ ]` | Bounded correction: failing validation evidence and blocking review findings are sent back into the same agent session. Default **2 rounds**, configurable per project (0 to turn off); progress and abuse detection (no progress, scope expansion, test weakening) stop the loop and escalate |
 | `[ ]` | Selective task re-execution (only failed or affected tasks) |
 | `[ ]` | Regression detection against measured baselines |
 | `[ ]` | Approval invalidation when patch hash, base revision, policy or profile changes |
 | `[ ]` | Test integrity enforcement (no deleted, skipped or weakened tests without explicit approval) |
 | `[ ]` | Human change approval bound to patch hash |
-| `[ ]` | Conflict-safe patch application (base revision check, three-way check, no partial apply) |
-| `[ ]` | Rollback and recovery (backup before apply, revert on failure) |
+| `[ ]` | Conflict-safe merge of approved branches (local mode: `git merge --no-ff` with conflict detection and no partial merge; isolated mode: patch application with base revision and three-way checks) |
+| `[ ]` | Rollback and recovery (merge commits revertable with one click; backup before applying patches in isolated mode; revert on post-merge validation failure) |
 | `[ ]` | Post-integration validation |
 
 ## Technical requirements
-Validation runner executes only operator-configured executables with fixed argument templates in a fresh worker workspace (C) with the patch applied, separate from the agent's workspace, so the agent cannot influence the result. Executables never come from project files or model output. One render or GPU job at a time.
+Validation runner executes only operator-configured executables with fixed argument templates in a fresh worktree of the task's branch (local mode) or a fresh worker workspace with the patch applied (isolated mode), separate from the agent's workspace, so the agent cannot influence the result. Executables never come from project files or model output. One render or GPU job at a time.
 
 ## Security requirements
-`apply_changes` may become operator-enableable only for synthetic projects in this milestone. Managed projects remain off until G. Review agents run in Plan (read-only) mode in their own worker workspace. Correction requests cannot widen scope; scope expansion escalates to the human.
+Merging into a real project's branch is always a human click; it is available for projects enabled through G's local-mode checklist. Review agents run in Plan (read-only) mode in their own worktree. Correction requests cannot widen scope; scope expansion escalates to the human.
 
 ## Backend deliverables
 `validation.py` (runner, parsers, classification), `review.py`, `integrity.py`, `correction.py` (loop guards), `integration.py` (apply, backup, revert, post-validation); extend the approval routes for change approval.
@@ -62,7 +63,7 @@ Mock loop scenarios: pass, repeated failure, ineffective correction, scope expan
 Synthetic project: a task patch fails validation, is classified, goes back to the agent session, is fixed in the second round and passes; another patch fails twice and escalates to the human; a workbench session's proposed patch passes validation and review, is approved, applied to a disposable integration copy, re-validated, then rolled back cleanly. Record tokens and time per verified task for both providers as the first single-agent baseline for F.
 
 ## Definition of done
-All rows `[x]` with mock verification and one approved real run per provider; correction defaults are 2 for synthetic and sandboxed work and 0 for managed projects; single-agent baseline recorded in IMPLEMENTATION.md.
+All rows `[x]` with mock verification and one approved real run per provider; correction default is 2 rounds, configurable per project; single-agent baseline recorded in IMPLEMENTATION.md.
 
 ## Dependencies on other milestones
 C, C.5. B.5 recommendations are optional input. Required by F and G.
@@ -74,4 +75,4 @@ Only legacy `validation_results` and `review_findings` tables from A. No produce
 All.
 
 ## Known blockers
-Waits on C's runtime and exit gate.
+Waits on C's local mode (C20–C24).

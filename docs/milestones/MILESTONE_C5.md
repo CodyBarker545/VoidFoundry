@@ -3,14 +3,14 @@
 Status: `[ ]` pending. [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) (§7 is the feature list).
 
 ## Purpose
-Give Void Foundry a general, project-independent UI for working directly with a coding agent, with the features developers rely on in Claude Code and Codex: a real agent loop, pasted images, live tool activity and diffs, interrupt and steer, plan mode, approvals, resumable sessions and checkpoints. Every session runs in the C worker, so the user gets full agent capability without exposing their machine or the real project.
+Give Void Foundry a general, project-independent UI for working directly with a coding agent, with the features developers rely on in Claude Code and Codex: a real agent loop, pasted images, live tool activity and diffs, interrupt and steer, plan mode, approvals, resumable sessions and checkpoints. Every session runs on its own branch in its own Git worktree (or, in isolated mode, in the C worker), so the main branch changes only when the user merges.
 
 ## Expected user experience
 1. The user picks a project and opens **New session** in Main Chat (next to the tool-less planning conversation). They choose a provider (Claude Code or Codex), model, effort and mode (Plan, Ask or Auto in sandbox).
 2. They type a request, paste a screenshot or drag in a mockup, and @-mention files.
 3. The answer streams. The timeline shows each tool call: commands and their output, files read, searches, edits with inline diffs, and the agent's todo list. Approval requests appear inline with Allow once, Allow for session and Deny.
 4. They can press Esc to interrupt, add a message mid-turn to steer, switch mode, run `/compact`, or rewind to an earlier turn.
-5. A side panel shows all changes in the session as a diff. When done, they choose Discard, Keep working, or Propose changes, which creates a patch on the Changes page (validated and applied in D).
+5. A side panel shows all changes on the session's branch as a diff. When done, they choose Discard (worktree and branch deleted), Keep working, or Propose changes, which shows the branch on the Changes page with review-gate findings; they merge it with one click (and, from D, after independent validation and review).
 6. Sessions are listed per project, can be resumed after a restart, renamed, forked and archived. Several sessions can run in parallel.
 
 Nothing about this is game-specific. The same view works for a Python service, a web app or a Godot project.
@@ -52,11 +52,11 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 - Attachments uploaded through a dedicated endpoint behind the origin and header guard.
 
 ## Security requirements
-- Same as C: worker boundary, exit gate, operator ceiling, no bypass modes.
+- Same as C: own worktree and branch per session, review gate, operator ceiling, no pushes, full access only where the project allows it (isolated mode: worker boundary and exit gate).
 - Only the human in the UI changes mode, grants approvals or enables web access. Approval routes never accept provider output.
 - Attachments are scanned and stored in platform storage, never in the project. The UI says that attachments and workspace content are sent to the provider.
-- Terminal panel runs only operator-allowlisted command templates in the worker; no free-form host shell.
-- Managed projects stay off until G (G's first activation level is this workbench).
+- Terminal panel runs commands in the session's worktree (local mode) or allowlisted templates in the worker (isolated mode).
+- Real projects become available through G's short local-mode checklist.
 
 ## Backend deliverables
 Session routes (create, send, interrupt, mode, approve, rewind, fork, end), attachment upload and storage, slash-command router extension, checkpoint store, terminal command runner.
@@ -86,7 +86,7 @@ On a synthetic web project and a synthetic Godot-like project: paste a UI screen
 All rows `[x]` with mock verification and one approved real session per provider; IMPLEMENTATION.md updated.
 
 ## Dependencies on other milestones
-C (runtime). D consumes proposed patches. F adds analytics. G enables it for managed projects.
+C (runtime, local mode). D adds validation and review before merge. F adds analytics. G's checklist enables it for real projects.
 
 ## Current implementation status
 Not started. Main Chat streaming, Markdown rendering and reattach (B) are reusable.

@@ -1,14 +1,16 @@
-# Milestone C — Sandboxed agent runtime and task execution
+# Milestone C — Agent runtime and parallel task execution
 
 Status: `[~]` C0 and runtime core implemented. Both adapters and session dispatch implemented 2026-12-15 on `c-adapters` with synthetic replay and mock verification. Real runs remain disabled pending worker isolation and proxy verification. Uncommitted. [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md](../AGENT_RUNTIME.md). Architecture: [PLATFORM_WORKFLOWS.md §8–9](../PLATFORM_WORKFLOWS.md).
+
+> Revised 2026-12-15 (later): the default is now **trusted local mode**: agents run directly on Windows in Git worktrees, one branch per agent, using the operator's own Claude Code and Codex setup including MCP servers. The `vf-worker` isolation is kept as an **optional isolated mode** (C4), not a prerequisite. See [AGENT_RUNTIME.md §2](../AGENT_RUNTIME.md#2-architecture-and-execution-modes) and [DECISIONS.md](../DECISIONS.md).
 
 > History: the first version ran the CLI with no tools in an empty scratch repository, sent bounded file content in the prompt and accepted a `vf-edits` JSON block through an edit gateway. On 2026-12-15 the operator adopted a real agent loop instead (see [DECISIONS.md](../DECISIONS.md)): agents need to read, edit, run tests and iterate to produce good work. The safety boundary moves from "no tools" to an isolated worker plus a platform-owned exit gate. Worker isolation, previously a G prerequisite, is now part of C. Contracts, approvals, scheduling, leases, workspaces, change collection and recovery carry over unchanged.
 
 ## Purpose
-Run a coding agent (Claude Code or Codex) with its full tool loop inside a disposable, isolated worker, for both interactive workbench sessions (C.5) and approved plan tasks, and return a hashed patch with a manifest. Nothing is written to the real project tree. Applying patches is Milestone D.
+Run coding agents (Claude Code, Codex, later others) with their full tool loop, each in its own Git worktree and branch, for both interactive workbench sessions (C.5) and approved plan tasks running in parallel as subagents. Results come back as branches with a reviewed diff; you merge. An optional isolated mode runs the same sessions inside the `vf-worker` WSL2 distribution and returns patches.
 
 ## Expected user experience
-On an approved plan card the user presses Run for one task or the whole plan. Each task runs as an agent session in its own workspace: the user can open it and watch the agent read files, run commands and tests, and edit, live. Tasks start in dependency order, can be cancelled and post their outcome into the conversation. The Tasks page lists contracts, executions and events. The Changes page shows each patch, its manifest and diff, with Apply disabled until D. After a restart, interrupted runs wait for the user to resume.
+You describe work in Main Chat, approve the plan with one action, and press Run. Independent tasks start at the same time, each as an agent session on its own branch (`vf/<id>`) in its own worktree. A run view shows all of them live; you can open any session and watch it read files, run commands and tests, and edit, or cancel it. Each finished task shows its branch diff and review-gate findings on the Changes page. You merge the ones you want (or an integration branch for the whole run) and delete the rest. After a restart, interrupted runs wait for you to resume.
 
 ## Prerequisites
 B. Team-aware items (C11–C13) also need B.5. Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md), [SECURITY.md](../SECURITY.md), [ORCHESTRATION.md](../ORCHESTRATION.md), `agent-design/GUARDRAIL_POLICIES.md` §2, §4–6, §13–14 and `agent-design/COMMUNICATION_CONTRACTS.md` §4–6. GP-TOOL-3 (provider tools disabled) is superseded by this milestone.
@@ -31,7 +33,7 @@ B. Team-aware items (C11–C13) also need B.5. Read [AGENT_RUNTIME.md](../AGENT_
 | `[~]` | C1 | Milestone B security fixes: secret scan on outgoing prompts and user messages; scratch repos without Git templates or hooks; approvals record `decided_by` and binding | `chat.py`, `gitsafe.py` |
 | `[~]` | C2 | Typed task contracts: immutable snapshot of the approved task plus control-plane fields (write scope, read set, budgets, base revision, policy hash, profile version, permission mode, allowed network groups) | `execution.py` `TaskContract`, `build_contract` |
 | `[~]` | C3 | Dependency scheduling and version-bound approvals; any bound change invalidates | `execution.py` `current_bindings`, `valid_approvals`, `Executor.advance` |
-| `[~]` | C4 | **Worker isolation**: dedicated WSL2 distribution `vf-worker` with Windows drives and interop disabled, one unprivileged user per project (`vf_<hash>`), default-deny egress through the platform allowlist proxy, resource limits, per-project homes and session stores ([AGENT_RUNTIME.md §3](../AGENT_RUNTIME.md#3-worker-isolation)) | `worker.py`, `scripts/worker/` (written, not yet run: no distribution) |
+| `[~]` | C4 | **Optional isolated mode** (not required for local mode) — worker isolation: dedicated WSL2 distribution `vf-worker` with Windows drives and interop disabled, one unprivileged user per project (`vf_<hash>`), default-deny egress through the platform allowlist proxy, resource limits, per-project homes and session stores ([AGENT_RUNTIME.md §3](../AGENT_RUNTIME.md#3-worker-isolation)) | `worker.py`, `scripts/worker/` (written, not yet run: no distribution) |
 | `[~]` | C5 | Disposable workspaces: bundle of the bound base revision streamed into the worker, upstream patches applied, one workspace per session or attempt, deleted afterwards | `sessions.start`, `worker.py`, `task_driver.py` (upstream patches and cleanup tested with DirWorker) |
 | `[~]` | C6 | **Provider adapters with a real tool loop**: Claude Code via the stream-json control protocol, Codex via `app-server`; native CLI sandbox on; platform-only CLI settings; normalized event model ([AGENT_RUNTIME.md §4–5](../AGENT_RUNTIME.md#4-provider-adapters)) | `adapters/codex.py` (0.130.0), `adapters/claude.py` (2.1.347), `adapters/wire.py`, [fixtures](../../backend/tests/fixtures/README.md). Worker verification and real smoke pending |
 | `[~]` | C7 | Permission modes and approvals: operator ceiling, Plan / Ask / Auto-in-sandbox; in task runs the contract answers approval requests and unknown requests are denied ([AGENT_RUNTIME.md §6](../AGENT_RUNTIME.md#6-permission-modes-and-approvals)) | `sessions.py`, `task_driver.py` and adapter approval handlers. Task dispatch uses Ask even under Auto and refuses Plan-only projects. Live permission behavior unverified |
@@ -40,13 +42,31 @@ B. Team-aware items (C11–C13) also need B.5. Read [AGENT_RUNTIME.md](../AGENT_
 | `[ ]` | C10 | Run controls on plan cards, outcomes posted to the conversation, Tasks page and Changes page (Apply disabled) | `Chat.tsx`, `App.tsx`, `tasks.py` |
 | `[~]` | C11 | Testing: adapter fixtures, worker escape tests, exit-gate adversarial cases, lifecycle, end-to-end with the mock adapter | `test_runtime.py`, `test_adapters.py`, `test_session_dispatch.py`. Synthetic protocol replay and mock plan through exit gate covered. Worker escape tests pending |
 
+Trusted local mode (default; see [AGENT_RUNTIME.md §2](../AGENT_RUNTIME.md#2-architecture-and-execution-modes)):
+
+| Status | ID | Requirement |
+|---|---|---|
+| `[ ]` | C20 | Local launcher: start `claude` and `codex app-server` on Windows with the session's worktree as working directory, under job-object process control; same adapters as isolated mode; `execution.mode` (`local` or `isolated`) per project, default `local` |
+| `[ ]` | C21 | Worktree workspaces: `git worktree add` under `VoidFoundryWorkspaces/worktrees/<project>/<id>` on branch `vf/<id>` from a committed base; downstream tasks branch from their upstream task's branch; cleanup on discard or merge; orphan cleanup on restart; warning when the main checkout has uncommitted changes |
+| `[ ]` | C22 | Your own CLI configuration: local sessions load your Claude Code and Codex settings, sign-ins and MCP servers (Blender, Godot); MCP tool calls appear in the timeline; recorded CLI version per session with a warning for versions not covered by adapter fixtures |
+| `[ ]` | C23 | Review gate on branches: diff against base through `exitgate.py` checks (scope, protected files, secrets, size, links); findings shown before merge; out-of-scope or protected changes need explicit confirmation |
+| `[ ]` | C24 | Merge and discard: merge a session or task branch into the target branch on your click (`git merge --no-ff`, refuse on conflicts and show them), or assemble an integration branch for a run in dependency order; discard deletes worktree and branch; agents never push |
+| `[ ]` | C25 | Local safeguards: push denied in Claude permission rules and approval-gated in Codex; full-access modes only with `allow_full_access: true` in the catalog and marked in the UI; asset backup confirmation before `assets.mode: link` |
+
 Additional agents and local models (after C0–C11 are verified with Claude Code and Codex; see [AGENT_RUNTIME.md §4 and §12](../AGENT_RUNTIME.md#12-adding-agents-and-local-models)):
 
 | Status | ID | Requirement |
 |---|---|---|
 | `[ ]` | C15 | Generic ACP adapter (`adapters/acp.py`): sessions, prompts with images, streamed updates, tool calls, edits, plans, permission requests, cancellation mapped to normalized events; fixture tests |
-| `[ ]` | C16 | Operator-owned worker agent registry (`backend/worker_agents.json`): adapter, pinned command, models, verified features, egress, enabled flag; new entries disabled; add/enable procedure with escape tests and one approved smoke |
-| `[ ]` | C17 | Local model servers: operator-registered loopback endpoints reached only through the egress proxy; project restriction to local-only agents; one local agent demonstrated end to end on a synthetic project |
+| `[ ]` | C16 | Operator-owned agent registry (`backend/worker_agents.json`): adapter, command (Windows executable in local mode, pinned package in isolated mode), models, verified features, egress (isolated mode), enabled flag; new entries disabled; add/enable procedure with adapter tests and one approved smoke |
+| `[ ]` | C17 | Local model servers: operator-registered loopback endpoints, used directly in local mode and through the egress proxy in isolated mode; project restriction to local-only agents; one local agent demonstrated end to end on a synthetic project |
+
+Parallel subagents ([AGENT_RUNTIME.md §15](../AGENT_RUNTIME.md#15-subagents-and-parallel-work)):
+
+| Status | ID | Requirement |
+|---|---|---|
+| `[ ]` | C18 | Parallel dispatch: independent tasks of an approved plan run at the same time in separate sessions, provider chosen per task, leases prevent overlapping writes; one approval action can cover plan, tasks and run |
+| `[ ]` | C19 | Run view in Main Chat: all parallel sessions of a run with live state, open any session, cancel one or all |
 
 Team-aware (needs B.5):
 
@@ -57,21 +77,20 @@ Team-aware (needs B.5):
 | `[ ]` | C14 | Contracts carry requirement and roadmap item IDs for traceability |
 
 ## Technical requirements
-- Session manager shared with C.5; the task runner is a driver that starts a session from a contract and answers its approval requests from the contract.
-- Worker launch only through `wsl.exe -d vf-worker -u vfagent` with fixed arguments; no shell interpolation, no provider-generated flags.
-- All platform Git through `gitsafe.git` (host) or a fixed worker command (worker) with hooks disabled.
-- CLI versions pinned in the worker; Codex schema generated for the pinned version and checked into test fixtures.
-- Graph order via `graphlib.TopologicalSorter`; concurrency from `execution.concurrency` (1–3).
+- Session manager shared with C.5; the task runner is a driver that starts sessions from contracts, in parallel up to `execution.concurrency`, and answers approval requests from the contract.
+- Launchers: local (Windows process with job object, working directory = worktree) and isolated (`wsl.exe -d vf-worker` with fixed arguments). No shell interpolation and no provider-generated flags in either.
+- All platform Git through `gitsafe.git` with hooks disabled. Worktrees are created and removed only by the platform.
+- Codex schema generated for the installed version and checked into test fixtures; Claude fixtures from the SDK message types.
+- Graph order via `graphlib.TopologicalSorter`; concurrency from `execution.concurrency` (default 3, raise per project as rate limits allow).
 
 ## Security requirements
-- `apply_changes` stays `Literal[False]`. No code path writes the real project tree.
-- Execution needs `permissions.agent_execution` (requires `planning`) plus explicit `execution.roles` and `role_write` classes. The orchestrator never executes.
-- The worker can reach no Windows drive, Windows executable, other project's workspace or session store, and no host except through the allowlist proxy. These properties are tested, not assumed.
-- Never `bypassPermissions`, `danger-full-access` or equivalent. Native CLI sandbox must be active (`failIfUnavailable` or equivalent); if it is not, the session does not start.
-- Project CLI settings, hooks and MCP declarations are data, never loaded as configuration.
+- Trusted local mode is for the operator's own projects. Its protection is Git: every agent on its own branch and worktree, no pushes, human merge. It does not protect files outside the repository or git-ignored assets in link mode; the Projects page states this.
+- Execution needs `permissions.agent_execution` (requires `planning`) plus explicit `execution.roles`. The orchestrator never executes.
+- Agents never push, force-push or merge. Merging is a human action, performed by Void Foundry only on an explicit click.
+- Full-access modes only with `allow_full_access: true` in the project catalog (local mode only); isolated mode never offers them.
 - Model output never grants permissions, selects executables, widens scope, changes the permission mode, approves or schedules work.
-- Pawns of Divinity and ChampionsInsight keep every permission off.
-- Residual risk accepted for C: CLI credentials live in the worker (see [SECURITY.md](../SECURITY.md)).
+- Isolated mode keeps every requirement from [AGENT_RUNTIME.md §3](../AGENT_RUNTIME.md#3-worker-isolation): no Windows drives or interop, allowlisted egress, platform-only CLI configuration, tested escape properties.
+- Pawns of Divinity and ChampionsInsight stay execution-disabled until the operator enables them through G's short local-mode checklist.
 
 ## Backend deliverables
 `worker.py` (setup check, launch, transfer, cleanup), `sessions.py` (session manager, policy ceiling, event persistence), `adapters/` (claude, codex, mock), generalized `execution.py` exit gate, `tasks.py`; existing `scope.py`, `gitsafe.py`, `secretscan.py`; migration adding `agent_sessions`, `session_events`, `session_approvals` alongside `d410_execution`. Worker setup script under `scripts/` with a verification command.
@@ -83,10 +102,10 @@ Run and cancel controls and live state on plan cards; "open session" from a task
 `d410_execution` plus session tables. Verify upgrade, downgrade and re-upgrade with `alembic check` on a disposable database.
 
 ## Agent responsibilities
-One implementation specialist per task, from `execution.roles`, with the provider's own tools inside the worker. No reviewer in C (D). The orchestrator plans only and stays tool-less.
+One implementing agent per task, from `execution.roles`, with the provider's own tools (and, in local mode, the operator's MCP servers). Many tasks run in parallel. No reviewer in C (D adds cross-provider review). The orchestrator plans only and stays tool-less.
 
 ## Provider requirements
-Claude Code stream-json control protocol and Codex `app-server`, versions pinned. Further agents through ACP (C15) from the worker agent registry (C16); local model servers through the proxy (C17). Mock adapter for all tests. Real calls only with `VF_MODEL_CALL_BUDGET` and operator approval. Usage recorded per turn.
+Your installed Claude Code (stream-json control protocol) and Codex (`app-server`) in local mode; pinned copies in the worker in isolated mode. Further agents through ACP (C15) from the agent registry (C16); local model servers (C17). Mock adapter for all tests. Real calls only with operator approval and `VF_MODEL_CALL_BUDGET`. Usage recorded per turn.
 
 ## Token efficiency considerations
 - Specialists receive the contract, compact upstream patch summaries and the workspace; never the conversation. They read files on demand instead of receiving them in the prompt.
@@ -95,17 +114,18 @@ Claude Code stream-json control protocol and Codex `app-server`, versions pinned
 
 ## Automated testing requirements
 - Contracts and bindings: approval invalidated by each bound field.
-- Worker: no `/mnt/*` drives, interop blocked, egress denied except the proxy, cross-project workspace and session-store access denied, process tree killed on cancel, orphan cleanup after crash.
+- Local mode: worktree creation, branch naming, base-commit warning, push denial, parallel sessions in separate worktrees, merge with and without conflicts, integration branch order, discard cleanup, orphan cleanup after restart.
+- Isolated mode: no `/mnt/*` drives, interop blocked, egress denied except the proxy, cross-project workspace and session-store access denied, process tree killed on cancel, orphan cleanup after crash.
 - Adapters: every event type from fixtures, approval round-trip, interrupt, malformed and truncated streams, unknown events, missing terminal event.
 - Exit gate adversarial cases: traversal, absolute paths, protected names, device names, NUL, oversize, too many files, secrets, hardlinks, symlinks, writes outside scope, changes to `.git`, CLI settings or hooks.
 - Scheduler: dependency order, blocked downstream on failure, lease conflicts.
 - End-to-end with the mock adapter on a synthetic repository; project tree byte-identical afterwards.
 
 ## Acceptance scenarios
-On a synthetic project with `agent_execution` enabled in a disposable catalog: approve a 3-task plan and run it; open a task session and watch tool calls live; one task's agent runs the project's tests inside the worker and fixes its own failure; a task that writes outside its scope gets its patch rejected; cancel one run and resume; restart mid-run and resume; inspect patches on the Changes page; confirm the source tree is unchanged; run the worker escape tests.
+On a synthetic project with `agent_execution` enabled in a disposable catalog, local mode: approve a 3-task plan with one action and run it; two independent tasks run in parallel on separate branches; open a session and watch tool calls live; one agent runs the tests and fixes its own failure; a task that touches a protected file shows a review-gate block; cancel one task and resume; restart mid-run and resume; merge one branch, merge the run's integration branch, discard another; the main branch changed only through those merges. Then one approved real run per provider. Isolated mode: the same plan through `vf-worker` after its escape tests pass.
 
 ## Definition of done
-C0–C11 `[x]` with tests (C12–C14 after B.5); full [TESTING.md](../TESTING.md) suite green; worker escape tests green; IMPLEMENTATION.md updated with mock and (if approved) real evidence for both providers.
+C0–C11 and C20–C25 `[x]` with tests, C18–C19 for parallel runs (C12–C14 after B.5; C4 and isolated-mode tests only when a project uses isolated mode); full [TESTING.md](../TESTING.md) suite green; IMPLEMENTATION.md updated with mock and approved real evidence for both providers in local mode.
 
 ## Dependencies on other milestones
 B for C0–C11. B.5 for C12–C14. C.5 and D build on it.
@@ -123,7 +143,8 @@ Runtime core (2026-12-15, uncommitted, 41 tests in `test_runtime.py`):
 Host-side `collect()` (legacy restricted mode) still honours repository-local Git configuration; worker sessions do not, because of the gate directory.
 
 ## Remaining work
-Install `vf-worker` only with operator approval. Implement the proxy, verify sandbox and platform-only configuration, pin both worker CLIs, extend `vf-check` with evidence and run escape tests before any separately approved provider smoke. C10 UI and C12–C14 remain outside this adapter pass.
+Next, in order: C20–C22 (local launcher, worktrees, your own CLI configuration), then one approved real local run per provider, C23–C25 (review gate on branches, merge, safeguards), C18–C19 (parallel dispatch and run view), C10. Isolated mode (proxy, driver-store mount decision, remaining escape test) only when a project needs it. C12–C14 after B.5.
 
 ## Known blockers
-The `vf-worker` distribution does not exist (WSL 2.6.3 installed, no distributions); creating it needs operator approval. Until the egress proxy exists, only the mock adapter may run in the worker. `var/foundry.db` is still at c320 and needs a backed-up upgrade to head (f520) before the app runs on it. WSL2 must be available on the operator machine (OD9). C12–C14 wait on B.5.
+None for local mode. Isolated mode: `vf-worker` is installed (2026-12-15) and passes 14 of 15 escape tests; it stays not ready because WSL mounts the Windows driver store read-only at `/usr/lib/wsl/drivers`, and the egress proxy does not exist. Both are deferred until a project chooses isolated mode. `var/foundry.db` needs a backed-up upgrade to head before the app runs on it.
+

@@ -3,13 +3,15 @@
 Status: `[ ]` pending. [Master roadmap](../MILESTONE.md). Design input: `agent-design/GUARDRAIL_POLICIES.md` §6–7, §16–17; [PAWNS.md](../PAWNS.md) for one example inventory.
 
 ## Purpose
-Let projects use approved external tools (MCP servers, Blender, Godot and others) under platform control, and let the studio director inspect assets and other project artifacts visually.
+Let projects use approved external tools (MCP servers, Blender, Godot, Meshy and others) under platform control, move assets in and out of the worker safely, and let the studio director inspect and approve assets visually. Design: [AGENT_RUNTIME.md §13–14](../AGENT_RUNTIME.md#13-assets-in-and-out-of-the-worker).
+
+> Revised 2026-12-15: in trusted local mode (default), agents already use the operator's own Blender MCP, Godot MCP and Meshy setup from Milestone C (C22). E's priority for local mode is the asset side: `assets.mode` (`copy`, `link`, `none`), the asset exit with previews and per-asset approval, Meshy job and cost tracking, and placement into the project. The worker-side tool rows below apply to isolated mode only.
 
 ## Expected user experience
 The Assets page shows a project's assets with previews: 3D models and animations for games, and suitable previews for software projects (images, diagrams, API schemas, UI screenshots, test reports). Tool recommendations from B.5 appear on the Projects page; the operator grants individual tools; agents can use only granted tools through the gateway.
 
 ## Prerequisites
-C (worker, session manager, contracts) and C.5 (workbench). B.5 tool recommendations are optional input. Read [SECURITY.md](../SECURITY.md) and [AGENT_RUNTIME.md](../AGENT_RUNTIME.md).
+C (session manager, contracts, local mode) and C.5 (workbench). B.5 tool recommendations are optional input. Read [SECURITY.md](../SECURITY.md) and [AGENT_RUNTIME.md](../AGENT_RUNTIME.md).
 
 ## Functional requirements
 | Status | Requirement |
@@ -17,8 +19,11 @@ C (worker, session manager, contracts) and C.5 (workbench). B.5 tool recommendat
 | `[ ]` | Project-specific tool discovery (detect configured tools and MCP declarations as data, never as configuration) |
 | `[ ]` | Controlled tool registry: operator-owned, versioned, hashed tool definitions with per-tool policy |
 | `[ ]` | MCP integration: platform-launched, vendored and hashed servers running inside the worker, exposed to the agent through the CLI's strict MCP configuration; read and run tools before write tools |
-| `[ ]` | Blender integration (operator-resolved executable in the worker, fixed scripts) |
-| `[ ]` | Godot integration (operator-resolved executable in the worker, fixed commands; headless Linux builds where possible) |
+| `[ ]` | Blender integration: pinned Linux build in the worker, background mode, allowlisted scripts, and a Blender MCP against a platform-started instance where it works headless (else the Windows worker) |
+| `[ ]` | Godot integration: pinned Linux (.NET) build in the worker, headless; Godot MCP server in the worker for both Claude Code and Codex; fixed commands for import, build, tests and export |
+| `[ ]` | Meshy integration: platform-owned MCP tool in the worker; API key held on the host and added by the egress proxy only to granted requests; per-use approval with expected cost; per-project budget; results through the asset exit |
+| `[ ]` | Read-only asset overlay into the worker (approved asset folders, LFS materialized by the platform, cached per project and revision) |
+| `[ ]` | Asset exit: declared output folder and manifest, type and size checks, hashes and provenance, preview, per-asset approval bound to hash, placement in the project's storage mode (Git, LFS or ignored folder), registry adapter update, headless engine import |
 | `[ ]` | Windows worker for Windows-only toolchains (Codex elevated Windows sandbox or a restricted local account), if a project needs one (OD11) |
 | `[ ]` | Operator-owned hooks for agent sessions (project hooks stay data) |
 | `[ ]` | Approved external development tools (linters, formatters, test runners) as typed invocations |
@@ -37,7 +42,7 @@ C (worker, session manager, contracts) and C.5 (workbench). B.5 tool recommendat
 Adapters per tool type behind one gateway interface. Previews render in the browser from files read through `checked()`. No live engine session is required for browsing.
 
 ## Security requirements
-Tool grants are an operator workflow, never a profile field or model output. Paid services (for example Meshy) off by default and need per-use approval. Write-capable MCP tools stay denied until separately approved. MCP server paths in project files are untrusted data.
+Tool grants are an operator workflow, never a profile field or model output. Paid services (for example Meshy) off by default and need per-use approval; their API keys never enter the worker. Assets leave the worker only through the asset exit; files changed inside the read-only overlay are rejected. Write-capable MCP tools stay denied until separately approved. MCP server paths in project files are untrusted data.
 
 ## Backend deliverables
 `tools.py` (registry, policy), `gateway.py` extensions for MCP and commands, `assets.py` (indexing, adapters, traceability).
@@ -46,7 +51,7 @@ Tool grants are an operator workflow, never a profile field or model output. Pai
 Assets page with Three.js viewer and animation player; tool grants view on Projects; software-project previews.
 
 ## Database requirements
-`tools`, `tool_versions`, `tool_grants`, `asset_index`, `asset_links`.
+`tools`, `tool_versions`, `tool_grants`, `asset_index`, `asset_links`, `asset_outputs` (hash, provenance, decision), `paid_usage` (Meshy jobs and cost).
 
 ## Agent responsibilities
 Art and animation specialists use granted tools only inside task contracts. Reviewers inspect asset validation results.
@@ -61,7 +66,7 @@ Asset metadata and dependency graphs are computed deterministically and summariz
 Tool policy denials, MCP gateway allow and deny, vendored-hash mismatch, executable resolution from operator config only, preview rendering with synthetic assets.
 
 ## Acceptance scenarios
-Synthetic game project: browse a model and play an animation; trace a source asset to its runtime file; a task uses a granted read-only tool, and a denied write tool fails closed. Synthetic web project: browse its UI screenshots and API schema.
+Synthetic game project: an agent writes a Blender script that produces a model, the model leaves through the asset exit, is previewed and approved, and is placed and imported by headless Godot; a Meshy request is approved, charged to the budget and its model arrives the same way; browse a model and play an animation; trace a source asset to its runtime file; a task uses a granted read-only tool, and a denied write tool fails closed. Synthetic web project: browse its UI screenshots and API schema.
 
 ## Definition of done
 All rows `[x]` on synthetic projects; no managed project tool executed.
