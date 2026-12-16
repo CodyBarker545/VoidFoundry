@@ -501,8 +501,9 @@ def _detached(root: Path, start: str, action):
     nothing it commits moves any ref. Always removed afterwards."""
     tmp = WORKTREES / "_merge" / str(uuid.uuid4())
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    lgit(["worktree", "add", "-q", "--detach", str(tmp), start], cwd=root, timeout=300)
     try:
+        # Inside the try: a worktree add that fails half way is still removed and pruned.
+        lgit(["worktree", "add", "-q", "--detach", str(tmp), start], cwd=root, timeout=300)
         return action(tmp)
     finally:
         git(["worktree", "remove", "--force", "--force", str(tmp)], cwd=root, check=False, timeout=120)
@@ -532,27 +533,98 @@ def merge(root: Path, branch: str, target: str, *, revision: str | None = None,
         if tip != target_revision:
             raise Moved("target_revision")
     rev = _pinned(root, branch, revision)
+    where = _writable_target(root, target)
+    message = f"Merge {branch} into {target} (Void Foundry)"
+    result = _detached(root, tip, lambda cwd: _merge_in(cwd, branch, message, rev))
+    if not result["merged"] or result.get("already"):
+        return result
+    result.update(target_before=tip, revision=rev)  # additive: what the integration record binds
+    _advance(root, ref, where, tip, result["commit"], "merge")
+    return result
+
+
+class NotRestored(GitError):
+    """The checked-out target could not be updated and could not be put back either, because
+    the target moved again in between: the operation was not undone (Milestone D)."""
+
+
+def _writable_target(root: Path, target: str) -> Path | None:
+    """The checkout holding `target`, if any. A session worktree is refused, a dirty checkout too."""
     where = checked_out(root).get(target)
     if where is not None:
         if Path(where).resolve().is_relative_to(WORKTREES.resolve()):
             raise PermissionError("target is checked out in a session worktree")
         if dirty(Path(where)):
             raise GitError("target checkout has uncommitted changes")
-    message = f"Merge {branch} into {target} (Void Foundry)"
-    result = _detached(root, tip, lambda cwd: _merge_in(cwd, branch, message, rev))
-    if not result["merged"] or result.get("already"):
-        return result
-    commit = result["commit"]
-    if not _update_refs(root, [f"update {ref} {commit} {tip}"]):
+    return where
+
+
+def _advance(root: Path, ref: str, where: Path | None, old: str, new: str, what: str):
+    """Move `ref` from `old` to `new` by compare-and-swap (Moved if it is no longer `old`:
+    nothing changed), then bring a checkout of it to `new` with a two-tree `read-tree -u -m`.
+    If that fails, the ref is put back by a second compare-and-swap; if the target moved again
+    in between, that swap-back fails too and NotRestored says the `what` was not undone."""
+    if not _update_refs(root, [f"update {ref} {new} {old}"]):
         raise Moved("target_revision")
-    if where is not None:
-        try:
-            git(["read-tree", "-u", "-m", tip, commit], cwd=Path(where), timeout=300)
-        except GitError:
-            # The checkout changed under us: put the target back exactly as it was.
-            _update_refs(root, [f"update {ref} {tip} {commit}"])
-            raise GitError("target checkout could not be updated; the merge was reverted") from None
+    if where is None:
+        return
+    try:
+        git(["read-tree", "-u", "-m", old, new], cwd=Path(where), timeout=300)
+    except GitError:
+        if _update_refs(root, [f"update {ref} {old} {new}"]):
+            raise GitError(f"target checkout could not be updated; the {what} was reverted") from None
+        raise NotRestored(f"target checkout could not be updated and the target moved again; "
+                          f"the {what} was not reverted") from None
+
+
+def _contains(root: Path, ancestor: str, tip: str) -> bool:
+    return git(["merge-base", ancestor, tip], cwd=root, check=False).strip() == ancestor
+
+
+def revert(root: Path, target: str, merge_commit: str) -> dict:
+    """Roll back a Void Foundry merge on `target` with `git revert -m 1 <merge_commit>`.
+
+    Allowed only while `merge_commit` is the target tip or an ancestor of it. The revert commit
+    is built in a temporary worktree detached at the current tip, never in a live checkout, and
+    the target moves by compare-and-swap exactly like a merge (Moved if it moved meanwhile).
+    A revert that conflicts with later commits is aborted and changes nothing.
+    Returns reverted, commit (the revert commit), conflicts, reason and target_before."""
+    root, target = Path(root), valid_target(target)
+    if not REV.fullmatch(merge_commit or ""):
+        raise ValueError("invalid revision")
+    ref = f"refs/heads/{target}"
+    tip = git(["rev-parse", "--verify", f"{ref}^{{commit}}"], cwd=root).strip()
+    refused = dict(reverted=False, commit=None, conflicts=[], target_before=tip)
+    if not git(["rev-parse", "-q", "--verify", f"{merge_commit}^2"], cwd=root, check=False).strip():
+        return dict(refused, reason="not_a_merge")
+    if not _contains(root, merge_commit, tip):
+        return dict(refused, reason="not_on_target")
+    where = _writable_target(root, target)
+
+    def build(cwd):
+        lgit(["revert", "-m", "1", "--no-edit", merge_commit], cwd=cwd, check=False, timeout=300)
+        after = head(cwd)
+        if after != tip:
+            return dict(reverted=True, commit=after, conflicts=[], reason=None)
+        conflicts = [p for p in git(["diff", "--name-only", "--diff-filter=U", "-z"], cwd=cwd,
+                                    check=False).split("\0") if p]
+        git(["revert", "--abort"], cwd=cwd, check=False)
+        return dict(reverted=False, commit=None, conflicts=conflicts, reason="conflict" if conflicts else "empty")
+
+    result = _detached(root, tip, build)
+    result["target_before"] = tip
+    if result["reverted"]:
+        _advance(root, ref, where, tip, result["commit"], "revert")
     return result
+
+
+def drop_branch(root: Path, name: str, commit: str) -> bool:
+    """Delete a Void Foundry integration branch by compare-and-swap: only while its tip is still
+    `commit` and it is not checked out anywhere. False (nothing changed) otherwise."""
+    root, name = Path(root), valid_target(name)
+    if not REV.fullmatch(commit or "") or name in checked_out(root):
+        return False
+    return _update_refs(root, [f"delete refs/heads/{name} {commit}"])
 
 
 def integrate(root: Path, name: str, base: str, branches: list[str],
@@ -585,7 +657,7 @@ def integrate(root: Path, name: str, base: str, branches: list[str],
             if not result["merged"]:
                 return dict(branch=name, merged=merged, failed=branch, conflicts=result["conflicts"])
             merged.append(branch)
-        return dict(branch=name, merged=merged, failed=None, conflicts=[], commit=head(cwd))
+        return dict(branch=name, merged=merged, failed=None, conflicts=[], commit=head(cwd), revisions=pins)
 
     result = _detached(root, base, run)
     if result["failed"]:
@@ -612,6 +684,13 @@ def branch_patch(root: Path, base: str, branch: str) -> tuple[str, str]:
     if not REV.fullmatch(base):
         raise ValueError("invalid base revision")
     tip = git(["rev-parse", "--verify", f"refs/heads/{valid_target(branch)}^{{commit}}"], cwd=Path(root)).strip()
+    return tip, revision_patch(root, base, tip)
+
+
+def revision_patch(root: Path, base: str, revision: str) -> str:
+    """sha256 of the platform diff from `base` to `revision` (the same diff branch_patch hashes)."""
+    if not REV.fullmatch(base) or not REV.fullmatch(revision):
+        raise ValueError("invalid revision")
     diff = git_bytes(["diff", "--binary", "--full-index", "--no-renames", "--no-textconv", "--no-ext-diff",
-                      base, tip], cwd=Path(root))
-    return tip, hashlib.sha256(diff).hexdigest()
+                      base, revision], cwd=Path(root))
+    return hashlib.sha256(diff).hexdigest()

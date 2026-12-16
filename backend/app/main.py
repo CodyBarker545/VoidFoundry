@@ -19,7 +19,7 @@ from .sessions import SessionManager
 from .worker import WslWorker
 from .worker_agents import load_registry
 from .local import LocalWorker
-from . import branches
+from . import branches, integration
 from .profiles import profiles
 from . import intelligence, onboarding
 from .registry import seed_profiles
@@ -92,6 +92,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
         app.state.sessions = SessionManager(engine, worker or WslWorker(),
                                             factories if adapters is None else adapters, app.state.budget,
                                             local=local, runtime_agents=runtime_agents)
+        app.state.integrations = integration.Integrations(engine, app.state.sessions)
         app.state.executor = Executor(engine, app, sessions=None if restricted_mode else app.state.sessions)
         app.state.executor.recover()
         if os.environ.get("VF_SCHEDULER", "1") != "0":
@@ -100,6 +101,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
             yield
         finally:
             app.state.executor.stop()
+            app.state.integrations.join(timeout=600)  # post-integration validations in flight
             for index in app.state.indexes.values():
                 index.conn.close()
             engine.dispose()
@@ -110,6 +112,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
     api.include_router(intelligence.router(engine))
     api.include_router(tasks.router(engine))
     api.include_router(branches.router(engine))
+    api.include_router(integration.router(engine))
     api.include_router(__import__("backend.app.workbench", fromlist=("router",)).router(engine))
 
     @api.get("/api/health")

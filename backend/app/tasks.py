@@ -61,8 +61,10 @@ def validation_view(s, execution_id: str):
                        integrity=[{k: f.get(k) for k in ("rule", "path", "detail", "test")} for f in r.integrity])
                   for r in runs],
         corrections=[dict(round=c.round, reason=c.reason, items=len(c.items)) for c in rounds],
-        escalation=dict(trigger=escalation.trigger, reason=escalation.reason, options=escalation.package["options"],
-                        resolution=escalation.resolution) if escalation else None)
+        escalation=dict(id=escalation.id, trigger=escalation.trigger, reason=escalation.reason,
+                        options=escalation.package["options"], resolution=escalation.resolution,
+                        note=escalation.note, resolved_by=escalation.resolved_by,
+                        resolved_at=escalation.resolved_at) if escalation else None)
 
 
 def run_view(run):

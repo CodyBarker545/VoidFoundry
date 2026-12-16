@@ -178,6 +178,9 @@ class ValidationSetup(Strict):
     profile: ValidationProfile
     correction: CorrectionPolicy = CorrectionPolicy()
     review: ReviewPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Revert a merge automatically when its post-integration validation fails (default off).
+    # Left out of the dump (and the policy hash) while off, so existing approvals stay valid.
+    revert_on_failure: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class ProjectSpec(BaseModel):

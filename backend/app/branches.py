@@ -12,6 +12,7 @@ the patch hash and the merge target; no route accepts provider output. For proje
 confirm-on-blocked behaviour.
 """
 from graphlib import TopologicalSorter
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import Field
@@ -22,6 +23,7 @@ from .telemetry import normalize
 from . import database as db
 from .chat import guard
 from .gitsafe import GitError, git
+from .local import NotRestored
 from .planning import Strict
 from .plans import PlanBody
 from .sessions import SessionError
@@ -34,6 +36,12 @@ class MergeRequest(Strict):
 
 class IntegrateRequest(Strict):
     confirm: bool = False
+
+
+class ResolveEscalation(Strict):
+    """The operator's decision on an escalation. Only this human route resolves one."""
+    decision: Literal["accept_and_hold", "discard", "resume_with_note"]
+    note: str | None = Field(default=None, max_length=2000)
 
 
 class ApproveChange(Strict):
@@ -55,7 +63,8 @@ def router(engine):
     def fail(exc):
         if isinstance(exc, SessionError):
             raise HTTPException(409, dict(code=exc.code, detail=exc.detail)) from None
-        code = ("dirty_target" if "uncommitted" in str(exc) else
+        code = ("not_restored" if isinstance(exc, NotRestored) else
+                "dirty_target" if "uncommitted" in str(exc) else
                 "exists" if "already exists" in str(exc) else "git")
         raise HTTPException(409, dict(code=code)) from None  # never echo Git output
 
@@ -113,7 +122,38 @@ def router(engine):
                     files=last.data.get("files") if last else 0,
                     findings=last.data.get("violations", []) if last else [],
                     provider=row.provider, telemetry=normalize(row.provider, row.usage),
-                    reviews=reviews, approval=approval_view(request, project_id, session_id, spec))
+                    reviews=reviews, approval=approval_view(request, project_id, session_id, spec),
+                    escalation=escalation_view(request, session_id))
+
+    def escalation_view(request, session_id):
+        """Additive (Milestone D): the latest escalation of this session, with its resolution."""
+        with Session(engine) as s:
+            esc = s.scalar(select(db.Escalation).filter_by(session_id=session_id)
+                           .order_by(db.Escalation.created_at.desc()).limit(1))
+            if esc is None:
+                return None
+            return escalation_out(request, esc)
+
+    def escalation_out(request, esc):
+        return dict(id=esc.id, execution_id=esc.execution_id, session_id=esc.session_id, trigger=esc.trigger,
+                    reason=esc.reason, options=esc.package.get("options", []), resolution=esc.resolution,
+                    note=esc.note, resolved_by=esc.resolved_by, resolved_at=esc.resolved_at,
+                    branch=request.app.state.sessions.branch_state(esc.session_id, esc.resolution))
+
+    @api.post("/escalations/{escalation_id}/resolve")
+    def resolve_escalation(request: Request, project_id: str, escalation_id: str, data: ResolveEscalation,
+                           spec=Depends(project)):
+        """Human only: the operator's decision on a held branch's escalation."""
+        try:
+            request.app.state.sessions.resolve_escalation(escalation_id, project_id, data.decision, data.note)
+        except SessionError as exc:
+            if exc.code == "missing":
+                raise HTTPException(404) from None
+            fail(exc)
+        except (GitError, OSError) as exc:
+            fail(exc)
+        with Session(engine) as s:
+            return dict(escalation=escalation_out(request, s.get(db.Escalation, escalation_id)))
 
     @api.post("/sessions/{session_id}/approval")
     def approve(request: Request, project_id: str, session_id: str, data: ApproveChange, spec=Depends(project)):
@@ -139,10 +179,14 @@ def router(engine):
     def merge(request: Request, project_id: str, session_id: str, data: MergeRequest, spec=Depends(project)):
         try:
             target = data.target or git(["symbolic-ref", "--short", "HEAD"], cwd=spec.root).strip()
-            return request.app.state.sessions.merge(session_id, project_id, spec.root, target, confirm=data.confirm,
-                                                    spec=spec, profiles=request.app.state.profiles)
+            result = request.app.state.sessions.merge(session_id, project_id, spec.root, target,
+                                                      confirm=data.confirm, spec=spec,
+                                                      profiles=request.app.state.profiles)
         except (SessionError, GitError, ValueError, PermissionError) as exc:
             fail(exc)
+        # Milestone D: post-integration validation of the merge commit, in the background.
+        request.app.state.integrations.validate_later(result.get("integration_id"), spec)
+        return result
 
     @api.post("/sessions/{session_id}/discard")
     def discard(request: Request, project_id: str, session_id: str, spec=Depends(project)):
@@ -175,10 +219,12 @@ def router(engine):
         if not sids:
             raise HTTPException(409, dict(code="empty"))
         try:
-            return request.app.state.sessions.integrate(project_id, spec.root, f"vf/run-{run_id}",
-                                                        run.selection["base_revision"], sids, confirm=data.confirm,
-                                                        spec=spec, profiles=request.app.state.profiles)
+            result = request.app.state.sessions.integrate(
+                project_id, spec.root, f"vf/run-{run_id}", run.selection["base_revision"], sids,
+                confirm=data.confirm, spec=spec, profiles=request.app.state.profiles, run_id=run_id)
         except (SessionError, GitError, ValueError, PermissionError) as exc:
             fail(exc)
+        request.app.state.integrations.validate_later(result.get("integration_id"), spec)
+        return result
 
     return api

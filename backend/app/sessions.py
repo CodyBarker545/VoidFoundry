@@ -43,6 +43,7 @@ from .events import event
 from .execution import OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
 from . import local as localmode
+from . import integration
 from .telemetry import accumulate, normalize
 from .scope import writable
 from .secretscan import find_secret
@@ -55,6 +56,7 @@ PLATFORM = "platform"
 SESSION_GRANT = "operator-session-grant"
 DECISIONS = ("allow", "allow_session", "deny")
 KEPT = ("proposed", "blocked")  # local-mode outcomes whose branch waits for merge or discard
+ESCALATION_DECISIONS = ("accept_and_hold", "discard", "resume_with_note")
 CONTRACT = "task-contract"
 MAX_DENIALS = 10
 LIVE_STATES = ("starting", "active")
@@ -633,7 +635,8 @@ class SessionManager:
                 stale = list(dict.fromkeys([*stale, "target"]))  # an approval must name its target
             state = "stale" if stale else "approved"
         return dict(state=state, stale=stale, current=binding,
-                    approved=dict(at=latest.created_at, revision=latest.revision, patch_sha256=latest.patch_sha256,
+                    approved=dict(id=latest.id, at=latest.created_at, revision=latest.revision,
+                                  patch_sha256=latest.patch_sha256,
                                   target=latest.target, target_revision=latest.target_revision,
                                   revoked_at=latest.revoked_at) if latest else None)
 
@@ -670,7 +673,60 @@ class SessionManager:
         if state["state"] != "approved":
             raise SessionError(f"approval_{state['state']}", ",".join(state["stale"]))
         return dict(revision=state["approved"]["revision"], target=state["approved"]["target"],
-                    target_revision=state["approved"]["target_revision"])
+                    target_revision=state["approved"]["target_revision"], approval_id=state["approved"]["id"],
+                    patch_sha256=state["approved"]["patch_sha256"])
+
+    # ------------------------------------------------------------ escalation resolution (D)
+    def _resume_pending(self, sid: str):
+        """A human resolved this branch's escalation with resume_with_note: the current branch
+        state is not what they want merged, so merge and integrate refuse it (discard still works)."""
+        with Session(self.engine) as s:
+            latest = s.scalar(select(db.Escalation).filter_by(session_id=sid)
+                              .order_by(db.Escalation.created_at.desc()).limit(1))
+        if latest is not None and latest.resolution == "resume_with_note":
+            raise SessionError("escalation_resume", "the escalation was resolved with resume_with_note")
+
+    def branch_state(self, sid: str, resolution: str | None) -> str:
+        """held | resume_pending | discarded | merged | none: the branch after an escalation decision."""
+        row = self.row(sid)
+        if row is None or row.state != "ended" or self.local is None:
+            return "none"
+        if row.outcome in KEPT:
+            return "resume_pending" if resolution == "resume_with_note" else "held"
+        return row.outcome if row.outcome in ("discarded", "merged") else "none"
+
+    def resolve_escalation(self, eid: str, project_id: str, decision: str, note: str | None) -> dict:
+        """The operator's decision on an escalation (human only: the route is the only caller and
+        no provider output reaches it). accept_and_hold keeps the branch held for the normal merge
+        decision (confirm, and a change approval with a validation section); discard deletes the
+        branch and its worktree; resume_with_note records the note and keeps the branch, which
+        merge and integrate then refuse until it is discarded or worked on again."""
+        if decision not in ESCALATION_DECISIONS:
+            raise SessionError("decision", "unknown decision")
+        note = (note or "").strip() or None
+        if decision == "resume_with_note" and note is None:
+            raise SessionError("note", "resume_with_note needs a note")
+        if note is not None and find_secret(note):
+            raise SessionError("secret", "the note contains a credential value")
+        with self.merge_lock:
+            with Session(self.engine) as s:
+                esc = s.get(db.Escalation, eid)
+                execution = s.get(db.TaskExecution, esc.execution_id) if esc is not None else None
+                if esc is None or execution is None or execution.project_id != project_id:
+                    raise SessionError("missing", "no such escalation")
+                if esc.resolution is not None:
+                    raise SessionError("resolved", "this escalation was already resolved")
+                sid = esc.session_id
+            row = self.row(sid)
+            held = (row is not None and row.state == "ended" and row.outcome in KEPT and self.local is not None
+                    and (row.workspace or {}).get("user") == localmode.LOCAL_USER)
+            if decision == "discard" and held:
+                self.discard_branch(sid, project_id)
+            with Session(self.engine) as s, s.begin():
+                esc = s.get(db.Escalation, eid)
+                esc.resolution, esc.note, esc.resolved_by, esc.resolved_at = decision, note, OPERATOR, db.now()
+        self._record(sid, event("session.warning", code="escalation_resolved", decision=decision))
+        return dict(id=eid, resolution=decision, branch=self.branch_state(sid, decision))
 
     def merge(self, sid: str, project_id: str, root, target: str, *, confirm: bool = False,
               spec=None, profiles=None) -> dict:
@@ -681,6 +737,7 @@ class SessionManager:
             row, ref = self.kept(sid, project_id)
             if row.outcome == "blocked" and not confirm:
                 raise SessionError("findings", "review-gate findings must be confirmed before merging")
+            self._resume_pending(sid)
             pins = self._require_approval(sid, project_id, spec, profiles, target) or {}
             try:
                 # The approved commit is merged by SHA, and only if the target is still at its tip.
@@ -691,6 +748,16 @@ class SessionManager:
             self._record(sid, event("session.warning", code="merged" if result["merged"] else "merge_conflict",
                                     target=target, conflicts=result["conflicts"][:100],
                                     confirmed_findings=row.outcome == "blocked"))
+            if result["merged"] and not result.get("already"):
+                # Milestone D: every merge that wrote a commit is recorded for post-integration
+                # validation and rollback.
+                member = dict(session_id=sid, branch=ref.branch, revision=result["revision"],
+                              patch_sha256=pins.get("patch_sha256") or localmode.revision_patch(
+                                  root, row.base_revision, result["revision"]),
+                              approval_id=pins.get("approval_id"))
+                result["integration_id"] = integration.record(
+                    self.engine, project_id=project_id, kind="merge", session_id=sid, target=target,
+                    target_before=result["target_before"], merge_commit=result["commit"], members=[member])
             if result["merged"]:
                 if pins and localmode.branch_tip(root, ref.branch) != pins["revision"]:
                     # The branch moved after the approved commit: keep it (its new commits were not
@@ -708,25 +775,38 @@ class SessionManager:
         self._update(sid, outcome="discarded")
 
     def integrate(self, project_id: str, root, name: str, base: str, sids: list[str], *,
-                  confirm: bool = False, spec=None, profiles=None) -> dict:
+                  confirm: bool = False, spec=None, profiles=None, run_id: str | None = None) -> dict:
         """Integration branch for a run: session branches merged in the given (dependency) order.
         With a validation section every branch needs a current change approval."""
         with self.merge_lock:
-            branches, revisions, targets = [], [], []
+            branches, revisions, targets, members = [], [], [], []
             for sid in sids:
                 row, ref = self.kept(sid, project_id)
                 if row.outcome == "blocked" and not confirm:
                     raise SessionError("findings", "review-gate findings must be confirmed before merging")
+                self._resume_pending(sid)
                 pins = self._require_approval(sid, project_id, spec, profiles, None, integration=True) or {}
                 branches.append(ref.branch)
                 revisions.append(pins.get("revision"))
+                members.append(dict(session_id=sid, branch=ref.branch, base_revision=row.base_revision,
+                                    patch_sha256=pins.get("patch_sha256"), approval_id=pins.get("approval_id")))
                 if pins:
                     # Re-verified inside the transaction that creates the integration branch.
                     targets.append((pins["target"], pins["target_revision"]))
             try:
-                return localmode.integrate(root, name, base, branches, revisions, targets)
+                result = localmode.integrate(root, name, base, branches, revisions, targets)
             except localmode.Moved as exc:
                 raise SessionError("approval_stale", exc.what) from None
+            if not result["failed"]:
+                for member, rev in zip(members, result["revisions"], strict=True):
+                    member["revision"] = rev
+                    member["patch_sha256"] = member["patch_sha256"] or localmode.revision_patch(
+                        root, member.pop("base_revision"), rev)
+                    member.pop("base_revision", None)
+                result["integration_id"] = integration.record(
+                    self.engine, project_id=project_id, kind="integrate", run_id=run_id, target=name,
+                    target_before=base, merge_commit=result["commit"], members=members)
+            return result
 
     # ------------------------------------------------------------ restart
     def recover(self, project_ids=()) -> None:
