@@ -160,3 +160,46 @@ test("run view shows parallel sessions live, opens a timeline and cancels one or
   fireEvent.click(screen.getByText("Cancel all"));
   await waitFor(() => expect(calls.some(c => c.url === "/api/projects/p/runs/r1/cancel" && c.method === "POST")).toBe(true));
 });
+
+test("run view shows validation attempts, corrections and an escalation that must be confirmed", async () => {
+  const session = { id: "s3", state: "ended", outcome: "blocked", live: false, provider: "claude", model: null, mode: "ask",
+    turns: 2, tool_calls: 3, denials: 0, waiting_approvals: 0, branch: "vf/s3", error: null, last_event: null,
+    telemetry: { uncached_input: null, cache_write: null, cache_read: null, output: null, requests: null, cli_cost_usd: null,
+      unavailable: [] } };
+  const failure = { check: "tests", cls: "test", detail: "test_regression", test: "tests/test_calc.py::test_add", route: "agent" };
+  const attempt = (n: number) => ({ attempt: n, passed: false, revision: `abc${n}`, seconds: 3, patch_lines: 4, gate: 0,
+    checks: [{ name: "tests", kind: "test", exit_code: 1, total: 2, timed_out: false, missing: false,
+      evidence: "E   assert -1 == 5" }], failures: [failure], integrity: [] });
+  const validation = { attempts: [attempt(1), attempt(2)],
+    corrections: [{ round: 1, reason: "correction round 1 of 2", items: 1 }],
+    escalation: { trigger: "ineffective_correction", reason: "the same failures are still open after a correction",
+      options: ["extend corrections (operator)", "abandon"], resolution: null } };
+  const entries = [{ task_key: "fix", execution: { ...execution, id: "e3", task_key: "fix", output: { status: "blocked",
+    summary: "", branch: "vf/s3", findings: [], validation: { status: "escalated" } } }, session, validation }];
+  const posts: { url: string; body: unknown }[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const ok = (data: unknown, status = 200) => ({ ok: status < 400, status, json: async () => data });
+    if (init?.method === "POST") {
+      posts.push({ url, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      return ok({ merged: true, commit: "0123456789abcdef", conflicts: [] });
+    }
+    if (url.endsWith("/branches")) return ok({ current: "main", branches: ["main"] });
+    if (url.includes("/runs/r1")) return ok({ id: "r1", plan_version: 1, state: "completed", tasks: ["fix"],
+      base_revision: "b", detail: null, created_at: "", entries, concurrency: 2, mode: "local" });
+    return ok({ executions: [], runs: [{ id: "r1", plan_version: 1, state: "completed", tasks: [], base_revision: "b",
+      detail: null, created_at: "" }], policy: { ...policy, mode: "local", allow_full_access: false } });
+  });
+  wrap(<PlanActivity projectId="p" conversationId="c" version={1} approved enabled onChange={() => {}} />);
+  expect(await screen.findByLabelText("Validation")).toBeTruthy();
+  expect(screen.getByText("validation escalated")).toBeTruthy();
+  expect(screen.getAllByText(/test regression/)).toHaveLength(2);
+  expect(screen.getAllByText(/sent to the agent/)).toHaveLength(2);
+  expect(screen.getByText(/Round 1: 1 item\(s\) sent back to the same session/)).toBeTruthy();
+  expect(screen.getByText(/the same failures are still open after a correction/)).toBeTruthy();
+  expect(screen.queryByText(/review gate:/)).toBeNull();  // held by the escalation, not by gate findings
+  const merge = await screen.findByText("Merge into main") as HTMLButtonElement;
+  expect(merge.disabled).toBe(true);
+  fireEvent.click(screen.getByText("I reviewed the escalation and want to merge anyway"));
+  fireEvent.click(merge);
+  await waitFor(() => expect(posts.find(p => p.url.endsWith("/s3/merge"))?.body).toEqual({ confirm: true }));
+});

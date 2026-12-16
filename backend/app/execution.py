@@ -131,7 +131,12 @@ def policy_hash(spec) -> str:
     for name, default in RUNTIME_DEFAULTS.items():
         if execution.get(name) == default:
             del execution[name]
-    return digest(dict(permissions=spec.permissions.model_dump(mode="json"), execution=execution))
+    bound = dict(permissions=spec.permissions.model_dump(mode="json"), execution=execution)
+    # A validation profile binds approvals only when one is set, so existing approvals stay valid;
+    # changing the checks or the correction limit invalidates them (Milestone D).
+    if getattr(spec, "validation", None) is not None:
+        bound["validation"] = spec.validation.model_dump(mode="json")
+    return digest(bound)
 
 
 def current_bindings(spec, profiles, body: PlanBody) -> dict:
@@ -891,8 +896,11 @@ class Executor:
             if state == "completed" and out.get("branch"):  # local mode: the work is on a branch
                 text = (f"**{name}** finished task `{ex.task_key}` (attempt {ex.attempt}). " + {
                     "proposed": f"Changes are on branch `{out['branch']}` for your review; nothing is merged yet.",
-                    "blocked": f"Changes are on branch `{out['branch']}`, held by {len(out.get('findings') or [])} "
-                               "review-gate finding(s) that you must confirm before merging.",
+                    "blocked": (f"Changes are on branch `{out['branch']}`, held for your decision: validation "
+                                f"escalated ({out['validation']['escalation']['reason']}). Confirm before merging."
+                                if (out.get("validation") or {}).get("status") == "escalated" else
+                                f"Changes are on branch `{out['branch']}`, held by {len(out.get('findings') or [])} "
+                                "review-gate finding(s) that you must confirm before merging."),
                 }.get(out.get("status"), "No file changes were needed."))
             elif state == "completed":
                 text = (f"**{name}** finished task `{ex.task_key}` (attempt {ex.attempt}). "
