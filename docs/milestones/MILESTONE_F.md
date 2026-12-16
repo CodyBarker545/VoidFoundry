@@ -48,6 +48,8 @@ Permission changes stay in a distinct operator workflow. Audit log is append-onl
 ## Frontend deliverables
 Analytics, Knowledge, Settings and management pages.
 
+Sprint 1 verified that Analytics displays session tool calls and denials in totals, provider and model breakdowns, and individual rows when the listing includes them. Live counter display awaits the backend addition.
+
 ## Database requirements
 `evaluation_runs`, `benchmark_results`, `human_ratings`, `audit_log`, usage aggregation views.
 

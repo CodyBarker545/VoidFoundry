@@ -69,6 +69,7 @@ test("lists runs newest first and fetches checks, corrections and resolutions on
   ] }));
   const corrected = within((await screen.findByText("corrected")).closest("li")!);
   expect(corrected.getByText("passed")).toBeTruthy();
+  expect(corrected.getByRole("status", { name: "Validation status" }).textContent).toBe("passed");
   expect(corrected.getByLabelText("Attempt 1 checks").textContent).toContain("unit tests · test · exit 1");
   expect(corrected.getByLabelText("Attempt 2 checks").textContent).toContain("exit 0 · 4 tests");
   expect(corrected.getByLabelText("Attempt 1 failures").textContent).toContain("test · test regression");

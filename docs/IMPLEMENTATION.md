@@ -14,6 +14,44 @@ Dated verification evidence. Milestone definitions and status are in [MILESTONE.
 
 The requested four-worker runs could not start or set up fixtures due to Windows temp-directory access denials. The escalation request failed. Test discovery collected 163 focused cases. Direct synthetic smoke checks passed for readiness and activation, review defaults, validation requirement persistence and hashing, selective scheduling from stored attempts, baseline capture and guarded acceptance, candidate compatibility, and the added policy and session fields. The separate full selective-worker smoke could not create its synthetic Git workspace. The final disposable upgrade to head, schema check, downgrade to k570, re-upgrade and schema check passed. Windows denied appending to the shared contract and its escalation request failed. The feature 1 handoff stays there, and [contract additions](SPRINT1_CONTRACT_ADDITIONS.md) contain features 2?7.
 
+## December 16, 2026 · Sprint 1 frontend accessibility and integration follow-up
+
+Reverting an integration updates the parent status from the returned record. Readiness, integration, validation and escalation states have named status announcements. Escalation actions remain native buttons outside the alert itself. A rendered workbench test verifies the operator-action message when a merge succeeds but its integration record cannot be saved.
+
+## December 16, 2026 · Sprint 1 candidate comparison
+
+Tasks can compare two attempts with different providers, with compatibility enforced by the backend. The table shows each branch, revision, patch hash, validation and review. It shows a changed-file count when the existing task patch matches the reported hash. Line counts, a reviewer recommendation and winner selection with discard await a contract.
+
+## December 16, 2026 · Sprint 1 validation baselines
+
+Validation lists project baselines and measures a new one after confirmation. Task and integration results show measured regressions. The operator can confirm acceptance on a task attempt and see the returned decision. The acceptance route takes an empty body, so a persisted operator note awaits a contract.
+
+## December 16, 2026 · Sprint 1 selective re-run
+
+The run view lists failed, cancelled or held seeds before asking for confirmation. It lists the server's full task selection after queueing and links to the new attempts. An authoritative list of overlapping and dependent tasks before dispatch awaits a preview contract.
+
+## December 16, 2026 · Sprint 1 validation requirements
+
+The Requirements tab lists proposals and approved checks. Discovery, rejection and approval require an explicit click and confirmation. Approval records a command supplied by the operator and uses the proposal's check kind.
+
+## December 16, 2026 · Sprint 1 review defaults
+
+Settings shows the effective review mode, protected paths, line threshold and operator override from the task policy. Review and merge display the backend's reason when a current cross-provider review is required. The current review response does not identify which protected path or line threshold triggered the requirement.
+
+The full frontend suite passed with 132 tests across 15 files. Fixtures cover the published API shapes. The production build passed. The browser flows have not been exercised against a running sprint backend.
+
+## December 16, 2026 · Sprint 1 analytics session counters
+
+Analytics displays tool calls and denials from the session listing. A mixed-response fixture verifies totals, provider and model breakdowns, per-session counts, reported zeroes and missing values. The totals now describe availability in terms of which sessions report each metric.
+
+All six Analytics tests passed in the 123-test frontend suite, and the production build passed. The current backend listing still omits both fields, so live counter display awaits the backend addition.
+
+## December 16, 2026 · Sprint 1 project readiness on Projects
+
+Projects reads the selected project's readiness independently of chat availability. The checklist shows statuses, details and paths, including uncommitted files. The operator can refresh, review prior activation records and confirm a level 1 record with an optional note when all checks allow it. Execution state and the transition from activated to active come from the API. Levels 2–4 remain separate decisions.
+
+Mock verification covered seven readiness cases and five Projects and App tests in the 122-test frontend suite. The production build passed. Live readiness and activation against the backend are unverified.
+
 ## December 16, 2026 · Milestone D round 2 fixes: revert outcome, record failure, refusal tests (mock only, branch `c-local`, Claude lane)
 
 **1. A failed revert keeps the validation outcome** (`integration.py` `Integrations.revert`, Alembic `k570`, `database.Integration.revert_reason`). New nullable `integrations.revert_reason` holds the fixed code of the last refused revert (cleared by a successful one). A refusal from `merged`, `validated` or `revert_failed` sets `state` `revert_failed` and `reason` as before (and `revert_reason` to the same code). A refusal from `validation_failed` (also after an automatic `revert_on_failure` revert that was refused) leaves `state` `validation_failed` and `reason` `checks_failed` or `validation_error` untouched and sets only `revert_reason`; `can_revert` stays true. Response shape change, exactly: the `Integration` object gains `revert_reason: string | null`. `state` values and meanings are unchanged, except that `validation_failed` is now also what a failed revert of a validation-failed merge shows (before, it became `revert_failed` and lost `checks_failed`). The 409 revert body is unchanged.

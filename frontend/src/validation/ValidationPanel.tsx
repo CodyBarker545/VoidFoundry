@@ -1,9 +1,11 @@
 import { EscalationPanel, type Escalation } from "../escalation/EscalationPanel";
+import { Regressions, type Regression } from "./Regressions";
 
 /** Milestone D: platform validation, correction rounds and escalation for one task attempt. */
 type ValidationFailure = { check: string; cls: string; detail: string; test: string | null; route: string };
 type IntegrityFinding = { rule: string; path: string; detail: string; test?: string | null };
 type ValidationAttempt = {
+  id?: string; regression?: Regression | null;
   attempt: number; passed: boolean; revision: string; seconds: number; patch_lines: number; gate: number;
   checks: { name: string; kind: string; exit_code: number | null; total: number | null; timed_out: boolean;
             missing: boolean; evidence: string | null }[];
@@ -28,13 +30,15 @@ export function ValidationPanel({ v, base, onResolved }: {
   return <div className="validation" aria-label="Validation">
     <div className="exec-bar">
       <b>Validation</b>
-      <span className={`state ${status === "passed" ? "completed" : status === "not validated" ? "" : "failed"}`}>{status}</span>
+      <span role="status" aria-label="Validation status" className={`state ${status === "passed" ? "completed" : status === "not validated" ? "" : "failed"}`}>{status}</span>
       <small>{v.attempts.length} attempt(s) · {v.corrections.length} correction round(s)</small>
     </div>
-    <ol className="attempts">{v.attempts.map(a => <li key={a.attempt}>
+    <ol className="attempts">{v.attempts.map(a => <li key={a.id ?? a.attempt}>
       Attempt {a.attempt} · <code>{a.revision}</code> · {a.passed ? "passed" : `failed · ${a.failures.length} failure(s)`}
       {a.integrity.length > 0 && <> · <span className="warn">{a.integrity.length} test-integrity finding(s)</span></>}
       {a.gate > 0 && <> · <span className="warn">{a.gate} gate violation(s)</span></>} · {a.seconds}s
+      {a.regression && <Regressions regression={a.regression} onAccepted={onResolved}
+        endpoint={base && a.id ? `${base}/validation-runs/${encodeURIComponent(a.id)}/accept-regressions` : undefined} />}
       {a.failures.length > 0 && <ul aria-label={`Attempt ${a.attempt} failures`}>{a.failures.map((f, i) =>
         <li key={i}><span className={f.route === "none" ? "" : "warn"}>{f.cls}</span> · {f.detail.replaceAll("_", " ")}
           {f.test ? <> · <code>{f.test}</code></> : <> · check <code>{f.check}</code></>} · {ROUTE[f.route] ?? f.route}</li>)}</ul>}

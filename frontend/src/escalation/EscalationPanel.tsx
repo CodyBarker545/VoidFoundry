@@ -40,10 +40,10 @@ export function EscalationPanel({ base, escalation: e, onResolved }: {
     } finally { inFlight.current = false; setBusy(false); }
   }
   const open = e.resolution === null;
-  return <div className="escalation" role="alert" aria-label="Escalation">
-    <b>Escalated</b> ({e.trigger.replaceAll("_", " ")}): {e.reason}
+  return <section className="escalation" aria-label="Escalation">
+    <p role="alert"><b>Escalated</b> ({e.trigger.replaceAll("_", " ")}): {e.reason}</p>
     <small> Options: {e.options.join(" · ")}</small>
-    <p>{open ? "Awaiting resolution" : `Resolution: ${e.resolution}`}</p>
+    <p role="status" aria-label="Escalation status">{open ? "Awaiting resolution" : `Resolution: ${e.resolution}`}</p>
     {!open && e.note && <p>Note: {e.note}</p>}
     {!open && (e.resolved_by || e.resolved_at) && <small>Resolved{e.resolved_by ? ` by ${e.resolved_by}` : ""}
       {e.resolved_at ? <> at <time dateTime={e.resolved_at}>{e.resolved_at}</time></> : null}. </small>}
@@ -58,5 +58,5 @@ export function EscalationPanel({ base, escalation: e, onResolved }: {
       </div>
     </div>}
     {error && <p className="error" role="alert">{error}</p>}
-  </div>;
+  </section>;
 }

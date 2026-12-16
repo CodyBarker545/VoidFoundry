@@ -22,6 +22,9 @@ test("shows trigger, reason, options and awaiting resolution with three explicit
   expect(screen.getByText(/still failing/)).toBeTruthy();
   expect(screen.getByText(/abandon · extend/)).toBeTruthy();
   expect(screen.getByText("Awaiting resolution")).toBeTruthy();
+  expect(screen.getByRole("status", { name: "Escalation status" }).textContent).toBe("Awaiting resolution");
+  expect(screen.getByRole("alert").textContent).toContain("still failing");
+  expect(screen.getByRole("textbox", { name: "Resolution note" })).toBeTruthy();
   expect(screen.getByText(/Branch state: branch held/)).toBeTruthy();
   for (const name of ["Accept and hold", "Discard branch", "Resume with note"]) expect(screen.getByRole("button", { name })).toBeTruthy();
 });

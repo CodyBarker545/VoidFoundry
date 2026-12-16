@@ -28,7 +28,10 @@ test("renders server data, expands registry and disables future pages", async ()
                 version: "1.2.3",
               },
             ]
-          : {
+          : url.endsWith("/readiness") ? {
+            state: "not_ready", level: 0, execution_enabled: false, can_activate: false,
+            items: [], activations: [],
+          } : {
               projects: [
                 {
                   id: "a",
@@ -63,6 +66,7 @@ test("renders server data, expands registry and disables future pages", async ()
   expect(screen.getByText("Execution disabled")).toBeTruthy();
   fireEvent.click(screen.getByText("Projects"));
   expect(screen.getAllByText("Execution disabled")).toHaveLength(2);
+  await screen.findByText("Not ready");
   fireEvent.click(screen.getByText("Overview"));
   expect(screen.getByRole("heading", { name: "Second" })).toBeTruthy();
   await screen.findByText("Signed out");

@@ -50,6 +50,19 @@ test("session filter goes in the query string; compact renders nothing when empt
   expect(container.textContent).toBe("");
 });
 
+test("reverting from the expanded detail updates the list's announced status", async () => {
+  const reverted = integ({ state: "reverted", revert_commit: "9".repeat(40), can_revert: false });
+  route((url, method) => method === "POST" ? { body: { reverted: true, commit: reverted.revert_commit, integration: reverted } }
+    : url === `${base}/integrations` ? { body: { integrations: [integ()] } } : { body: integ() });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<IntegrationsList base={base} />);
+  const status = await screen.findByRole("status", { name: "Integration i1 status" });
+  expect(status.textContent).toBe("validated");
+  fireEvent.click(screen.getByRole("button", { name: "View i1" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Revert this merge" }));
+  await waitFor(() => expect(status.textContent).toBe("reverted"));
+});
+
 test("polls the detail while merged with validation required and stops when the state changes", async () => {
   let reads = 0;
   const fetch = route(() => {

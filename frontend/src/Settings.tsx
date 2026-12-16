@@ -3,7 +3,16 @@ import { display } from "./settings/redact";
 
 /* Read-only settings. No control here changes configuration; text-only rendering. */
 
-type Policy = Record<string, unknown>;
+type ReviewPolicy = {
+  mode: "on" | "off";
+  require_cross_provider: string[];
+  cross_provider_lines: number;
+  opt_out_reason: string | null;
+  timeout: number;
+  rules: Record<string, string>;
+  review_all: boolean;
+};
+type Policy = Record<string, unknown> & { review_policy?: ReviewPolicy | null };
 type Provider = { name: string; version: string | null; auth: string; available: boolean; capabilities?: string[] };
 type Workspace = { projects?: { id: string; name: string }[]; agents?: unknown[] };
 
@@ -18,7 +27,6 @@ const KNOWN: [string, string][] = [
   ["concurrency", "Concurrency"], ["max_attempts", "Max attempts"], ["timeout", "Timeout (s)"],
   ["allow_full_access", "Full access allowed"], ["apply_changes", "Apply changes"],
   ["validation_profile", "Validation profile"], ["correction_rounds", "Correction rounds"],
-  ["review_policy", "Review policy"],
 ];
 
 function Rows({ rows }: { rows: [string, string, unknown][] }) {
@@ -38,8 +46,9 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
   if (policy.data) {
     for (const [key, label] of KNOWN) if (key in policy.data) rows.push([key, label, policy.data[key]]);
     for (const [key, value] of Object.entries(policy.data))
-      if (!known.has(key)) rows.push([key, key.replace(/_/g, " "), value]);
+      if (!known.has(key) && key !== "review_policy") rows.push([key, key.replace(/_/g, " "), value]);
   }
+  const review = policy.data?.review_policy;
   return <div className="settings-page">
     <p>Settings are read-only here. The operator changes them in the catalog files.</p>
     <section aria-label="Workspace">
@@ -64,7 +73,19 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
       {!projectId ? <p>Select a project to see its policy.</p>
         : policy.isError ? <p role="alert">Policy unavailable.</p>
         : !policy.data ? <p role="status">Loading policy…</p>
-        : <Rows rows={rows} />}
+        : <><Rows rows={rows} />
+          <h4>Effective review policy</h4>
+          {review ? <Rows rows={[
+            ["review_mode", "Independent review", review.mode],
+            ["require_cross_provider", "Protected-path globs", review.require_cross_provider],
+            ["cross_provider_lines", "Cross-provider line threshold",
+              review.mode === "off" || !review.cross_provider_lines ? "Off" : `More than ${review.cross_provider_lines} added plus removed lines`],
+            ["review_all", "Review all validated tasks", review.review_all],
+            ["review_timeout", "Review timeout (seconds)", review.timeout],
+            ["review_rules", "Additional review rules", review.rules],
+            ...(review.opt_out_reason ? [["opt_out_reason", "Operator override reason", review.opt_out_reason] as [string, string, unknown]] : []),
+          ]} /> : <p>{review === null ? "No review policy applies." : "Effective review policy unavailable."}</p>}
+        </>}
     </section>
   </div>;
 }

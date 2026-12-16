@@ -2,6 +2,8 @@
 import { type Run, useTasks } from "./Execution";
 import { IntegrationsList } from "./integrations/Integrations";
 import { RunValidation } from "./validation/RunValidation";
+import { Requirements } from "./validation/Requirements";
+import { Baselines } from "./validation/Baselines";
 
 function RunRow({ projectId, run }: { projectId: string; run: Run }) {
   const [open, setOpen] = useState(false);
@@ -16,13 +18,17 @@ function RunRow({ projectId, run }: { projectId: string; run: Run }) {
 }
 
 export function ValidationPage({ projectId }: { projectId: string }) {
-  const [tab, setTab] = useState<"runs" | "integrations">("runs");
+  const [tab, setTab] = useState<"runs" | "integrations" | "requirements" | "baselines">("runs");
   return <div>
     <div className="exec-bar" role="group" aria-label="Validation views">
       <button className="ghost" aria-pressed={tab === "runs"} onClick={() => setTab("runs")}>Runs</button>
       <button className="ghost" aria-pressed={tab === "integrations"} onClick={() => setTab("integrations")}>Integrations</button>
+      <button className="ghost" aria-pressed={tab === "requirements"} onClick={() => setTab("requirements")}>Requirements</button>
+      <button className="ghost" aria-pressed={tab === "baselines"} onClick={() => setTab("baselines")}>Baselines</button>
     </div>
     {tab === "runs" ? <RunsView projectId={projectId} />
+      : tab === "requirements" ? <Requirements key={projectId} projectId={projectId} />
+      : tab === "baselines" ? <Baselines key={projectId} projectId={projectId} />
       : <section className="panel"><IntegrationsList base={`/api/projects/${projectId}`} /></section>}
   </div>;
 }

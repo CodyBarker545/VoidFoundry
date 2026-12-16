@@ -67,6 +67,16 @@ test("shows error states", async () => {
   expect(await screen.findByText("Provider information unavailable.")).toBeTruthy();
 });
 
+test("displays the reported effective cross-provider rules", async () => {
+  mockReads(url => url.endsWith("/tasks") ? ok({ policy: { ...policy, review_policy: {
+    mode: "on", require_cross_provider: ["**/migrations/**", "ci/**"],
+    cross_provider_lines: 300, opt_out_reason: null, timeout: 600, rules: {}, review_all: true,
+  } } }) : undefined);
+  mount(<SettingsPage projectId="a" />);
+  expect((await screen.findByText("Protected-path globs")).nextSibling?.textContent).toBe("**/migrations/**, ci/**");
+  expect(screen.getByText("More than 300 added plus removed lines")).toBeTruthy();
+});
+
 test("Settings nav is enabled and opens the page", async () => {
   mockReads();
   mount(<App />);

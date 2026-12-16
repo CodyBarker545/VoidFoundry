@@ -51,7 +51,7 @@ export function AnalyticsPage({ projectId }: { projectId: string }) {
           ["Tokens", show(total.tokens, total.sessions)], ["CLI cost (USD)", show(total.cost, total.sessions, dollars)],
         ] as const).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
       </dl>
-      <small>Latest {sessions.length} human sessions. Metrics a provider does not report show as unavailable.</small>
+      <small>Latest {sessions.length} human sessions. Metrics missing from session data show as unavailable.</small>
     </section>
     <section className="panel"><h3>By provider</h3>
       <Breakdown label="By provider" rows={summary.byProvider} name={s => s.provider} /></section>

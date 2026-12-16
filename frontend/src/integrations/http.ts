@@ -1,4 +1,4 @@
-/** Shared JSON calls for the escalation and integration views. Local header on every request. */
+/** Shared JSON calls with the local header on every request. */
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
@@ -19,8 +19,9 @@ export async function jsonCall<T>(url: string, messages: Record<string, string>,
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const code = conflictCode(body);
-    const plain = body && typeof body === "object" && typeof (body as { detail?: unknown }).detail === "string"
-      ? (body as { detail: string }).detail.trim() : "";
+    const detail: unknown = body?.detail;
+    const message = detail && typeof detail === "object" ? (detail as { detail?: unknown }).detail : detail;
+    const plain = typeof message === "string" ? message.trim() : "";
     throw new HttpError(response.status, code, messages[code]
       ?? (response.status === 404 ? "Not found." : plain || `Request failed (${response.status}).`));
   }

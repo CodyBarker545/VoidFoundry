@@ -1,6 +1,8 @@
 import { ValidationPanel, type Validation } from "./validation/ValidationPanel";
 import { ChangeValidation } from "./validation/RunValidation";
 import { runDetailQuery } from "./validation/runDetails";
+import { Reexecute } from "./validation/Reexecute";
+import { CandidateComparison } from "./validation/CandidateComparison";
 export { ValidationPanel, type Validation } from "./validation/ValidationPanel";
 import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, OPERATOR_PREFIX, useChangeApproval } from "./workbench/approval";
 import { IntegrationLink, IntegrationsList } from "./integrations/Integrations";
@@ -23,7 +25,7 @@ export type Execution = {
 };
 export type Finding = { rule: string; path?: string | null; detail?: string | null };
 export type Run = { id: string; plan_version: number; state: string; tasks: string[]; base_revision: string;
-  detail: string | null; conversation_id?: string; created_at: string };
+  detail: string | null; conversation_id?: string; created_at: string; source_run_id?: string | null };
 type Listing = { executions: Execution[]; runs: Run[]; policy: { agent_execution: boolean; roles: string[];
   role_write: Record<string, string[]>; path_classes: Record<string, { globs: string[]; protection: string }>;
   concurrency: number; max_attempts: number; mode?: string; allow_full_access?: boolean } };
@@ -210,6 +212,18 @@ export function SessionTimeline({ projectId, sessionId }: { projectId: string; s
 
 /** Every task of a run with its live session; open any session, cancel one or all (C19). */
 export function RunPanel({ projectId, runId, onChange }: { projectId: string; runId: string; onChange: () => void }) {
+  const [selected, setSelected] = useState<{ source: string; id: string } | null>(null);
+  const shown = selected?.source === runId ? selected.id : runId;
+  return <>
+    {shown !== runId && <button type="button" onClick={() => setSelected(null)}>Back to run {runId}</button>}
+    <RunPanelContent key={shown} projectId={projectId} runId={shown} onChange={onChange}
+      onOpen={id => setSelected({ source: runId, id })} />
+  </>;
+}
+
+function RunPanelContent({ projectId, runId, onChange, onOpen }: {
+  projectId: string; runId: string; onChange: () => void; onOpen: (id: string) => void;
+}) {
   const base = `/api/projects/${projectId}`;
   const run = useQuery({ ...runDetailQuery(projectId, runId),
     refetchInterval: q => (q.state.data && (q.state.data.state === "active"
@@ -249,6 +263,8 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
       {data.state === "active" && <button className="ghost" onClick={() => void cancel(`${base}/runs/${data.id}/cancel`)}>Cancel all</button>}
     </div>
     {data.detail && <small>{data.detail}</small>}
+    {data.source_run_id && <p>Re-run of {data.source_run_id}</p>}
+    <Reexecute base={base} run={data} onQueued={() => void run.refetch()} onOpen={onOpen} />
     {error && <ErrorLine error={error} />}
     <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a, validation: v }) => <li key={task_key}>
       <span className={"state " + (e?.state ?? "waiting")}>{e?.state ?? "waiting"}</span> <b>{task_key}</b>
@@ -363,6 +379,7 @@ export function PlanActivity({ projectId, conversationId, version, approved, ena
 export function TasksPage({ projectId }: { projectId: string }) {
   const tasks = useTasks(projectId);
   const [open, setOpen] = useState("");
+  const [openRun, setOpenRun] = useState("");
   const detail = useQuery({ queryKey: ["task", open], enabled: !!open, retry: false,
     queryFn: () => call<Execution>(`/api/projects/${projectId}/tasks/${open}`),
     refetchInterval: q => (q.state.data && ACTIVE.includes(q.state.data.state) ? 1000 : false) });
@@ -385,7 +402,11 @@ export function TasksPage({ projectId }: { projectId: string }) {
       {!data?.runs.length && <small>No runs yet. Start one from an approved plan in Main Chat.</small>}
       <ul className="exec-list">{data?.runs.map(r => <li key={r.id}>
         <span className={"state " + r.state}>{r.state}</span> plan v{r.plan_version} · {r.tasks.join(", ")} · base <code>{short(r.base_revision)}</code>
-        {r.detail && <> · {r.detail}</>}</li>)}</ul>
+        {r.detail && <> · {r.detail}</>}
+        {" "}<button type="button" aria-expanded={openRun === r.id}
+          onClick={() => setOpenRun(openRun === r.id ? "" : r.id)}>Run {r.id}</button>
+        {openRun === r.id && <RunPanel projectId={projectId} runId={r.id} onChange={() => void tasks.refetch()} />}
+      </li>)}</ul>
     </section>
     <section className="panel">
       <h3>Task executions</h3>
@@ -393,7 +414,10 @@ export function TasksPage({ projectId }: { projectId: string }) {
       <table className="exec-table"><tbody>
         {data?.executions.map(e => <tr key={e.id} aria-selected={open === e.id} onClick={() => setOpen(open === e.id ? "" : e.id)}>
           <td><span className={"state " + e.state}>{e.state}</span></td>
-          <td><b>{e.task_key}</b><br /><small>{e.title}</small></td>
+          <td><button type="button" aria-expanded={open === e.id} onClick={event => {
+            event.stopPropagation();
+            setOpen(open === e.id ? "" : e.id);
+          }}>{e.task_key}</button><br /><small>{e.title}</small></td>
           <td>{e.role}<br /><small>{e.provider}{e.model ? " · " + e.model : ""}</small></td>
           <td>v{e.plan_version} · #{e.attempt}</td>
           <td>{e.patch ? <code>{short(e.patch.sha256)}</code> : e.error_text ?? "—"}</td>
@@ -402,6 +426,7 @@ export function TasksPage({ projectId }: { projectId: string }) {
     </section>
     {open && detail.data && <section className="panel" aria-label="Task detail">
       <h3>{detail.data.task_key} · attempt {detail.data.attempt}</h3>
+      <CandidateComparison key={detail.data.id} projectId={projectId} execution={detail.data} executions={data?.executions ?? []} />
       {detail.data.output && <p>{detail.data.output.summary}</p>}
       {!!detail.data.output?.violations?.length && <ul className="error">
         {detail.data.output.violations.map((v, i) => <li key={i}>{v.rule}: {v.path ?? "—"}</li>)}</ul>}
