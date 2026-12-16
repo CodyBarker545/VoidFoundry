@@ -153,7 +153,15 @@ function TimelineItem({ item, canApprove, approve, busy }: { item: Item; canAppr
     </summary>{item.output && <pre>{item.output}</pre>}</details>;
     case "file": return <section className="wb-card"><h5>{item.path} · {item.change}</h5>{item.diff && <pre>{item.diff}</pre>}</section>;
     case "plan": return <Plan data={item.data} />;
-    case "approval": return <section className="wb-card wb-approval" aria-label="Approval request">
+    case "approval": return <section className="wb-card wb-approval" aria-label="Approval request" tabIndex={0}
+      onKeyDown={e => {
+        const key = e.key.toLowerCase();
+        if (canApprove && !item.outcome && !busy(item.id) && !e.repeat && !e.ctrlKey && !e.metaKey
+            && !e.altKey && (key === "a" || key === "d")) {
+          e.preventDefault();
+          approve(item.id, key === "a" ? "allow" : "deny");
+        }
+      }}>
       <h5>Approval · {item.label}</h5>
       <pre>{JSON.stringify(item.details, null, 2)}</pre>
       {item.outcome ? <p>{item.outcome}</p> : canApprove && <div className="wb-actions">
@@ -179,13 +187,26 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   const [modelId, setModel] = useState("");
   const [effort, setEffort] = useState("");
   const [mode, setMode] = useState("plan");
-  const [message, setMessage] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const message = drafts[id] ?? "";
+  function setMessage(value: string | ((old: string) => string)) {
+    setDrafts(previous => ({ ...previous, [id]: typeof value === "string" ? value : value(previous[id] ?? "") }));
+  }
+  const [tabs, setTabs] = useState<string[]>(() => id ? [id] : []);
+  const [cuts, setCuts] = useState<Record<string, number>>({});
+  const [panel, setPanel] = useState<Record<string, string>>({});
+  const [diff, setDiff] = useState<Record<string, { summary: string; patch: string }>>({});
+  const [notifications, setNotifications] = useState(false);
+  const notify = useRef(false);
+  const [suggestions, setSuggestions] = useState<{ path: string; folder: boolean }[]>([]);
+  const mention = /(?:^|\s)@([^\s@"]*)$/.exec(message);
+  const query = mention?.[1];
   const [pending, setPending] = useState<Set<string>>(new Set());
   const actions = useRef(new Set<string>());
   const bottom = useRef<HTMLDivElement>(null);
   const selected = session?.id === id ? session : undefined;
   const entries = events.id === id ? events.entries : [];
-  const turns = useMemo(() => timeline(entries), [entries]);
+  const turns = useMemo(() => timeline(entries.filter(entry => entry.sequence > (cuts[id] ?? 0))), [entries, cuts, id]);
   const provider = directory?.providers.find(p => p.id === providerId) ?? directory?.providers[0];
   const model = provider?.models.find(m => (m.id ?? "") === modelId) ?? provider?.models[0];
   const selectedMode = model?.modes.includes(mode) ? mode : model?.modes[0];
@@ -207,6 +228,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
     if (!id) return;
     const control = new AbortController();
     let cursor = 0;
+    let replay = true;
     let timer: ReturnType<typeof setTimeout>;
     setEvents({ id, entries: [] });
     setPollError("");
@@ -221,9 +243,18 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           if (batch.length) {
             cursor = batch[batch.length - 1].sequence;
             const page = batch;
+            if (!replay && notify.current && document.hidden && typeof Notification !== "undefined"
+              && Notification.permission === "granted") {
+              for (const event of page) {
+                if (event.kind === "approval.requested" || event.kind === "turn.completed") {
+                  new Notification(event.kind === "approval.requested" ? "Agent approval requested" : "Agent turn completed");
+                }
+              }
+            }
             setEvents(previous => ({ id, entries: [...(previous.id === id ? previous.entries : []), ...page] }));
           }
         } while (batch.length === 500);
+        replay = false;
         if (control.signal.aborted) return;
         setSession(detail);
         setDirectory(previous => previous && { ...previous,
@@ -245,10 +276,12 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
 
   function select(value: string) {
     current.current = value;
-    if (value) sessionStorage.setItem(bookmark, value);
+    if (value) {
+      sessionStorage.setItem(bookmark, value);
+      setTabs(previous => previous.includes(value) ? previous : [...previous, value]);
+    }
     else sessionStorage.removeItem(bookmark);
     setId(value);
-    setMessage("");
     setError("");
     setPollError("");
   }
@@ -283,6 +316,13 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   function send(e: FormEvent) {
     e.preventDefault();
     const input = message.trim();
+    if (input.startsWith("/")) {
+      setMessage("");
+      if (input === "/clear") setCuts(previous => ({ ...previous, [id]: entries.at(-1)?.sequence ?? 0 }));
+      else if (input === "/diff") openDiff();
+      else setPanel(previous => ({ ...previous, [id]: input === "/cost" ? "cost" : "help" }));
+      return;
+    }
     if (!input || working || ending) return;
     void act("send:" + id, async () => {
       setMessage("");
@@ -313,6 +353,41 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
     });
   }
 
+  useEffect(() => {
+    setSuggestions([]);
+    if (query === undefined || !selected?.branch || selected.state !== "active") return;
+    const controller = new AbortController();
+    void request<{ entries: { path: string; folder: boolean }[] }>(
+      url + "/tree?q=" + encodeURIComponent(query), { signal: controller.signal },
+    ).then(data => { if (!controller.signal.aborted) setSuggestions(data.entries); }, () => {});
+    return () => controller.abort();
+  }, [query, url, selected?.branch, selected?.state]);
+
+  function openDiff() {
+    setPanel(previous => ({ ...previous, [id]: "diff" }));
+    if (!selected?.branch) return;
+    void act("diff:" + id, async () => {
+      const [review, result] = await Promise.all([
+        request<{ findings: unknown[]; outcome: string | null }>(url + "/review"),
+        request<{ diff: string }>(url + "/diff"),
+      ]);
+      setDiff(previous => ({ ...previous, [id]: {
+        summary: review.outcome ? review.findings.length + " review findings" : "Review pending", patch: result.diff,
+      } }));
+    });
+  }
+
+  async function enableNotifications() {
+    if (notifications) {
+      notify.current = false;
+      setNotifications(false);
+    } else if (typeof Notification !== "undefined") {
+      const granted = await Notification.requestPermission() === "granted";
+      notify.current = granted;
+      setNotifications(granted);
+    }
+  }
+
   function end(outcome: "keep" | "discard") {
     const question = outcome === "keep"
       ? "End this session and keep its branch for review? Empty branches are discarded."
@@ -332,6 +407,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
         <button onClick={() => select("")}>New session</button>
       </div>
       <h3>Sessions</h3>
+      <button onClick={() => void enableNotifications()} aria-pressed={notifications}>Browser notifications</button>
       <ul>{directory?.sessions.map(row => <li key={row.id}>
         <button aria-current={id === row.id ? "true" : undefined} onClick={() => select(row.id)}>
           {row.provider}{row.model ? " · " + row.model : ""}
@@ -342,6 +418,11 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       {directory && !directory.sessions.length && <p>No workbench sessions yet.</p>}
     </aside>
     <section className="wb-main" aria-label="Agent workbench">
+      {tabs.length > 0 && <div className="wb-actions" aria-label="Open sessions">
+        {tabs.map((tab, index) => <button key={tab} onClick={() => select(tab)} aria-pressed={tab === id}>
+          Open session {index + 1}
+        </button>)}
+      </div>}
       {(error || pollError) && <p className="wb-alert" role="alert">{error || pollError}</p>}
       {!id && <>
         <h3>New session</h3>
@@ -383,7 +464,15 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
             {(selected.state === "active" || selected.branch) &&
               <button disabled={working || ending} onClick={() => end("discard")}>Discard</button>}
           </div>
+          <button onClick={openDiff} disabled={!selected.branch}>Session diff</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
+          {panel[id] === "diff" && <section className="wb-card" aria-label="Session diff">
+            <p>{diff[id]?.summary}</p><pre>{diff[id]?.patch || "No committed diff available."}</pre>
+          </section>}
+          {panel[id] === "cost" && <section className="wb-card">
+            CLI cost (USD) {selected.telemetry.cli_cost_usd ?? "Unavailable"}
+          </section>}
+          {panel[id] === "help" && <p>/help · /diff · /cost · /clear. Ctrl+Enter sends, Esc interrupts, A or D acts on a focused approval.</p>}
         </header>
         <div className="wb-log" aria-label="Session timeline" aria-live="polite">
           {turns.map(turn => <section className="wb-turn" key={turn.key}>
@@ -397,7 +486,15 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
         </div>
         {selected.state === "active" && <form className="wb-composer" onSubmit={send}>
           <label>Message<textarea disabled={working || ending} rows={3} maxLength={90_000}
-            value={message} onChange={e => setMessage(e.target.value)} /></label>
+            value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
+            }} /></label>
+          {query !== undefined && suggestions.length > 0 && <ul aria-label="Workspace suggestions">
+            {suggestions.map(item => <li key={item.path}><button type="button" onClick={() => {
+              const path = item.path + (item.folder ? "/" : "");
+              setMessage(message.slice(0, message.lastIndexOf("@")) + (path.includes(" ") ? '@"' + path + '"' : "@" + path) + " ");
+            }}>{item.path}{item.folder ? "/" : ""}</button></li>)}
+          </ul>}
           <button className="primary" disabled={working || ending || !message.trim()}>{working ? "Running…" : "Send"}</button>
         </form>}
       </>}

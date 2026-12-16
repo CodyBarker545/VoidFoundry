@@ -2,9 +2,11 @@
 import asyncio
 import threading
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from subprocess import TimeoutExpired
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,7 +14,10 @@ from sqlalchemy.orm import Session
 from . import database as db
 from .adapters.base import EFFORTS
 from .chat import guard
-from .gitsafe import GitError
+from .gitsafe import GitError, git_bytes
+from .scope import matches, normalize as normalize_path, protected
+from .secretscan import find_secret
+from .worker import REV, UUID
 from .planning import Key, Strict
 from .sessions import KEPT, MODES, SessionError, SessionManager
 from .telemetry import accumulate, normalize
@@ -240,5 +245,60 @@ def router(engine):
             with lock:
                 operations.pop(sid, None)
         return captured(manager.row(sid))
+
+    def committed_git(args, *, root, limit):
+        return git_bytes(args, cwd=root, limit=limit, timeout=10).decode("utf-8", errors="replace")
+
+    def committed_session(project_id, sid, spec):
+        with Session(engine) as s:
+            row = s.get(db.AgentSession, sid)
+            if row is None or row.project_id != project_id:
+                raise HTTPException(404)
+            branch = (row.workspace or {}).get("branch")
+            base = row.base_revision
+        if not UUID.fullmatch(sid) or branch != "vf/" + sid or not REV.fullmatch(base):
+            raise HTTPException(409, "A committed local session branch is unavailable")
+        return base, "refs/heads/" + branch
+
+    def visible(path, spec):
+        deny = [g for c in spec.execution.path_classes.values() if c.protection == "denied" for g in c.globs]
+        try:
+            return normalize_path(path) == path and not protected(path) and not find_secret(path) and not any(
+                matches(part, deny) for part in (*(parent.as_posix() for parent in PurePosixPath(path).parents), path)
+            )
+        except ValueError:
+            return False
+
+    @api.get("/{sid}/tree")
+    def tree(project_id: str, sid: str, q: str = Query("", max_length=120), spec=Depends(project)):
+        _, ref = committed_session(project_id, sid, spec)
+        try:
+            records = committed_git(["ls-tree", "-r", "-t", "-z", ref], root=spec.root, limit=1 << 20)
+        except (GitError, OSError, TimeoutExpired):
+            raise HTTPException(409, "The committed tree is unavailable or too large") from None
+        paths = []
+        for record in records.split("\0"):
+            meta, _, path = record.partition("\t")
+            mode, _, _ = meta.partition(" ")
+            if mode in ("040000", "100644", "100755") and q.casefold() in path.casefold() and visible(path, spec):
+                paths.append(dict(path=path, folder=mode == "040000"))
+                if len(paths) == 100:
+                    break
+        return dict(entries=paths)
+
+    @api.get("/{sid}/diff")
+    def diff(project_id: str, sid: str, spec=Depends(project)):
+        base, ref = committed_session(project_id, sid, spec)
+        try:
+            paths = committed_git(["diff", "--no-renames", "--name-only", "-z", base, ref, "--"],
+                        root=spec.root, limit=1 << 20).split("\0")
+            paths = [":(literal)" + path for path in paths if path and visible(path, spec)]
+            if len(paths) > 100:
+                raise GitError("too many paths")
+            patch = committed_git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, ref, "--", *paths],
+                        root=spec.root, limit=256 * 1024) if paths else ""
+        except (GitError, OSError, TimeoutExpired):
+            raise HTTPException(409, "The committed diff is unavailable or too large") from None
+        return dict(diff="[Diff withheld because it contains a credential]" if find_secret(patch) else patch)
 
     return api

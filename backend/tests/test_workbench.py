@@ -80,6 +80,14 @@ def test_create_send_events_keep_and_discard(workbench, lo):
     assert kept.status_code == 200 and kept.json()["outcome"] == "proposed"
     assert git(["show", row["branch"] + ":src/workbench.py"], cwd=lo.repo).strip() == "example = True"
     assert not (lo.repo / "src/workbench.py").exists()
+    assert "+example = True" in client.get(url + "/diff").json()["diff"]
+    entries = client.get(url + "/tree").json()["entries"]
+    assert {"path": "src", "folder": True} in entries
+    assert {"path": "src/workbench.py", "folder": False} in entries
+    assert all(entry["path"] != "AGENTS.md" for entry in entries)
+    assert client.get(url + "/tree?q=workbench").json()["entries"] == [
+        {"path": "src/workbench.py", "folder": False},
+    ]
     assert client.post(url + "/end", json={"outcome": "discard"}).json()["branch"] is None
     assert git(["branch", "--list", row["branch"]], cwd=lo.repo).strip() == ""
 
@@ -156,3 +164,25 @@ def test_keep_after_failed_turn_leaves_the_branch_for_explicit_discard(workbench
     assert client.get(url).json()["state"] == "active"
     assert row["branch"] in git(["branch", "--list", row["branch"]], cwd=lo.repo)
     assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+
+
+def test_parallel_human_sessions_interrupt_independently(workbench):
+    client, base, adapter = workbench
+    adapter.script = [[{"hang": True}]]
+    first, a = create(client, base)
+    second, b = create(client, base)
+    assert a["branch"] != b["branch"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sends = [pool.submit(client.post, url + "/messages", json={"text": "Wait"}) for url in (first, second)]
+        try:
+            for url in (first, second):
+                wait_for(lambda: client.get(url).json()["interruptible"])
+            assert client.post(first + "/interrupt").status_code == 200
+            assert sends[0].result(timeout=10).json()["outcome"] == "interrupted"
+            assert client.get(second).json()["running"]
+        finally:
+            for url in (first, second):
+                client.post(url + "/interrupt")
+        assert sends[1].result(timeout=10).json()["outcome"] == "interrupted"
+    for url in (first, second):
+        assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
