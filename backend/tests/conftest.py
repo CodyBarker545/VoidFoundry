@@ -1,4 +1,5 @@
 """File-backed SQLite fixtures for disposable test data only."""
+import os
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -7,8 +8,60 @@ from sqlite3 import Connection
 import pytest
 from sqlalchemy import Engine, event
 
-from backend.app import database as db
-from backend.app import local as localmode
+from backend.app import policy
+
+# Test workspaces. Tests build synthetic repositories under pytest's temp folder, and the app
+# code and several test modules assert that this folder is inside policy.WORKSPACES, so a test
+# can never write a real project. The default root is D:\SoftwareEng\VoidFoundryWorkspaces. An
+# operator may move it to a faster (SSD) folder with VF_TEST_WORKSPACES. The override replaces
+# policy.WORKSPACES before any app module imports it, and a root that could reach the platform
+# repository or a managed project is refused.
+MANAGED = ("Game", "ChampionsInsight")
+
+
+def configured_root(value: str | None) -> Path | None:
+    """Validate VF_TEST_WORKSPACES; None means the default root."""
+    if not value:
+        return None
+    root = Path(value)
+    if not root.is_absolute() or str(root).startswith("\\\\") or not root.is_dir():
+        raise pytest.UsageError("VF_TEST_WORKSPACES must be an existing absolute local folder")
+    root = root.resolve(strict=True)
+    if str(root).startswith("\\\\"):
+        raise pytest.UsageError("VF_TEST_WORKSPACES resolves to a network path")
+    parent = policy.ROOT.resolve().parent
+    # Everything beside the platform (main checkout, sibling worktrees, managed projects) is
+    # off limits; only the default workspaces folder may live under that parent.
+    allowed = parent / "VoidFoundryWorkspaces"
+    if (root.is_relative_to(parent) and not root.is_relative_to(allowed)) or parent.is_relative_to(root):
+        raise pytest.UsageError("VF_TEST_WORKSPACES is inside or above the platform folders")
+    protected = [policy.ROOT.resolve()]
+    for name in MANAGED:
+        path = parent / name
+        protected.append(path.resolve(strict=True) if path.exists() else path)
+    for item in protected:
+        if root == item or root.is_relative_to(item) or item.is_relative_to(root):
+            raise pytest.UsageError("VF_TEST_WORKSPACES overlaps the platform or a managed project")
+    if any(part.casefold() in {name.casefold() for name in MANAGED} for part in root.parts):
+        raise pytest.UsageError("VF_TEST_WORKSPACES is inside a managed project folder")
+    return root
+
+
+_root = configured_root(os.environ.get("VF_TEST_WORKSPACES"))
+if _root is not None:
+    policy.WORKSPACES = _root
+
+from backend.app import database as db  # noqa: E402  (after the workspace root is chosen)
+from backend.app import local as localmode  # noqa: E402
+
+
+@pytest.fixture(scope="session", autouse=True)
+def temp_inside_workspaces(tmp_path_factory) -> None:
+    """Refuse to run unless pytest's temp folder is inside the configured workspace root."""
+    base = tmp_path_factory.getbasetemp().resolve()
+    if not base.is_relative_to(policy.WORKSPACES.resolve()):
+        pytest.exit(f"pytest temp folder is outside the test workspace root {policy.WORKSPACES}: "
+                    "set TEMP and TMP to it (docs/TESTING.md)", returncode=2)
 
 
 @pytest.fixture(autouse=True)

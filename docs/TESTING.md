@@ -32,12 +32,33 @@ Execution core tests (`backend/tests/test_execution_core.py`, Milestone C0) cove
 * `recover()` after a simulated crash;
 * `gitsafe` (scrubbed environment, hooks and fsmonitor never run, with a control run proving the vector is live), `secretscan` and `scope`.
 
-The fixture refuses to run unless the pytest temp folder is inside `VoidFoundryWorkspaces`.
+**Test workspace root.** Tests build synthetic repositories under pytest's temporary folder (`TEMP`/`TMP`), and that folder must be inside the test workspace root, so a test can never write a real project. `backend/tests/conftest.py` sets `policy.WORKSPACES` (the root the app code and several test modules check against) and a session fixture ends the run with exit code 2 if pytest's temp folder is outside it. The default root is `D:\SoftwareEng\VoidFoundryWorkspaces`. To use a faster disk, create a folder on an SSD and set `VF_TEST_WORKSPACES` to it, with `TEMP` and `TMP` pointing at the same folder. The override is refused (a usage error, no tests run) if the folder is not an existing absolute local folder, is or contains the platform repository, or is or contains or lies inside `Game` (Pawns of Divinity) or `ChampionsInsight`. Failed-test folders stay under the root (`pytest-of-<user>`); delete them by hand, and keep the root itself.
 
-**Speed (2026-12-16).** The suite runs in parallel with `pytest-xdist` (`-n 4` on the spinning `D:` drive, where 4 workers beat 8: 2 min 48 s against 3 min 17 s; `-n auto` on an SSD; each worker has its own temporary folders and its own copy of the schema). The full database schema is built once per worker and copied for each test (`schema_template` and `schema_copy` in `backend/tests/conftest.py`); test engines skip disk flushes and keep the rollback journal in memory. `pytest.ini` keeps temporary folders only for failed tests. Most remaining time is real Git and child processes writing small files: on a spinning disk (`D:` on the development machine) a `git add` plus `git commit` takes about 0.5 s, against about 0.1 s on an SSD, so the workspace drive dominates the run time.
+**Speed (2026-12-16).** The suite runs in parallel with `pytest-xdist` (each worker has its own temporary folders and its own copy of the schema). The full database schema is built once per worker and copied for each test (`schema_template` and `schema_copy` in `backend/tests/conftest.py`); test engines skip disk flushes and keep the rollback journal in memory. `pytest.ini` keeps temporary folders only for failed tests. Most remaining time is real Git and child processes writing small files, so the workspace drive dominates the run time: on the spinning `D:` drive a `git add` plus `git commit` takes about 0.5 s, against about 0.1 s on an SSD.
+
+Measured on the 8-logical-core development machine with 554 tests passing and 15 skipped (isolated mode, `vf-worker` uninstalled), `VF_MODEL_CALL_BUDGET=0`. The runs were back to back while two other lanes were working on the same machine (CPU load 18-34% at the start and end of each run), so treat differences under about 10% as noise:
+
+| Workspace root | Workers | Wall time | Result |
+|---|---|---|---|
+| `D:` (HDD) `VoidFoundryWorkspaces` | `-n 4` | 3 min 00 s | 554 passed, 15 skipped |
+| `C:` (NVMe) `VoidFoundryTestWorkspaces` | `-n 4` | 1 min 45 s | 553 passed, 1 failed (flaky, below), 15 skipped |
+| `C:` (NVMe) | `-n 4`, second run | 1 min 58 s | 554 passed, 15 skipped |
+| `C:` (NVMe) | `-n 8` | 1 min 35 s | 554 passed, 15 skipped |
+
+An SSD cuts the suite from about 3 min to about 1 min 45 s to 2 min (`-n 4`), and `-n 8` gains little more. `test_local.py::test_two_sessions_in_parallel_in_separate_worktrees` fails intermittently on either disk (2 of 5 isolated runs on `D:`, 1 of 5 on the SSD, "the session could not be started"); it is not caused by the disk, so rerun it alone before treating it as a regression. Keep an eye on free space on a system drive: the suite itself leaves little behind when it passes.
+
+Recommended command (adjust the folder to your SSD; it needs a few hundred MB free):
 
 ~~~powershell
-.\.venv\Scripts\python.exe -m pytest backend/tests -q -n 4
+$root = 'C:\VoidFoundryTestWorkspaces'
+$env:VF_TEST_WORKSPACES = $root; $env:TEMP = $root; $env:TMP = $root; $env:VF_MODEL_CALL_BUDGET = '0'
+.\.venv\Scripts\python.exe -m pytest backend/tests -q -n 8
+~~~
+
+Without an SSD, use the default root with `TEMP` and `TMP` set to it and `-n 4` (on the spinning drive `-n 4` beat `-n 8` in an earlier measurement, 2 min 48 s against 3 min 17 s).
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest backend/tests -q -n 4   # or the SSD setup above
 .\.venv\Scripts\python.exe -m alembic check
 npm test --prefix frontend
 npm run build --prefix frontend

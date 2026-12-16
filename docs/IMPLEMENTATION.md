@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Faster tests on an SSD and the Claude team (tooling, branch `c-tools`)
+
+Tooling only; no application code changed. `backend/tests/conftest.py` accepts `VF_TEST_WORKSPACES` to move the test workspace root to an SSD folder (default unchanged), refuses a root that overlaps the platform repository, Game or ChampionsInsight, and ends the run if pytest's temp folder is outside the root. Full suite (554 passed, 15 skipped): 3 min on `D:` with `-n 4`; 1 min 45 s to 2 min on `C:` with `-n 4`; 1 min 35 s with `-n 8` (measured back to back under other lanes' load). `test_two_sessions_in_parallel_in_separate_worktrees` is intermittently red on both disks and is unrelated. `docs/ORCHESTRATOR.md` now describes the Claude-only team (Codex paused), lanes and worktrees, the Codex return plan and the verification approach. Files: `backend/tests/conftest.py`, `docs/TESTING.md`, `docs/ORCHESTRATOR.md`.
+
 ## December 16, 2026 · Milestone D wired into task runs (mock only, branch `c-local`)
 
 **What runs.** A project may set an optional `validation` section in the catalog (`ValidationSetup`: a `ValidationProfile` and a `CorrectionPolicy`, 2 rounds by default). After a local task session's turn completes, `validation_loop.run`:
