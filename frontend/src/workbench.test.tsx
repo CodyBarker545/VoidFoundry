@@ -14,9 +14,9 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; merge?: () => Response; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
-  const row = { id: "session", state: "active", outcome: null, branch: "vf/session",
+  const row = { id: "session", state: fixtures.ended ? "ended" : "active", outcome: null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
     running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 } } };
   const result = (data: unknown) => ({ ok: true, json: async () => data });
@@ -25,7 +25,7 @@ function fake(events: EventData[] = [], running = false) {
     const method = init?.method ?? "GET";
     const data = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ path: target, method, data });
-    if (target === base && method === "GET") return result({  sessions: [row, { ...row, id: "second", branch: "vf/second", model: "another" }], enabled: true,
+    if (target === base && method === "GET") return result({  sessions: [row, { ...row, id: "second", branch: "vf/second", model: "another", provider: "other", state: "ended" }], enabled: true,
       providers: [{ id: "mock", name: "Mock", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }] });
     if (target === base + "/second") return result({ ...row, id: "second" });
     if (target === base + "/second/events") return result({ events: [] });
@@ -35,8 +35,11 @@ function fake(events: EventData[] = [], running = false) {
       return result({ events: events.filter(e => e.sequence > after) });
     }
     if (target === path + "/tree") return result({ entries: [{ path: "src/test.py", folder: false }] });
-    if (target === path + "/review") return result({ findings: [] });
-    if (target === path + "/diff") return result({ diff: "+synthetic committed diff" });
+    const extra = fixtures.extra?.(target, method, data);
+    if (extra) return extra;
+    if (target === path + "/merge" && fixtures.merge) return fixtures.merge();
+    if (target === path + "/review") return result({ approval: fixtures.approval ?? null, ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true, escalation: fixtures.escalation ?? null });
+    if (target === path + "/diff") return result({ diff: fixtures.patch ?? "+synthetic committed diff" });
     if (target === path + "/messages") {
       row.turns = 1;
       events.push(
@@ -135,7 +138,7 @@ test("open sessions preserve separate drafts and hidden-tab notifications are op
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   const first = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(first, { target: { value: "first draft" } });
-  fireEvent.click(await screen.findByRole("button", { name: /mock.*another/ }));
+  fireEvent.click(await screen.findByText("other \u00b7 another", { exact: true }));
   const second = await screen.findByRole("textbox", { name: "Message" });
   expect((second as HTMLTextAreaElement).value).toBe("");
   fireEvent.change(second, { target: { value: "second draft" } });
@@ -164,4 +167,199 @@ test("existing plan-card timeline reads task-session events without mutation con
   expect(fetchMock.mock.calls).toHaveLength(1);
   expect(fetchMock).toHaveBeenCalledWith("/api/projects/synthetic/sessions/task-session/events?after=0", expect.anything());
   expect(screen.queryByRole("button")).toBeNull();
+});
+
+
+test("shows session markers and filters sessions", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const kinds = ["session.started", "session.resumed", "session.ended", "context.usage", "attachment.added", "checkpoint.created", "provider.other", "session.cli", "unknown.future"];
+  fake(kinds.map((kind, index) => ({ sequence: index + 1, kind, data: kind === "context.usage" ? { compacted: true, tokens: 42 } : kind === "attachment.added" ? { name: "fixture.png" } : kind === "checkpoint.created" ? { id: "cp1" } : kind === "provider.other" ? { text: "provider payload" } : {} })));
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Context compacted · tokens: 42");
+  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "provider.other", "session.cli"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
+  expect(screen.queryByText("unknown.future")).toBeNull();
+  fireEvent.click(screen.getByText("provider.other"));
+  expect(screen.getByText(/provider payload/)).toBeTruthy();
+  expect(screen.getByText("provider.other").parentElement?.hasAttribute("open")).toBe(true);
+  fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "another" } });
+  expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
+  expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Filter state"), { target: { value: "ended" } });
+  fireEvent.change(screen.getByLabelText("Filter provider"), { target: { value: "other" } });
+  expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
+});
+
+
+test("review findings and per-file patches handle varied fields and file changes", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const patch = [
+    "diff --git a/one b/one\n--- a/one\n+++ b/one\n@@ -1 +1,2 @@\n-old\n+new\n+more",
+    "diff --git a/old b/renamed\nsimilarity index 100%\nrename from old\nrename to renamed",
+    "diff --git a/image b/image\nBinary files a/image and b/image differ",
+    "diff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+created",
+    "diff --git a/gone b/gone\ndeleted file mode 100644\n--- a/gone\n+++ /dev/null\n@@ -1 +0,0 @@\n-removed"
+  ].join("\n");
+  fake([], false, { patch, findings: [
+    { severity: "high", path: "one", line: 12, message: "problem", evidence: "proof" },
+    { severity: "low", path: "new", message: "minimal" },
+    { severity: "medium", path: "gone", future: { value: true } }
+  ] });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  const panel = await screen.findByRole("region", { name: "Session diff" });
+  await within(panel).findByText("proof");
+  for (const value of ["high", "low", "medium", "problem", "minimal"]) expect(within(panel).getByText(value)).toBeTruthy();
+  expect(panel.textContent).toContain("one:12");
+  for (const value of ["one +2 -1", "renamed +0 -0", "image +0 -0", "new +1 -0", "gone +0 -1"]) expect(within(panel).getByText(value)).toBeTruthy();
+  expect(panel.textContent).toContain("Binary files a/image and b/image differ");
+});
+
+test("session filters work independently and together", async () => {
+  fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("other \u00b7 another", { exact: true });
+  const state = screen.getByLabelText("Filter state");
+  const provider = screen.getByLabelText("Filter provider");
+  const search = screen.getByLabelText("Search sessions");
+  fireEvent.change(state, { target: { value: "ended" } });
+  expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
+  fireEvent.change(state, { target: { value: "" } });
+  fireEvent.change(provider, { target: { value: "mock" } });
+  expect(screen.queryByText("other \u00b7 another", { exact: true })).toBeNull();
+  fireEvent.change(provider, { target: { value: "" } });
+  fireEvent.change(search, { target: { value: "another" } });
+  expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
+  fireEvent.change(state, { target: { value: "ended" } });
+  fireEvent.change(provider, { target: { value: "other" } });
+  expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
+  fireEvent.change(provider, { target: { value: "mock" } });
+  expect(screen.queryByText("other \u00b7 another", { exact: true })).toBeNull();
+});
+
+test("timeline handles uncompacted usage and collapses CLI events", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "context.usage", data: {} }, { sequence: 2, kind: "session.cli", data: {} }, { sequence: 3, kind: "unknown.future", data: {} }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Context usage");
+  expect(screen.getByText("session.cli").parentElement?.hasAttribute("open")).toBe(false);
+});
+
+test("help lists the supported commands only", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const composer = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(composer, { target: { value: "/help" } });
+  fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
+  const help = screen.getByText(/Ctrl\+Enter sends/).textContent ?? "";
+  expect(help.match(/\/[a-z]+/g)).toEqual(["/help", "/diff", "/cost", "/clear"]);
+});
+
+
+test("withheld and truncated patches remain visible, and missing findings are safe", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([], false, { patch: "[Diff withheld because it contains a credential]", missingFindings: true });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  expect((await screen.findByText("[Diff withheld because it contains a credential]")).closest("details")).toBeNull();
+  expect(screen.getByText("0 review findings")).toBeTruthy();
+});
+
+test("truncated patches preserve file names and hunk counts", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([], false, { patch: 'Preamble\ndiff --git "a/x y.txt" "b/x y.txt"\n--- "a/x y.txt"\n+++ "b/x y.txt"\n@@ -1 +1 @@\n--old\n++new\n\\ No newline at end of file\n[Diff truncated]' });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  expect(await screen.findByText("x y.txt +1 -1")).toBeTruthy();
+  expect(screen.getByText("[Diff truncated]").closest("details")).toBeNull();
+  expect(screen.getByText("Preamble")).toBeTruthy();
+});
+
+const binding = { required: true, state: "missing", stale: false, approved: false,
+  patch_sha256: "a".repeat(64), target: "main", revision: "abc123" };
+async function openSessionDiff() {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  return within(await screen.findByRole("region", { name: "Session diff" }));
+}
+
+test.each([
+  ["missing", binding, true],
+  ["stale", { ...binding, state: "stale", stale: true }, true],
+  ["revoked", { ...binding, state: "revoked" }, true],
+  ["current", { ...binding, state: "approved", approved: true }, false],
+  ["optional", { ...binding, required: false }, false],
+  ["absent", null, false],
+] as const)("session diff merge gate with %s approval", async (_label, approval, blocked) => {
+  fake([], false, { approval });
+  const panel = await openSessionDiff();
+  await panel.findByText(/^Approval:/);
+  expect((panel.getByRole("button", { name: "Merge" }) as HTMLButtonElement).disabled).toBe(blocked);
+});
+
+test.each([true, false])("session diff confirms findings and reports merge outcome (merged %s)", async merged => {
+  let attempts = 0;
+  const calls = fake([], false, {
+    ended: true, approval: { ...binding, state: "approved", approved: true },
+    merge: () => ++attempts === 1
+      ? Response.json({ detail: { code: "findings", detail: [] } }, { status: 409 })
+      : Response.json({ merged, commit: merged ? "abc123" : null, conflicts: merged ? [] : ["src/file.ts"] }),
+  });
+  const panel = await openSessionDiff();
+  await panel.findByText("Approval: Approved");
+  fireEvent.click(panel.getByRole("button", { name: "Merge" }));
+  await panel.findByText("Confirm the review findings first.");
+  const anyway = await panel.findByRole("button", { name: "Merge anyway" }) as HTMLButtonElement;
+  await waitFor(() => expect(anyway.disabled).toBe(false));
+  expect(attempts).toBe(1);
+  const count = (route: string) => calls.filter(c => c.path === route && c.method === "GET").length;
+  const beforeSession = count(path);
+  const beforeReview = count(path + "/review");
+  fireEvent.click(anyway);
+  await panel.findByText(merged ? "abc123" : /Merge stopped on conflicts: src\/file.ts/);
+  await waitFor(() => {
+    expect(count(path)).toBeGreaterThan(beforeSession);
+    expect(count(path + "/review")).toBeGreaterThan(beforeReview);
+  });
+  expect(calls.filter(c => c.path === path + "/merge")).toEqual([false, true].map(confirm => ({
+    path: path + "/merge", method: "POST", data: { target: "main", confirm },
+  })));
+});
+
+const escalation = { id: "esc1", execution_id: "e", session_id: "session", trigger: "ineffective_correction",
+  reason: "still failing", options: ["abandon"], resolution: null, note: null, resolved_by: null, resolved_at: null, branch: "held" };
+
+test("session diff shows the review escalation and resolves it with a refetch", async () => {
+  let resolved = false;
+  const calls = fake([], false, { escalation,
+    extra: (target, method, data) => {
+      if (target === "/api/projects/synthetic/escalations/esc1/resolve") {
+        resolved = true;
+        expect(data).toEqual({ decision: "accept_and_hold" });
+        return Response.json({ escalation: { ...escalation, resolution: "accept_and_hold" } });
+      }
+    } });
+  const panel = await openSessionDiff();
+  await panel.findByText("Awaiting resolution");
+  const reviews = () => calls.filter(c => c.path === path + "/review").length;
+  const before = reviews();
+  fireEvent.click(panel.getByRole("button", { name: "Accept and hold" }));
+  await waitFor(() => expect(resolved).toBe(true));
+  await waitFor(() => expect(reviews()).toBeGreaterThan(before));
+});
+
+test("session diff links the merge result to its integration", async () => {
+  fake([], false, { ended: true, approval: { ...binding, state: "approved", approved: true },
+    merge: () => Response.json({ merged: true, commit: "abc123", conflicts: [], integration_id: "int1" }),
+    extra: target => target === "/api/projects/synthetic/integrations/int1" ? Response.json({
+      id: "int1", kind: "merge", state: "validated", reason: null, session_id: "session", run_id: null, target: "main",
+      target_before: "b".repeat(40), merge_commit: "c".repeat(40), patch_sha256: null, approval_id: null, members: [],
+      revert_commit: null, reverted_by: null, reverted_at: null, validated_at: null, can_revert: false,
+      validation: { required: true, revert_on_failure: false, runs: [] }, created_at: "t", updated_at: "t" }) : undefined });
+  const panel = await openSessionDiff();
+  await panel.findByText("Approval: Approved");
+  fireEvent.click(panel.getByRole("button", { name: "Merge" }));
+  fireEvent.click(await panel.findByRole("button", { name: "View integration int1" }));
+  await panel.findByText(/State:/);
 });

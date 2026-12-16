@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { ValidationPanel, type Validation } from "./validation/ValidationPanel";
+import { ChangeValidation } from "./validation/RunValidation";
+import { runDetailQuery } from "./validation/runDetails";
+export { ValidationPanel, type Validation } from "./validation/ValidationPanel";
+import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, OPERATOR_PREFIX, useChangeApproval } from "./workbench/approval";
+import { IntegrationLink, IntegrationsList } from "./integrations/Integrations";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 /* Supervised execution views: plan-card activity, Tasks page and Changes page.
@@ -27,17 +33,6 @@ export type LiveSession = { id: string; state: string; outcome: string | null; l
   model: string | null; mode: string; turns: number; tool_calls: number; denials: number; waiting_approvals: number;
   branch: string | null; error: string | null; last_event: { sequence: number; kind: string; at: string } | null;
   telemetry: Telemetry };
-/** Milestone D: platform validation, correction rounds and escalation for one task attempt. */
-type ValidationFailure = { check: string; cls: string; detail: string; test: string | null; route: string };
-type IntegrityFinding = { rule: string; path: string; detail: string; test?: string | null };
-type ValidationAttempt = {
-  attempt: number; passed: boolean; revision: string; seconds: number; patch_lines: number; gate: number;
-  checks: { name: string; kind: string; exit_code: number | null; total: number | null; timed_out: boolean;
-            missing: boolean; evidence: string | null }[];
-  failures: ValidationFailure[]; integrity: IntegrityFinding[] };
-export type Validation = {
-  attempts: ValidationAttempt[]; corrections: { round: number; reason: string; items: number }[];
-  escalation: { trigger: string; reason: string; options: string[]; resolution: string | null } | null };
 type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null; validation?: Validation | null };
 export type RunDetail = Run & { entries: RunEntry[]; concurrency: number; mode: string };
 type SessionEvent = { sequence: number; kind: string; data: Record<string, unknown>; at: string };
@@ -62,47 +57,63 @@ async function call<T>(url: string, method = "GET", data?: unknown): Promise<T> 
   return response.json();
 }
 
-const BRANCH_ERRORS: Record<string, string> = {
-  dirty_target: "Your target branch has uncommitted changes. Commit or stash them, then merge again.",
-  findings: "Confirm the review-gate findings first.",
-  exists: "The integration branch already exists. Delete or rename it, then try again.",
-  empty: "No task in this run left changes to integrate.",
-  git: "Git refused the operation.",
-};
 async function branchCall<T>(url: string, data?: unknown): Promise<T> {
   const response = await fetch(url, { method: "POST", cache: "no-store",
     headers: { "X-Void-Foundry": "local", "Content-Type": "application/json" },
     body: data === undefined ? undefined : JSON.stringify(data) });
   if (!response.ok) {
     let detail: unknown;
-    try { detail = (await response.json()).detail; } catch { /* no body */ }
-    const code = typeof detail === "object" && detail && "code" in detail ? String((detail as { code: string }).code) : "";
-    throw new Error(BRANCH_ERRORS[code] ?? (typeof detail === "string" ? detail : `Request failed (${response.status})`));
+    try { detail = await response.json(); } catch { /* no body */ }
+    throw new Error(conflictMessage(detail));
   }
   return response.json();
 }
-type MergeResult = { merged: boolean; commit: string | null; conflicts: string[]; already?: boolean };
-type IntegrateResult = { branch: string; merged: string[]; failed: string | null; conflicts: string[]; commit?: string };
+type IntegrateResult = { integration_id?: string; branch: string; merged: string[]; failed: string | null; conflicts: string[]; commit?: string };
 
 /** Review findings and the merge or discard decision for one task branch (C23, C24 UI). */
 type Targets = { current: string | null; branches: string[] };
 
-function BranchActions({ base, sessionId, branch, findings, held = false, targets, onDone }: {
+export function BranchActions({ base, sessionId, branch, findings, held = false, targets, onDone, onApprovalReason }: {
   base: string; sessionId: string; branch: string; findings: Finding[]; held?: boolean; targets?: Targets;
-  onDone: () => void }) {
+  onApprovalReason?: (sessionId: string, reason: string) => void; onDone: () => void }) {
+  const approval = useChangeApproval(`${base}/sessions/${sessionId}`);
+  const reason = approvalReason(approval.review);
+  useEffect(() => {
+    onApprovalReason?.(sessionId, approval.review ? reason : "");
+  }, [sessionId, approval.review, reason, onApprovalReason]);
+  const [receipt, setReceipt] = useState<{ sessionId: string; target: string; hash: string; revision: string } | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [target, setTarget] = useState("");
   const into = target || targets?.current || "";
+  const binding = approval.review?.approval;
+  const otherTarget = !!binding?.required && !!into && into !== binding.target;
+  const accepted = receipt?.sessionId === sessionId && receipt.target === into &&
+    receipt.hash === binding?.patch_sha256 && receipt.revision === binding?.revision;
+  const mergeReason = otherTarget ? (accepted ? "" : "Approve the selected target before merging.") : reason;
+  async function approveSelected() {
+    if (!binding) return;
+    setReceipt(null);
+    const result = await approval.approve(into);
+    if (result?.state === "approved" && result.target === into && result.patch_sha256 === binding.patch_sha256)
+      setReceipt({ sessionId, target: into, hash: result.patch_sha256, revision: binding.revision });
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<MergeResult | null>(null);
   async function act(fn: () => Promise<unknown>) {
     setBusy(true); setError("");
-    try { await fn(); onDone(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+    try { await fn(); onDone(); } catch (e) { setReceipt(null); setError((e as Error).message); void approval.refresh();
+      if (isOperatorAction((e as Error).message)) onDone();  /* the merge did happen */ } finally { setBusy(false); }
   }
   // Held without gate findings: a validation escalation the operator must confirm.
   const blocked = findings.length > 0 || held;
   return <div className="branch-actions" aria-label={`Branch ${branch}`}>
+    {approval.review && <ChangeApproval review={approval.review} onApprove={() => { setReceipt(null); void approval.approve(); }} onRevoke={() => { setReceipt(null); void approval.revoke(); }} busy={busy || approval.busy} detail={approval.error} />}
+    {!approval.review && approval.error && <p role="alert">{approval.error}</p>}
+    {mergeReason && <p>{mergeReason}</p>}
+    {otherTarget && <button disabled={busy || approval.busy || !binding.patch_sha256} onClick={() => void approveSelected()}>
+      Approve for {into}</button>}
+    {accepted && otherTarget && <p>Approved for {into}.</p>}
     {blocked && <ul className="findings" aria-label="Review findings">{findings.map((f, i) =>
       <li key={i}><span className="warn">{f.rule}</span>{f.path ? <> · <code>{f.path}</code></> : null}{f.detail ? ` · ${f.detail}` : ""}</li>)}</ul>}
     {blocked && <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
@@ -112,7 +123,7 @@ function BranchActions({ base, sessionId, branch, findings, held = false, target
         onChange={e => setTarget(e.target.value)}>
         {targets.branches.map(b => <option key={b} value={b}>{b}{b === targets.current ? " (checked out)" : ""}</option>)}
       </select>}
-      <button className="primary" disabled={busy || (blocked && !confirmed)} onClick={() => void act(async () => {
+      <button className="primary" disabled={busy || approval.busy || !!mergeReason || (blocked && !confirmed)} onClick={() => void act(async () => {
         const r = await branchCall<MergeResult>(`${base}/sessions/${sessionId}/merge`,
           { ...(into && into !== targets?.current ? { target: into } : {}), confirm: blocked && confirmed });
         setResult(r);
@@ -123,45 +134,20 @@ function BranchActions({ base, sessionId, branch, findings, held = false, target
       }}>Discard</button>
     </div>
     {result && (result.merged
-      ? <small>{result.already ? "Already merged." : <>Merged as <code>{short(result.commit)}</code>.</>}</small>
+      ? <><small>{result.already ? "Already merged." : <>Merged as <code>{short(result.commit)}</code>.</>}</small>
+        <IntegrationLink base={base} id={result.integration_id} /></>
       : <p className="error" role="alert">Merge stopped on conflicts, nothing was changed: {result.conflicts.join(", ")}</p>)}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <ErrorLine error={error} />}
   </div>;
 }
 
-const ROUTE: Record<string, string> = { agent: "sent to the agent", operator: "needs you", none: "not blocking" };
-
-/** Validation attempts, failures routed to the agent, correction rounds and any escalation. */
-export function ValidationPanel({ v }: { v: Validation }) {
-  const last = v.attempts[v.attempts.length - 1];
-  return <div className="validation" aria-label="Validation">
-    <div className="exec-bar">
-      <b>Validation</b>
-      <span className={last?.passed ? "state completed" : v.escalation ? "state failed" : "state running"}>
-        {last?.passed ? "passed" : v.escalation ? "escalated" : "failing"}</span>
-      <small>{v.attempts.length} attempt(s) · {v.corrections.length} correction round(s)</small>
-    </div>
-    <ol className="attempts">{v.attempts.map(a => <li key={a.attempt}>
-      Attempt {a.attempt} · <code>{a.revision}</code> · {a.passed ? "passed" : `${a.failures.length} failure(s)`}
-      {a.integrity.length > 0 && <> · <span className="warn">{a.integrity.length} test-integrity finding(s)</span></>}
-      {a.gate > 0 && <> · <span className="warn">{a.gate} gate violation(s)</span></>} · {a.seconds}s
-      {a.failures.length > 0 && <ul aria-label={`Attempt ${a.attempt} failures`}>{a.failures.map((f, i) =>
-        <li key={i}><span className={f.route === "none" ? "" : "warn"}>{f.cls}</span> · {f.detail.replaceAll("_", " ")}
-          {f.test ? <> · <code>{f.test}</code></> : <> · check <code>{f.check}</code></>} · {ROUTE[f.route] ?? f.route}</li>)}</ul>}
-      {a.integrity.length > 0 && <ul aria-label={`Attempt ${a.attempt} integrity`}>{a.integrity.map((f, i) =>
-        <li key={i}><span className="warn">{f.rule}</span> · <code>{f.path}</code>{f.test ? <> · <code>{f.test}</code></> : null} · {f.detail}</li>)}</ul>}
-      {a.checks.filter(c => c.evidence).map(c => <details key={c.name}><summary>Evidence from {c.name}</summary>
-        <pre>{c.evidence}</pre></details>)}
-    </li>)}</ol>
-    {v.corrections.length > 0 && <ul className="corrections" aria-label="Correction rounds">{v.corrections.map(c =>
-      <li key={c.round}>Round {c.round}: {c.items} item(s) sent back to the same session ({c.reason})</li>)}</ul>}
-    {v.escalation && <div className="escalation" role="alert">
-      <b>Escalated</b> ({v.escalation.trigger.replaceAll("_", " ")}): {v.escalation.reason}
-      <small> Options: {v.escalation.options.join(" · ")}</small>
-    </div>}
-  </div>;
+const isOperatorAction = (message: string) => message.startsWith(OPERATOR_PREFIX);
+/** An error line; an operator-action refusal is shown prominently. */
+function ErrorLine({ error }: { error: string }) {
+  return isOperatorAction(error)
+    ? <p className="error" role="alert"><strong>{OPERATOR_PREFIX}</strong>{error.slice(OPERATOR_PREFIX.length)}</p>
+    : <p className="error" role="alert">{error}</p>;
 }
-
 const ACTIVE = ["queued", "running"];
 const tokens = (t?: Telemetry) => {
   if (!t) return "";
@@ -225,7 +211,7 @@ export function SessionTimeline({ projectId, sessionId }: { projectId: string; s
 /** Every task of a run with its live session; open any session, cancel one or all (C19). */
 export function RunPanel({ projectId, runId, onChange }: { projectId: string; runId: string; onChange: () => void }) {
   const base = `/api/projects/${projectId}`;
-  const run = useQuery({ queryKey: ["run", runId], retry: false, queryFn: () => call<RunDetail>(`${base}/runs/${runId}`),
+  const run = useQuery({ ...runDetailQuery(projectId, runId),
     refetchInterval: q => (q.state.data && (q.state.data.state === "active"
       || q.state.data.entries.some(e => e.session?.live)) ? 1000 : false) });
   const [open, setOpen] = useState("");
@@ -234,6 +220,10 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
   const local = run.data?.mode === "local";
   const targets = useQuery({ queryKey: ["branches", projectId], enabled: local, retry: false,
     queryFn: () => call<Targets>(`${base}/branches`) });
+  const [approvalReasons, setApprovalReasons] = useState<Record<string, string>>({});
+  const reportApproval = useCallback((id: string, reason: string) => {
+    setApprovalReasons(previous => previous[id] === reason ? previous : { ...previous, [id]: reason });
+  }, []);
   const [confirmAll, setConfirmAll] = useState(false);
   async function cancel(url: string) {
     setError("");
@@ -246,10 +236,11 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
   const reviewable = data.entries.filter(({ session: a }) => a && !a.live
     && (a.outcome === "proposed" || a.outcome === "blocked"));
   const anyBlocked = reviewable.some(({ session: a }) => a?.outcome === "blocked");
+  const pendingApproval = reviewable.find(({ session }) => session && approvalReasons[session.id])?.session;
   async function integrate() {
     setError(""); setIntegrated(null);
     try { setIntegrated(await branchCall<IntegrateResult>(`${base}/runs/${runId}/integrate`, { confirm: anyBlocked && confirmAll })); }
-    catch (e) { setError((e as Error).message); }
+    catch (e) { setError((e as Error).message); if (isOperatorAction((e as Error).message)) { void run.refetch(); onChange(); } }
   }
   return <div className="run-panel" aria-label="Run view">
     <div className="exec-bar">
@@ -258,7 +249,7 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
       {data.state === "active" && <button className="ghost" onClick={() => void cancel(`${base}/runs/${data.id}/cancel`)}>Cancel all</button>}
     </div>
     {data.detail && <small>{data.detail}</small>}
-    {error && <p className="error" role="alert">{error}</p>}
+    {error && <ErrorLine error={error} />}
     <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a, validation: v }) => <li key={task_key}>
       <span className={"state " + (e?.state ?? "waiting")}>{e?.state ?? "waiting"}</span> <b>{task_key}</b>
       {e && <> · {e.provider}{e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}</>}
@@ -273,9 +264,9 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
       {a && <button className="ghost" onClick={() => setOpen(open === a.id ? "" : a.id)}>{open === a.id ? "Close" : "Open"}</button>}
       {e && ACTIVE.includes(e.state) && <button className="ghost" onClick={() => void cancel(`${base}/tasks/${e.id}/cancel`)}>Cancel</button>}
       {a && open === a.id && <SessionTimeline projectId={projectId} sessionId={a.id} />}
-      {v && <ValidationPanel v={v} />}
+      {v && <ValidationPanel v={v} base={base} onResolved={() => run.refetch()} />}
       {a && a.branch && data.mode === "local" && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") &&
-        <BranchActions base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
+        <BranchActions key={a.id} onApprovalReason={reportApproval} base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
           held={a.outcome === "blocked"}
           targets={targets.data}
           onDone={() => { void run.refetch(); onChange(); }} />}
@@ -283,13 +274,15 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
     {data.mode === "local" && data.state !== "active" && reviewable.length > 1 && <div className="exec-bar">
       {anyBlocked && <label><input type="checkbox" checked={confirmAll} onChange={ev => setConfirmAll(ev.target.checked)} />
         {" "}Include branches with review findings</label>}
-      <button className="ghost" disabled={anyBlocked && !confirmAll} onClick={() => void integrate()}>
+      <button className="ghost" disabled={!!pendingApproval || (anyBlocked && !confirmAll)} onClick={() => void integrate()}>
         Build integration branch</button>
+      {pendingApproval && <p>{pendingApproval.branch}: {approvalReasons[pendingApproval.id]}</p>}
       <small>Merges every task branch, in dependency order, into <code>vf/run-{runId}</code>; your branches are not touched.</small>
     </div>}
     {integrated && (integrated.failed
       ? <p className="error" role="alert">Integration stopped at {integrated.failed} on conflicts ({integrated.conflicts.join(", ")}); the partial branch was removed.</p>
       : <small>Built <code>{integrated.branch}</code> from {integrated.merged.length} branch(es) at <code>{short(integrated.commit)}</code>.</small>)}
+    {integrated && !integrated.failed && <IntegrationLink base={base} id={integrated.integration_id} />}
   </div>;
 }
 const short = (sha?: string | null) => (sha ?? "").slice(0, 10);
@@ -439,6 +432,8 @@ export function ChangesPage({ projectId }: { projectId: string }) {
         <button className="ghost" onClick={() => setOpen(open === c.id ? "" : c.id)}>{open === c.id ? "Hide diff" : "View diff"}</button>
         <button disabled title="Applying changes is disabled until Milestone D">Apply</button>
       </div>
+      <ChangeValidation projectId={projectId} runId={c.execution.run_id} executionId={c.execution.id} />
+      {c.execution.output?.session_id && <IntegrationsList compact base={`/api/projects/${projectId}`} sessionId={c.execution.output.session_id} />}
       <ul className="files">{c.files.map(f => <li key={f.path}><span className={"chg " + f.change}>{f.change}</span> {f.path}
         <small> +{f.lines_added} −{f.lines_removed}</small></li>)}</ul>
       {(c.unclaimed.length > 0 || c.claimed_unchanged.length > 0) && <p className="warn">

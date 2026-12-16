@@ -1,3 +1,6 @@
+import { EscalationPanel } from "./escalation/EscalationPanel";
+import { IntegrationLink } from "./integrations/Integrations";
+import { ApprovalError, ChangeApproval, type MergeResult, OPERATOR_PREFIX, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import "./workbench.css";
@@ -20,8 +23,55 @@ type ApprovalItem = { kind: "approval"; key: number; id: string; label: string; 
 type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "file"; key: number; path: string; change: string; diff: string } |
   { kind: "plan"; key: number; data: Record<string, unknown> } |
-  { kind: "notice"; key: number; text: string };
+  { kind: "notice"; key: number; text: string } |
+  { kind: "collapsed"; key: number; label: string; data: Record<string, unknown> };
 type Turn = { key: number; number?: number; items: Item[]; outcome?: string };
+
+function DiffApproval({ url, refreshVersion, refreshSession }: { url: string; refreshVersion: number; refreshSession: () => void }) {
+  const approval = useChangeApproval(url, refreshVersion);
+  const { review } = approval;
+  const reason = approvalReason(review);
+  const [merging, setMerging] = useState(false);
+  const [result, setResult] = useState<MergeResult | null>(null);
+  const [error, setError] = useState("");
+  const [findingsFor, setFindingsFor] = useState<string | null>(null);
+  const binding = JSON.stringify([review?.approval?.target, review?.approval?.patch_sha256, review?.findings, review?.reviews]);
+  async function merge(confirm: boolean) {
+    setMerging(true);
+    setError("");
+    setResult(null);
+    setFindingsFor(null);
+    try {
+      setResult(await approvalCall<MergeResult>(url + "/merge", { target: review?.approval?.target, confirm }));
+    } catch (e) {
+      setError(failure(e));
+      if (e instanceof ApprovalError && e.status === 409 && e.code === "findings") setFindingsFor(binding);
+    } finally {
+      await approval.refresh();
+      refreshSession();
+      setMerging(false);
+    }
+  }
+  const disabled = merging || approval.busy || !!reason;
+  const base = url.replace(/\/sessions\/[^/]+$/, "");
+  return <>
+    {review && <><p>{review.outcome ? (review.findings ?? []).length + " review findings" : "Review pending"}</p>
+      <ChangeApproval review={review} onApprove={() => void approval.approve()} onRevoke={approval.revoke} busy={merging || approval.busy} /></>}
+    {review?.escalation && <EscalationPanel base={base} escalation={review.escalation}
+      onResolved={() => { void approval.refresh(); refreshSession(); }} />}
+    {reason && <p>{reason}</p>}
+    {approval.error && <p role="alert">{approval.error}</p>}
+    {error && <p role="alert">{error.startsWith(OPERATOR_PREFIX) ? <><strong>{OPERATOR_PREFIX}</strong>{error.slice(OPERATOR_PREFIX.length)}</> : error}</p>}
+    {findingsFor === binding
+      ? <button disabled={disabled} onClick={() => void merge(true)}>Merge anyway</button>
+      : <button disabled={disabled} onClick={() => void merge(false)}>Merge</button>}
+    {result && (result.merged
+      ? <><p role="status">{result.already ? "Already merged" : "Merged"} at <code>{result.commit}</code>.</p>
+        <IntegrationLink base={base} id={result.integration_id} /></>
+      : <p role="alert">Merge stopped on conflicts: {result.conflicts.join(", ")}</p>)}
+    {review?.findings?.map((finding, index) => { const f = object(finding); return <section key={index}><strong>{text(f.severity) || "Finding"}</strong> {text(f.path)}{typeof f.line === "number" && ":" + f.line}<p>{text(f.message) || text(f.evidence)}</p>{text(f.message) && text(f.evidence) && <p>{text(f.evidence)}</p>}</section>; })}
+  </>;
+}
 
 const MODE_NAMES: Record<string, string> = { plan: "Plan", ask: "Ask", auto: "Auto" };
 const METRICS = [
@@ -114,11 +164,39 @@ function timeline(events: Entry[]): Turn[] {
       if (item) item.outcome = [text(data.decision), text(data.reason)].filter(Boolean).join(" · ");
     } else if (kind === "turn.completed" || kind === "turn.failed" || kind === "turn.interrupted") {
       turn.outcome = [kind.slice(5), text(data.error)].filter(Boolean).join(" · ");
+    } else if (["session.started", "session.resumed", "session.ended", "context.usage", "attachment.added", "checkpoint.created"].includes(kind)) {
+      const labels: Record<string, string> = { "session.started": "Session started", "session.resumed": "Session resumed", "session.ended": "Session ended", "context.usage": data.compacted === true ? "Context compacted" : "Context usage", "attachment.added": "Attachment added", "checkpoint.created": "Checkpoint created" };
+      const details = Object.entries(data).filter(([field, value]) => field !== "compacted" && (typeof value === "string" || typeof value === "number"))
+        .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
+      turn.items.push({ kind: "notice", key, text: [labels[kind], ...details].join(" · ") });
+    } else if (kind === "provider.other" || kind === "session.cli") {
+      turn.items.push({ kind: "collapsed", key, label: kind, data });
     } else if (kind === "session.warning" && text(data.text)) {
       turn.items.push({ kind: "notice", key, text: text(data.text) });
     }
   }
   return turns.filter(group => group.items.length || group.number !== undefined);
+}
+
+function DiffFiles({ patch }: { patch: string }) {
+  const chunks = patch.split(/(?=^diff --git )/m).filter(Boolean);
+  return <>{chunks.map((chunk, index) => {
+    if (!chunk.startsWith("diff --git ")) return <pre key={index}>{chunk}</pre>;
+    const noticeMatch = chunk.match(/\n(\[(?:Diff )?truncated[^\n]*\])\s*$/i);
+    const fileChunk = noticeMatch ? chunk.slice(0, noticeMatch.index) : chunk;
+    const lines = fileChunk.split("\n");
+    const header = lines[0];
+    const rename = lines.find(line => line.startsWith("rename to "))?.slice(10);
+    const quoted = /^diff --git "a\/.*" "b\/(.*)"$/.exec(header)?.[1];
+    const name = rename || quoted || /^diff --git a\/.* b\/(.*)$/.exec(header)?.[1] || "Diff";
+    let added = 0, removed = 0, inHunk = false;
+    for (const line of lines) {
+      if (line.startsWith("@@ ")) inHunk = true;
+      else if (inHunk && line.startsWith("+")) added++;
+      else if (inHunk && line.startsWith("-")) removed++;
+    }
+    return <div key={index}><details><summary>{name} +{added} -{removed}</summary><pre>{fileChunk}</pre></details>{noticeMatch && <pre>{noticeMatch[1]}</pre>}</div>;
+  })}</>;
 }
 
 function Usage({ label, telemetry }: { label: string; telemetry?: Telemetry }) {
@@ -147,6 +225,7 @@ function TimelineItem({ item, canApprove, approve, busy }: { item: Item; canAppr
   switch (item.kind) {
     case "message":
     case "notice": return <p className="wb-text">{item.text}</p>;
+    case "collapsed": return <details className="wb-card"><summary>{item.label}</summary><pre>{JSON.stringify(item.data, null, 2)}</pre></details>;
     case "reasoning": return <details className="wb-card"><summary>Reasoning</summary><p className="wb-text">{item.text}</p></details>;
     case "tool": return <details className="wb-card"><summary>
       {item.label} {item.summary} · {item.status}{item.exit !== undefined && " · Exit " + item.exit}
@@ -195,7 +274,11 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   const [tabs, setTabs] = useState<string[]>(() => id ? [id] : []);
   const [cuts, setCuts] = useState<Record<string, number>>({});
   const [panel, setPanel] = useState<Record<string, string>>({});
-  const [diff, setDiff] = useState<Record<string, { summary: string; patch: string }>>({});
+  const [diffVersion, setDiffVersion] = useState(0);
+  const [diff, setDiff] = useState<Record<string, string>>({});
+  const [stateFilter, setStateFilter] = useState("");
+  const [providerFilter, setProviderFilter] = useState("");
+  const [search, setSearch] = useState("");
   const [notifications, setNotifications] = useState(false);
   const notify = useRef(false);
   const [suggestions, setSuggestions] = useState<{ path: string; folder: boolean }[]>([]);
@@ -364,16 +447,12 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   }, [query, url, selected?.branch, selected?.state]);
 
   function openDiff() {
+    setDiffVersion(value => value + 1);
     setPanel(previous => ({ ...previous, [id]: "diff" }));
     if (!selected?.branch) return;
     void act("diff:" + id, async () => {
-      const [review, result] = await Promise.all([
-        request<{ findings: unknown[]; outcome: string | null }>(url + "/review"),
-        request<{ diff: string }>(url + "/diff"),
-      ]);
-      setDiff(previous => ({ ...previous, [id]: {
-        summary: review.outcome ? review.findings.length + " review findings" : "Review pending", patch: result.diff,
-      } }));
+      const result = await request<{ diff: string }>(url + "/diff");
+      setDiff(previous => ({ ...previous, [id]: result.diff }));
     });
   }
 
@@ -408,7 +487,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       </div>
       <h3>Sessions</h3>
       <button onClick={() => void enableNotifications()} aria-pressed={notifications}>Browser notifications</button>
-      <ul>{directory?.sessions.map(row => <li key={row.id}>
+      <label>Search sessions<input value={search} onChange={e => setSearch(e.target.value)} /></label>
+      <label>Filter state<select value={stateFilter} onChange={e => setStateFilter(e.target.value)}><option value="">All states</option>{[...new Set(directory?.sessions.map(row => row.state))].map(value => <option key={value}>{value}</option>)}</select></label>
+      <label>Filter provider<select value={providerFilter} onChange={e => setProviderFilter(e.target.value)}><option value="">All providers</option>{[...new Set(directory?.sessions.map(row => row.provider))].map(value => <option key={value}>{value}</option>)}</select></label>
+      <ul>{directory?.sessions.filter(row => (!stateFilter || row.state === stateFilter) && (!providerFilter || row.provider === providerFilter) && [row.id, row.provider, row.model, row.branch, row.state, row.outcome].some(value => value?.toLowerCase().includes(search.toLowerCase()))).map(row => <li key={row.id}>
         <button aria-current={id === row.id ? "true" : undefined} onClick={() => select(row.id)}>
           {row.provider}{row.model ? " · " + row.model : ""}
           <small>{MODE_NAMES[row.mode]} · {row.outcome || row.state} · {row.turns} turns</small>
@@ -467,7 +549,8 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           <button onClick={openDiff} disabled={!selected.branch}>Session diff</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
           {panel[id] === "diff" && <section className="wb-card" aria-label="Session diff">
-            <p>{diff[id]?.summary}</p><pre>{diff[id]?.patch || "No committed diff available."}</pre>
+            <DiffApproval key={url} url={url} refreshVersion={diffVersion} refreshSession={() => refresh(value => value + 1)} />
+            {diff[id] ? <DiffFiles patch={diff[id]} /> : <p>No committed diff available.</p>}
           </section>}
           {panel[id] === "cost" && <section className="wb-card">
             CLI cost (USD) {selected.telemetry.cli_cost_usd ?? "Unavailable"}

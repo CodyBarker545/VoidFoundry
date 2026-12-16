@@ -80,6 +80,37 @@ New tests:
 - integration with the target moved at the ref write (refused, no branch created).
 
 Focused run after a machine crash (test_change_approval, test_review, test_local, test_validation_loop, test_parallel, `-n 4`): 125 passed. The full suite is left to the coordinator on the finished candidate.
+## December 16, 2026 · Escalation resolution and integration history with revert (frontend)
+
+New shared `EscalationPanel` (`frontend/src/escalation/EscalationPanel.tsx`) shows trigger, reason, options, resolution, note, resolver and branch state, and for an unresolved escalation offers Accept and hold, Discard branch (`window.confirm`) and Resume with note (a note is required before any call). It posts `POST /escalations/{id}/resolve` and the caller refetches (run view `run.refetch`, Validation page run query, workbench review plus session). 409 codes `resolved`, `note` and `secret` read as human messages; nested `{detail: {code}}` bodies are parsed. The panel is used by `ValidationPanel` (Validation page and run view) and by the workbench session diff via the review response's `escalation`. New `frontend/src/integrations/` module: an integrations list (kind, target, short merge commit, state with validation result, reverted info) on a new Integrations tab of the Validation page and compactly under each change on Changes (by session id), a detail view with members and validation runs that polls every 3 s while the state is `merged` and validation is required (stops on a state change or after 60 polls), and a Revert button shown only when `can_revert` is true. Revert asks `window.confirm` naming target and commit, posts with no body, and maps 409 codes `state`, `conflict`, `moved`, `not_on_target`, `dirty_target`, `target_checked_out`, `git`; `not_restored` is shown as an alert headed "Operator action needed". Nothing reverts automatically. A successful merge (BranchActions, workbench) or integrate shows a "View integration {id}" control from `integration_id`. Text-only rendering; local header on every call. Built against the contract with mocked fetch only; the backend branch was not merged and not run.
+
+**Verification (mock).** New `tests/escalation.test.tsx` (10), `tests/integrations.test.tsx` (16), `tests/integration-wiring.test.tsx` (2) and two cases added to `frontend/src/workbench.test.tsx`; `npm test --prefix frontend` passed 104 tests in 13 files; `npm run build --prefix frontend` passed. No live backend or browser walkthrough.
+
+## December 16, 2026 · Settings and Knowledge pages (frontend)
+
+New read-only Settings page (`frontend/src/Settings.tsx`, secret masking in `frontend/src/settings/redact.ts`) shows workspace info from `GET /api/workspace`, providers (version, sign-in state) from `GET /api/providers`, and the active project's execution policy from the `policy` object of `GET /api/projects/{pid}/tasks`. Any field whose name suggests a credential (token, key, secret, password) renders as "hidden". There are no edit controls; a line says the operator changes settings in the catalog files. The tasks policy does not include validation profile, correction rounds or review policy, so those rows show only if the backend adds them. New Knowledge page (`frontend/src/Knowledge.tsx`) submits a query to `POST /api/projects/{pid}/chat/knowledge/search` on form submit only (one call per submit, trimmed to the 120-character backend limit) and shows source, heading, excerpt as text and score if present, with idle, loading, empty and error-with-retry states. The route returns no score today. Settings is always enabled; Knowledge needs an active project. Intelligence data is not listed in this slice.
+
+**Verification (mock).** `npx vitest run tests/settings.test.tsx tests/knowledge.test.tsx` passed 8 tests; `npm test --prefix frontend` passed 74 tests in 10 files; `npm run build --prefix frontend` passed. No live backend or browser walkthrough.
+
+## December 16, 2026 · Analytics page, first slice (frontend)
+
+New Analytics page (`frontend/src/Analytics.tsx`, aggregation in `frontend/src/analytics/aggregate.ts`) reads `GET /api/projects/{pid}/sessions` and aggregates client-side: totals, per-provider and per-provider-and-model breakdowns of sessions, turns, tokens and CLI cost, and a session table sortable by date, provider and tokens. The listing carries `turns` and normalized `telemetry` but no `tool_calls` or `denials`, so those columns read "unavailable" (they are used if a later backend adds them). Tokens are input plus output and are unavailable unless both are reported. Metrics a provider does not report show "unavailable", never 0; partial totals say how many sessions reported. The Analytics nav item is enabled with an active project. Text-only rendering, read-only GETs with the X-Void-Foundry header. Task and run usage is not included in this slice.
+
+**Verification (mock).** `npx vitest run tests/analytics.test.tsx` passed 5 tests; `npm test --prefix frontend` passed 66 tests in 8 files; `npm run build --prefix frontend` passed. No live backend or browser walkthrough.
+
+## December 16, 2026 · Validation page and validation on Changes (frontend)
+
+New Validation page (`frontend/src/Validation.tsx`) lists a project's runs newest first and loads each run's validation lazily on expand, through a shared query helper that caps concurrent run reads at three. It shows attempts with checks, failure classification, correction rounds, and escalation with or without a resolution, plus loading, empty and error states with retry. `ValidationPanel` moved to `frontend/src/validation/` and RunPanel still uses it. The Validation nav item is enabled with an active project. Each change on the Changes page shows passed, failed, escalated or not validated, joined by execution id, and a button opening its run. Missing data reads "not validated", never an error. Read-only GETs with the X-Void-Foundry header; text-only rendering.
+
+**Verification (mock).** `npx vitest run tests/validation.test.tsx` passed 6 tests; `npm test --prefix frontend` passed 61 tests in 7 files; `npm run build --prefix frontend` passed. No live backend or browser walkthrough.
+
+## December 16, 2026 · Codex lane change approval UI
+
+The Workbench diff panel and task branch controls show review attempts, findings and approval state. Workbench reports the merge commit or conflicting files, refreshes the review and session, and offers **Merge anyway** after a findings refusal. Task branches can approve the displayed patch hash for the selected target. The review endpoint describes the checked-out target, so the alternate-target control uses the successful approval receipt for that patch and revision. The run panel uses each available branch review to explain integration blocks and displays the server's reason if integration is refused.
+
+Projects with optional or absent approval keep their merge controls. The UI retains the current review during a refresh and ignores late responses for a previous session.
+
+**Verification (mock).** `npm test --prefix frontend` passed 55 tests in 6 files. `npm run build --prefix frontend` passed TypeScript checking and transformed 1,726 modules. Git integrity and the game-index exclusion checks passed. Live backend integration, a browser walkthrough, backend tests, Alembic and startup checks were outside this mocked frontend pass.
 
 ## December 16, 2026 · Milestone D wired into task runs (mock only, branch `c-local`)
 
@@ -93,6 +124,10 @@ Projects without a profile, and isolated mode, are unchanged. A profile enters t
 **Files.** `backend/app/validation_loop.py` (new), `sessions.py` (`checkpoint`, `_gate`, `end(hold=...)`), `task_driver.py`, `projects.py` (`ValidationSetup`, `ProjectSpec.validation`), `execution.py` (policy hash, escalation message), `correction.py` (trigger `limits`), `database.py` and `migrations/versions/h540_validation.py`, `tasks.py` (`validation_view`), `frontend/src/Execution.tsx` and `chat.css`.
 
 **Verification.** `test_validation_loop.py`, 8 tests: passes first time; fixed in round 2 in the same session (2 turns, the request is the second prompt, the branch holds the fix); fails twice and escalates `ineffective_correction` with the merge refused until confirmed; 0 rounds escalates `rounds_exhausted`; test weakening during a correction escalates `test_weakening`; a missing tool escalates `environment` without a correction; no profile is unchanged; the policy hash binds the profile only when set. Frontend: a run-view test for an escalated task (16 Vitest tests pass), type check and build. Backend suite with `-n 4`: 553 passed, 15 skipped in 3 min 56 s. `alembic check` on a disposable database: no differences; `h540` downgrades and upgrades. No model ran (budget 0). Not verified: a real Claude Code or Codex correction round.
+
+## December 16, 2026 · C.5 Codex UI lane
+
+Added session filters, review findings, per-file diff sections and timeline markers. Diff content is rendered as text; backend limits and withholding remain authoritative. Mock fixtures cover finding fields, file diff variants and counts, timeline markers, filters and supported help commands. Review fixes keep non-file diff notices visible, label timeline events, handle missing findings and cover quoted paths and hunk counts. Frontend: 25 tests passed across 5 files; production build passed (1,725 modules). Full repository checks and real provider verification remain open.
 
 ## December 16, 2026 · C.5 workbench follow-up on c5-ui
 

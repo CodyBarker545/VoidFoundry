@@ -44,6 +44,10 @@ Merging into a real project's branch is always a human click; it is available fo
 ## Frontend deliverables
 Validation page; findings and correction history on Changes; change approval with diff, evidence and residual risks.
 
+Progress (December 16, 2026): the read-only Validation page and per-change validation status with a run link on Changes are implemented (mock-tested). Change approval UI is covered separately.
+
+Progress (December 16, 2026): escalation resolution (accept and hold, discard, resume with note) in the Validation page, run view and workbench review panel, and integration history with a human-confirmed revert (Validation Integrations tab, Changes, merge result link) are implemented against the backend contract and mock-tested; not yet run against the merged backend.
+
 ## Database requirements
 Extend `validation_results` and `review_findings` (or replace with execution-linked tables); add `validation_failures`, `correction_requests`, `escalations`, `flake_signatures`, `integrations` (apply and rollback records).
 
