@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { HttpError, jsonCall } from "../integrations/http";
 
 export type Escalation = {
@@ -24,19 +24,20 @@ export function EscalationPanel({ base, escalation: e, onResolved }: {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const inFlight = useRef(false);
   async function resolve(decision: Decision) {
-    if (!e.id) return;
+    if (!e.id || inFlight.current) return;
     if (decision === "resume_with_note" && !note.trim()) { setError(escalationMessages.note); return; }
     if (decision === "discard" && !window.confirm("Discard this branch and its worktree? This cannot be undone.")) return;
-    setBusy(true); setError("");
+    inFlight.current = true; setBusy(true); setError("");
     try {
       await jsonCall(`${base}/escalations/${encodeURIComponent(e.id)}/resolve`, escalationMessages, "POST",
-        { decision, ...(decision === "resume_with_note" ? { note: note.trim() } : {}) });
+        { decision, ...(note.trim() ? { note: note.trim() } : {}) });
       setNote("");
       await onResolved?.();
     } catch (err) {
       setError(err instanceof HttpError ? err.message : "Could not resolve the escalation.");
-    } finally { setBusy(false); }
+    } finally { inFlight.current = false; setBusy(false); }
   }
   const open = e.resolution === null;
   return <div className="escalation" role="alert" aria-label="Escalation">

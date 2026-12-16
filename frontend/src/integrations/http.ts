@@ -19,8 +19,10 @@ export async function jsonCall<T>(url: string, messages: Record<string, string>,
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const code = conflictCode(body);
+    const plain = body && typeof body === "object" && typeof (body as { detail?: unknown }).detail === "string"
+      ? (body as { detail: string }).detail.trim() : "";
     throw new HttpError(response.status, code, messages[code]
-      ?? (response.status === 404 ? "Not found." : `Request failed (${response.status}).`));
+      ?? (response.status === 404 ? "Not found." : plain || `Request failed (${response.status}).`));
   }
   return body as T;
 }

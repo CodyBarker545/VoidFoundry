@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { HttpError, jsonCall } from "./http";
 
 export type ValidationRun = { id: string; attempt: number; passed: boolean; revision: string; base_revision: string;
@@ -43,36 +43,50 @@ export function integrationStatus(i: Integration): string {
   return "revert failed";
 }
 
-/** Loads one integration and polls while its post-merge validation is running. */
-export function useIntegration(base: string, id: string, pollMs = POLL_MS) {
-  const [data, setData] = useState<Integration | null>(null);
+/** Loads one integration and polls while its post-merge validation is running. Responses older than the
+ * last local update (revert, refresh) are dropped. `capped` is true when polling stopped at the cap. */
+export function useIntegration(base: string, id: string, pollMs = POLL_MS, maxPolls = MAX_POLLS) {
+  const [data, setDataState] = useState<Integration | null>(null);
   const [error, setError] = useState("");
+  const [capped, setCapped] = useState(false);
+  const [nonce, setNonce] = useState(0);
+  const generation = useRef(0);
+  useEffect(() => { generation.current++; setDataState(null); setError(""); setCapped(false); }, [base, id]);
   useEffect(() => {
     let stop = false, timer: ReturnType<typeof setTimeout> | undefined, polls = 0;
-    setData(null); setError("");
+    const mine = ++generation.current;
+    setCapped(false);
     async function load() {
       try {
         const next = await jsonCall<Integration>(`${base}/integrations/${encodeURIComponent(id)}`, {});
-        if (stop) return;
-        setData(next); setError("");
-        if (next.state === "merged" && next.validation.required && ++polls < MAX_POLLS) timer = setTimeout(() => void load(), pollMs);
-      } catch (e) { if (!stop) setError(e instanceof HttpError ? e.message : "Integration unavailable."); }
+        if (stop || mine !== generation.current) return;
+        setDataState(next); setError("");
+        if (next.state === "merged" && next.validation.required) {
+          if (++polls < maxPolls) timer = setTimeout(() => void load(), pollMs);
+          else setCapped(true);
+        }
+      } catch (e) { if (!stop && mine === generation.current) setError(e instanceof HttpError ? e.message : "Integration unavailable."); }
     }
     void load();
     return () => { stop = true; if (timer) clearTimeout(timer); };
-  }, [base, id, pollMs]);
-  return { data, error, setData };
+  }, [base, id, pollMs, maxPolls, nonce]);
+  /** Local result (e.g. a revert response): newer than any poll in flight. */
+  const setData = useCallback((next: Integration) => { generation.current++; setDataState(next); }, []);
+  /** Fetches the record again (and resumes polling if validation is still running). */
+  const refresh = useCallback(() => setNonce(n => n + 1), []);
+  return { data, error, capped, setData, refresh };
 }
 
-export function IntegrationDetail({ base, id, pollMs }: { base: string; id: string; pollMs?: number }) {
-  const { data: i, error, setData } = useIntegration(base, id, pollMs);
+export function IntegrationDetail({ base, id, pollMs, maxPolls }: { base: string; id: string; pollMs?: number; maxPolls?: number }) {
+  const { data: i, error, capped, setData, refresh } = useIntegration(base, id, pollMs, maxPolls);
   const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);
   const [result, setResult] = useState("");
   const [failure, setFailure] = useState<{ code: string; message: string } | null>(null);
   async function revert() {
-    if (!i) return;
+    if (!i || inFlight.current) return;
     if (!window.confirm(`Revert merge commit ${short(i.merge_commit)} on ${i.target}? This adds a revert commit to ${i.target}.`)) return;
-    setBusy(true); setResult(""); setFailure(null);
+    inFlight.current = true; setBusy(true); setResult(""); setFailure(null);
     try {
       const out = await jsonCall<{ reverted: boolean; commit: string | null; integration: Integration }>(
         `${base}/integrations/${encodeURIComponent(i.id)}/revert`, revertMessages, "POST");
@@ -80,14 +94,17 @@ export function IntegrationDetail({ base, id, pollMs }: { base: string; id: stri
       setResult(`Reverted as commit ${short(out.commit)}.`);
     } catch (e) {
       setFailure(e instanceof HttpError ? { code: e.code, message: e.message } : { code: "", message: "Revert failed." });
-    } finally { setBusy(false); }
+      refresh();  // the backend records revert_failed on a refusal: show the real state, not a stale "merged"
+    } finally { inFlight.current = false; setBusy(false); }
   }
   if (!i) return error ? <p role="alert">{error}</p> : <p role="status">Loading integration…</p>;
   return <section className="integration" aria-label={`Integration ${i.id}`}>
     <p><b>{i.kind === "merge" ? "Merge" : "Integration branch"}</b> into <code>{i.target}</code> · merge commit <code>{short(i.merge_commit)}</code>
       {" "}(target before <code>{short(i.target_before)}</code>)</p>
     <p>State: <span className={"state " + i.state}>{integrationStatus(i)}</span>{i.reason ? ` · ${i.reason}` : ""}</p>
-    {i.state === "merged" && i.validation.required && !i.validation.runs.length && <small>Post-merge validation is running.</small>}
+    {i.state === "merged" && i.validation.required && !i.validation.runs.length && !capped && <small>Post-merge validation is running.</small>}
+    {capped && <p role="status">Validation is still running; this view stopped refreshing automatically.
+      {" "}<button className="ghost" onClick={refresh}>Refresh</button></p>}
     {(i.revert_commit || i.reverted_at) && <p>Reverted{i.reverted_by ? ` by ${i.reverted_by}` : ""}
       {i.revert_commit ? <> as <code>{short(i.revert_commit)}</code></> : null}
       {i.reverted_at ? <> at <time dateTime={i.reverted_at}>{i.reverted_at}</time></> : null}.</p>}

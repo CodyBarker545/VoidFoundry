@@ -96,3 +96,21 @@ test("text is rendered as text, never as markup", () => {
   expect(document.querySelector("img")).toBeNull();
   expect(screen.getByText(/<img src=x/)).toBeTruthy();
 });
+
+test("double-click on Discard and on Accept sends one request each; a typed note is sent with any decision", async () => {
+  const fetch = mockPost();
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  const { unmount } = render(<EscalationPanel base={base} escalation={open} />);
+  const discard = screen.getByRole("button", { name: "Discard branch" });
+  fireEvent.click(discard); fireEvent.click(discard);
+  await waitFor(() => expect(fetch).toHaveBeenCalled());
+  await new Promise(done => setTimeout(done, 20));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  unmount();
+  const second = mockPost();
+  render(<EscalationPanel base={base} escalation={open} />);
+  fireEvent.change(screen.getByLabelText("Resolution note"), { target: { value: "keep for later" } });
+  fireEvent.click(screen.getByRole("button", { name: "Accept and hold" }));
+  await waitFor(() => expect(second).toHaveBeenCalledTimes(1));
+  expect(sent(second)[0].body).toEqual({ decision: "accept_and_hold", note: "keep for later" });
+});

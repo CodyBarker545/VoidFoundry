@@ -139,3 +139,79 @@ test("no link without an integration id", () => {
   const { container } = render(<IntegrationLink base={base} id={undefined} />);
   expect(container.textContent).toBe("");
 });
+
+const running = () => integ({ state: "merged", validation: { required: true, revert_on_failure: false, runs: [] }, can_revert: false });
+
+test("double-click on Revert sends one request", async () => {
+  const fetch = route((url, method) => method === "POST"
+    ? { body: { reverted: true, commit: "9".repeat(40), integration: integ({ state: "reverted", can_revert: false }) } }
+    : { body: integ() });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<IntegrationDetail base={base} id="i1" />);
+  const button = await screen.findByRole("button", { name: "Revert this merge" });
+  fireEvent.click(button); fireEvent.click(button);
+  await screen.findByText(/Reverted as commit/);
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+test("polling stops at the cap and shows a still-running message with Refresh", async () => {
+  const fetch = route(() => ({ body: running() }));
+  render(<IntegrationDetail base={base} id="i1" pollMs={5} maxPolls={3} />);
+  await screen.findByText(/Validation is still running/);
+  await new Promise(done => setTimeout(done, 60));
+  expect(fetch).toHaveBeenCalledTimes(3);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(fetch.mock.calls.length).toBeGreaterThan(3));
+});
+
+test("polling stops on unmount", async () => {
+  const fetch = route(() => ({ body: running() }));
+  const { unmount } = render(<IntegrationDetail base={base} id="i1" pollMs={10} />);
+  await screen.findByText("merged, validating…");
+  unmount();
+  const seen = fetch.mock.calls.length;
+  await new Promise(done => setTimeout(done, 80));
+  expect(fetch.mock.calls.length).toBe(seen);
+});
+
+test("a failed revert refetches the integration so a stale merged view is replaced", async () => {
+  let reads = 0;
+  const fetch = route((url, method) => {
+    if (method === "POST") return { status: 409, body: { detail: { code: "not_restored", detail: "" } } };
+    return { body: ++reads === 1 ? integ({ state: "merged" }) : integ({ state: "revert_failed", can_revert: false }) };
+  });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<IntegrationDetail base={base} id="i1" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Revert this merge" }));
+  await screen.findByText("revert failed");
+  expect(screen.getByText("Operator action needed.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Revert this merge" })).toBeNull();
+  expect(fetch.mock.calls.filter(([, init]) => (init?.method ?? "GET") === "GET")).toHaveLength(2);
+});
+
+test("a poll response in flight when a revert finishes does not overwrite the reverted record", async () => {
+  let reads = 0, release: (() => void) | undefined;
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === "POST") return { ok: true, status: 200, json: async () => ({ reverted: true, commit: "9".repeat(40),
+      integration: integ({ state: "reverted", can_revert: false }) }) };
+    if (++reads === 1) return { ok: true, status: 200, json: async () => ({ ...running(), can_revert: true }) };
+    await new Promise<void>(resolve => { release = resolve; });  // second poll stays in flight
+    return { ok: true, status: 200, json: async () => running() };
+  }));
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<IntegrationDetail base={base} id="i1" pollMs={5} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Revert this merge" }));
+  await screen.findByText(/Reverted as commit/);
+  await waitFor(() => expect(release).toBeDefined());
+  release!();
+  await new Promise(done => setTimeout(done, 40));
+  expect(screen.getByText("reverted")).toBeTruthy();
+});
+
+test("a 409 with a plain string detail shows that string", async () => {
+  route((url, method) => method === "POST" ? { status: 409, body: { detail: "an agent execution is running" } } : { body: integ() });
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  render(<IntegrationDetail base={base} id="i1" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Revert this merge" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("an agent execution is running");
+});
