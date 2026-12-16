@@ -1,3 +1,7 @@
+import { ValidationPanel, type Validation } from "./validation/ValidationPanel";
+import { ChangeValidation } from "./validation/RunValidation";
+import { runDetailQuery } from "./validation/runDetails";
+export { ValidationPanel, type Validation } from "./validation/ValidationPanel";
 import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, useChangeApproval } from "./workbench/approval";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -28,17 +32,6 @@ export type LiveSession = { id: string; state: string; outcome: string | null; l
   model: string | null; mode: string; turns: number; tool_calls: number; denials: number; waiting_approvals: number;
   branch: string | null; error: string | null; last_event: { sequence: number; kind: string; at: string } | null;
   telemetry: Telemetry };
-/** Milestone D: platform validation, correction rounds and escalation for one task attempt. */
-type ValidationFailure = { check: string; cls: string; detail: string; test: string | null; route: string };
-type IntegrityFinding = { rule: string; path: string; detail: string; test?: string | null };
-type ValidationAttempt = {
-  attempt: number; passed: boolean; revision: string; seconds: number; patch_lines: number; gate: number;
-  checks: { name: string; kind: string; exit_code: number | null; total: number | null; timed_out: boolean;
-            missing: boolean; evidence: string | null }[];
-  failures: ValidationFailure[]; integrity: IntegrityFinding[] };
-export type Validation = {
-  attempts: ValidationAttempt[]; corrections: { round: number; reason: string; items: number }[];
-  escalation: { trigger: string; reason: string; options: string[]; resolution: string | null } | null };
 type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null; validation?: Validation | null };
 export type RunDetail = Run & { entries: RunEntry[]; concurrency: number; mode: string };
 type SessionEvent = { sequence: number; kind: string; data: Record<string, unknown>; at: string };
@@ -145,39 +138,6 @@ export function BranchActions({ base, sessionId, branch, findings, held = false,
   </div>;
 }
 
-const ROUTE: Record<string, string> = { agent: "sent to the agent", operator: "needs you", none: "not blocking" };
-
-/** Validation attempts, failures routed to the agent, correction rounds and any escalation. */
-export function ValidationPanel({ v }: { v: Validation }) {
-  const last = v.attempts[v.attempts.length - 1];
-  return <div className="validation" aria-label="Validation">
-    <div className="exec-bar">
-      <b>Validation</b>
-      <span className={last?.passed ? "state completed" : v.escalation ? "state failed" : "state running"}>
-        {last?.passed ? "passed" : v.escalation ? "escalated" : "failing"}</span>
-      <small>{v.attempts.length} attempt(s) · {v.corrections.length} correction round(s)</small>
-    </div>
-    <ol className="attempts">{v.attempts.map(a => <li key={a.attempt}>
-      Attempt {a.attempt} · <code>{a.revision}</code> · {a.passed ? "passed" : `${a.failures.length} failure(s)`}
-      {a.integrity.length > 0 && <> · <span className="warn">{a.integrity.length} test-integrity finding(s)</span></>}
-      {a.gate > 0 && <> · <span className="warn">{a.gate} gate violation(s)</span></>} · {a.seconds}s
-      {a.failures.length > 0 && <ul aria-label={`Attempt ${a.attempt} failures`}>{a.failures.map((f, i) =>
-        <li key={i}><span className={f.route === "none" ? "" : "warn"}>{f.cls}</span> · {f.detail.replaceAll("_", " ")}
-          {f.test ? <> · <code>{f.test}</code></> : <> · check <code>{f.check}</code></>} · {ROUTE[f.route] ?? f.route}</li>)}</ul>}
-      {a.integrity.length > 0 && <ul aria-label={`Attempt ${a.attempt} integrity`}>{a.integrity.map((f, i) =>
-        <li key={i}><span className="warn">{f.rule}</span> · <code>{f.path}</code>{f.test ? <> · <code>{f.test}</code></> : null} · {f.detail}</li>)}</ul>}
-      {a.checks.filter(c => c.evidence).map(c => <details key={c.name}><summary>Evidence from {c.name}</summary>
-        <pre>{c.evidence}</pre></details>)}
-    </li>)}</ol>
-    {v.corrections.length > 0 && <ul className="corrections" aria-label="Correction rounds">{v.corrections.map(c =>
-      <li key={c.round}>Round {c.round}: {c.items} item(s) sent back to the same session ({c.reason})</li>)}</ul>}
-    {v.escalation && <div className="escalation" role="alert">
-      <b>Escalated</b> ({v.escalation.trigger.replaceAll("_", " ")}): {v.escalation.reason}
-      <small> Options: {v.escalation.options.join(" · ")}</small>
-    </div>}
-  </div>;
-}
-
 const ACTIVE = ["queued", "running"];
 const tokens = (t?: Telemetry) => {
   if (!t) return "";
@@ -241,7 +201,7 @@ export function SessionTimeline({ projectId, sessionId }: { projectId: string; s
 /** Every task of a run with its live session; open any session, cancel one or all (C19). */
 export function RunPanel({ projectId, runId, onChange }: { projectId: string; runId: string; onChange: () => void }) {
   const base = `/api/projects/${projectId}`;
-  const run = useQuery({ queryKey: ["run", runId], retry: false, queryFn: () => call<RunDetail>(`${base}/runs/${runId}`),
+  const run = useQuery({ ...runDetailQuery(projectId, runId),
     refetchInterval: q => (q.state.data && (q.state.data.state === "active"
       || q.state.data.entries.some(e => e.session?.live)) ? 1000 : false) });
   const [open, setOpen] = useState("");
@@ -461,6 +421,7 @@ export function ChangesPage({ projectId }: { projectId: string }) {
         <button className="ghost" onClick={() => setOpen(open === c.id ? "" : c.id)}>{open === c.id ? "Hide diff" : "View diff"}</button>
         <button disabled title="Applying changes is disabled until Milestone D">Apply</button>
       </div>
+      <ChangeValidation projectId={projectId} runId={c.execution.run_id} executionId={c.execution.id} />
       <ul className="files">{c.files.map(f => <li key={f.path}><span className={"chg " + f.change}>{f.change}</span> {f.path}
         <small> +{f.lines_added} −{f.lines_removed}</small></li>)}</ul>
       {(c.unclaimed.length > 0 || c.claimed_unchanged.length > 0) && <p className="warn">

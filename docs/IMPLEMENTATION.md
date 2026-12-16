@@ -2,6 +2,12 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Validation page and validation on Changes (frontend)
+
+New Validation page (`frontend/src/Validation.tsx`) lists a project's runs newest first and loads each run's validation lazily on expand, through a shared query helper that caps concurrent run reads at three. It shows attempts with checks, failure classification, correction rounds, and escalation with or without a resolution, plus loading, empty and error states with retry. `ValidationPanel` moved to `frontend/src/validation/` and RunPanel still uses it. The Validation nav item is enabled with an active project. Each change on the Changes page shows passed, failed, escalated or not validated, joined by execution id, and a button opening its run. Missing data reads "not validated", never an error. Read-only GETs with the X-Void-Foundry header; text-only rendering.
+
+**Verification (mock).** `npx vitest run tests/validation.test.tsx` passed 6 tests; `npm test --prefix frontend` passed 61 tests in 7 files; `npm run build --prefix frontend` passed. No live backend or browser walkthrough.
+
 ## December 16, 2026 · Codex lane change approval UI
 
 The Workbench diff panel and task branch controls show review attempts, findings and approval state. Workbench reports the merge commit or conflicting files, refreshes the review and session, and offers **Merge anyway** after a findings refusal. Task branches can approve the displayed patch hash for the selected target. The review endpoint describes the checked-out target, so the alternate-target control uses the successful approval receipt for that patch and revision. The run panel uses each available branch review to explain integration blocks and displays the server's reason if integration is refused.
