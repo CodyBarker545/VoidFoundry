@@ -258,10 +258,14 @@ class Lease(Base):
 
 
 class ValidationRun(Base):
-    """Platform validation of one attempt of a task branch (Milestone D)."""
+    """Platform validation of one attempt of a task branch (Milestone D), or post-integration
+    validation of a merge commit (integration_id set, execution_id null; session_id null for a
+    run's integration branch). The (execution_id, attempt) key is unchanged: SQLite treats null
+    execution ids as distinct, so post-integration runs never collide with task attempts."""
     __tablename__ = "validation_runs"
-    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
-    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    execution_id = col(ForeignKey("task_executions.id"))
+    session_id = col(ForeignKey("agent_sessions.id"))
+    integration_id = col(ForeignKey("integrations.id"))
     attempt = col(Integer, nullable=False)
     revision = col(String, nullable=False)
     base_revision = col(String, nullable=False)
@@ -296,12 +300,88 @@ class Escalation(Base):
     trigger = col(String, nullable=False)
     reason = col(String, nullable=False)
     package = col(JSON, nullable=False)
-    resolution = col(String)                    # set when a human acts on it
+    resolution = col(String)                    # set when a human acts on it (escalation decision)
+    note = col(Text)                            # the operator's note (resume_with_note)
+    resolved_by = col(String)                   # always the operator; never provider output
+    resolved_at = col(DateTime)
+
+
+class ReviewRun(Base):
+    """Independent review of one validated attempt of a task branch (Milestone D, review.py).
+    status: passed (no findings), findings, failed (fails closed: the branch is held)."""
+    __tablename__ = "review_runs"
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)          # the task session
+    review_session_id = col(ForeignKey("agent_sessions.id"))                   # the reviewer's own session
+    attempt = col(Integer, nullable=False)
+    revision = col(String, nullable=False)
+    provider = col(String, nullable=False)
+    model = col(String)
+    same_provider = col(Boolean, nullable=False)
+    status = col(String, nullable=False)
+    reason = col(String)
+    usage = col(JSON)
+    seconds = col(Integer, nullable=False)
+    __table_args__ = (UniqueConstraint("execution_id", "attempt"),)
+
+
+class ReviewFinding(Base):
+    """One structured finding of a review run (replaces the legacy review_findings for D)."""
+    __tablename__ = "review_run_findings"
+    review_id = col(ForeignKey("review_runs.id"), nullable=False)
+    severity = col(String, nullable=False)      # blocking, should_fix, nit
+    path = col(String, nullable=False)
+    line = col(Integer)
+    evidence = col(Text, nullable=False)
+    rule = col(String, nullable=False)
+
+
+class ChangeApproval(Base):
+    """A human's approval of a kept branch, bound to what they saw (Milestone D). Stale when the
+    branch tip, its patch, its base, the merge target's tip, the policy or the profile changes."""
+    __tablename__ = "change_approvals"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    branch = col(String, nullable=False)
+    revision = col(String, nullable=False)
+    patch_sha256 = col(String, nullable=False)
+    base_revision = col(String, nullable=False)
+    target = col(String)
+    target_revision = col(String)
+    policy_hash = col(String, nullable=False)
+    profile_version = col(String)
+    decided_by = col(String, nullable=False)
+    revoked_at = col(DateTime)
+
+
+class Integration(Base):
+    """A merge into a project branch or a run's integration branch, and what happened to it
+    afterwards (Milestone D: post-integration validation and rollback). kind: merge, integrate.
+    state: merged, validated, validation_failed, reverted, revert_failed."""
+    __tablename__ = "integrations"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    kind = col(String, nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"))   # merge of one session branch
+    run_id = col(ForeignKey("plan_runs.id"))            # integration branch of a run
+    target = col(String, nullable=False)                # branch merged into (or created)
+    target_before = col(String, nullable=False)         # its tip before (integrate: the run base)
+    merge_commit = col(String, nullable=False)
+    patch_sha256 = col(String)                          # approved patch (single-branch merges)
+    approval_id = col(ForeignKey("change_approvals.id"))
+    members = col(JSON, nullable=False)                 # per branch: session, branch, revision, patch, approval
+    state = col(String, nullable=False)
+    reason = col(String)                                # fixed code for the last failure
+    revert_reason = col(String)                         # outcome of the last refused revert (k570); never overwrites reason of validation_failed
+    revert_commit = col(String)
+    reverted_by = col(String)                           # the operator, or "platform" (revert_on_failure)
+    reverted_at = col(DateTime)
+    validated_at = col(DateTime)
 
 
 class AgentSession(Base):
     """An agent session in the worker (Milestone C runtime). driver is "task" (a task
-    contract answers approval requests) or "human" (the workbench, C.5)."""
+    contract answers approval requests), "human" (the workbench, C.5) or "review" (a read-only
+    Plan-mode reviewer of a task branch, Milestone D; not linked to an execution)."""
     __tablename__ = "agent_sessions"
     project_id = col(ForeignKey("projects.id"), nullable=False)
     execution_id = col(ForeignKey("task_executions.id"))

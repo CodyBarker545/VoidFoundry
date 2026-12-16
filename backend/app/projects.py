@@ -2,9 +2,9 @@
 
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, TypeAdapter, model_validator
 from sqlalchemy import select
 
 from . import database as db
@@ -147,11 +147,40 @@ class Assets(Strict):
         return self
 
 
+RuleId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")]
+
+
+class ReviewPolicy(Strict):
+    """Independent review of a validated task branch (Milestone D, review.py), operator-owned.
+    `require_cross_provider` lists globs (protected paths): a patch touching one needs a reviewer
+    from another provider, and so does a patch over `cross_provider_lines` changed lines (0: off).
+    Without another provider available, such a review fails closed (the branch is held)."""
+    mode: Literal["on", "off"] = "on"
+    require_cross_provider: tuple[str, ...] = Field(default=(), max_length=32)
+    cross_provider_lines: int = Field(default=0, ge=0, le=100_000)
+    timeout: int = Field(default=600, ge=30, le=3600)
+    # Extra project rules the reviewer may cite, by id (operator text, never model output).
+    rules: dict[RuleId, Annotated[str, StringConstraints(min_length=1, max_length=500)]] = Field(
+        default_factory=dict, max_length=16)
+
+    @model_validator(mode="after")
+    def patterns(self):
+        for glob in self.require_cross_provider:
+            valid_glob(glob)
+        return self
+
+
 class ValidationSetup(Strict):
     """Platform validation of task branches (Milestone D), operator-owned: which checks run on a
-    fresh checkout after each task session, and how many correction rounds the agent gets."""
+    fresh checkout after each task session, and how many correction rounds the agent gets.
+    `review` is left out of the dump (and so out of the policy hash) while unset, so approvals
+    bound before review existed stay valid."""
     profile: ValidationProfile
     correction: CorrectionPolicy = CorrectionPolicy()
+    review: ReviewPolicy | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Revert a merge automatically when its post-integration validation fails (default off).
+    # Left out of the dump (and the policy hash) while off, so existing approvals stay valid.
+    revert_on_failure: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 class ProjectSpec(BaseModel):

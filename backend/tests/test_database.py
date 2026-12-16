@@ -135,3 +135,36 @@ def test_catalog_limits(engine, tmp_path, monkeypatch):
     b = ProjectSpec(name="two", root=tmp_path / "nested", marker="README.md")
     with Session(engine) as s, pytest.raises(PermissionError):
         register(s, [a, b])
+
+
+def test_integrations_migrations_round_trip_with_rows(engine):
+    """j560/k570: downgrade deletes post-integration validation runs, restores the non-null
+    task columns of validation_runs, drops integrations; upgrading again is clean."""
+    config = Config(str(db.ROOT / "alembic.ini"))
+    config.attributes["engine"] = engine
+    with Session(engine) as s, s.begin():
+        project = db.Project(name="p", path="p", is_default=False)
+        s.add(project)
+        s.flush()
+        integ = db.Integration(project_id=project.id, kind="integrate", target="vf/run-1", target_before="a" * 40,
+                               merge_commit="b" * 40, members=[], state="validation_failed",
+                               reason="checks_failed", revert_reason="moved")
+        s.add(integ)
+        s.flush()
+        s.add(db.ValidationRun(execution_id=None, session_id=None, integration_id=integ.id, attempt=1,
+                               revision="b" * 40, base_revision="a" * 40, profile="p", passed=False, checks=[],
+                               failures=[], integrity=[], gate=[], patch_lines=1, seconds=1))
+    command.downgrade(config, "i550")
+    names = set(inspect(engine).get_table_names())
+    assert "integrations" not in names
+    columns = {c["name"]: c for c in inspect(engine).get_columns("validation_runs")}
+    assert "integration_id" not in columns
+    assert columns["execution_id"]["nullable"] is False and columns["session_id"]["nullable"] is False
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM validation_runs").scalar() == 0
+    assert {c["name"] for c in inspect(engine).get_columns("escalations")}.isdisjoint(
+        {"note", "resolved_by", "resolved_at"})
+    command.upgrade(config, "head")
+    assert "integrations" in set(inspect(engine).get_table_names())
+    assert "revert_reason" in {c["name"] for c in inspect(engine).get_columns("integrations")}
+    assert {c["name"]: c for c in inspect(engine).get_columns("validation_runs")}["execution_id"]["nullable"] is True

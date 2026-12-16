@@ -6,13 +6,18 @@ After a local task session's turn completes, and only when the project has a val
   2. validation.validate runs the operator's checks on a fresh checkout of that commit (never the
      agent's worktree) and classifies failures against the base revision; integrity.review and
      count_floor look for weakened tests;
-  3. correction.decide answers pass, correct or escalate. `correct` sends correction.request into
+  3. review (when the validation section sets `review: on`): once validation, integrity and the
+     exit gate are clean, review.run reviews the commit in a separate read-only session, on a
+     different provider when one is available. Blocking findings join the attempt as open items;
+     a review that fails closed escalates (trigger `review`), and so does a blocking finding
+     outside the task's write scope (correction cannot widen scope);
+  4. correction.decide answers pass, correct or escalate. `correct` sends correction.request into
      the same agent session as one more turn, inside the contract: the session's turn, time and
      model-call limits apply. `escalate` holds the branch for a human, like review-gate findings.
 
 Every attempt, request and escalation is recorded (validation_runs, correction_requests,
-escalations) and shown in the run view. No provider text is stored: only platform evidence
-and the request the platform itself wrote.
+escalations, review_runs and review_run_findings). No provider text is stored except the
+schema-checked review findings: only platform evidence and the request the platform itself wrote.
 """
 from __future__ import annotations
 
@@ -21,8 +26,9 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from . import correction, integrity, validation
+from . import correction, integrity, review, validation
 from . import database as db
+from .scope import writable
 from .execution import Cancelled, Failed
 from .sessions import SessionError, SessionManager
 
@@ -59,6 +65,9 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
     history: list[correction.Attempt] = []
     corrected: tuple[str, ...] = ()
     denials = 0
+    policy = setup.review if setup.review is not None and setup.review.mode == "on" else None
+    reviews = 0
+    implementer = manager.row(sid)
     while True:
         if cancel.is_set():
             raise Cancelled
@@ -68,12 +77,6 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
         findings = integrity.review(root, point["base_revision"], point["revision"], listed=set(listed))
         findings += integrity.count_floor(_base_count(root, point["base_revision"], setup.profile),
                                           report.test_count())
-        attempt = correction.Attempt(
-            number=number, patch=point["patch_sha256"], patch_lines=point["patch_lines"], failures=report.failures,
-            integrity=tuple(findings), gate=tuple(point["violations"]), denied=point["denials"] - denials,
-            corrected=corrected)
-        denials = point["denials"]
-        history.append(attempt)
         _record(executor.engine, db.ValidationRun(
             execution_id=execution_id, session_id=sid, attempt=number, revision=point["revision"],
             base_revision=point["base_revision"], profile=report.profile,
@@ -81,17 +84,48 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
             failures=[dict(f.model_dump(), signature=f.signature) for f in report.failures],
             integrity=findings, gate=point["violations"][:50], patch_lines=point["patch_lines"],
             seconds=round(report.seconds)))
+        reviewed = None
+        if policy is not None and not report.failures and not findings and not point["violations"]:
+            reviewed = review.run(manager, spec, contract, policy=policy, task_sid=sid,
+                                  branch=manager.live[sid].ctx.ref.branch, revision=point["revision"],
+                                  base=point["base_revision"], implementer=implementer.provider,
+                                  implementer_model=implementer.model, cancel=cancel)
+            reviews += 1
+            _record_review(executor, manager, execution_id, sid, number, point["revision"], reviewed)
+        blocking = reviewed.blocking if reviewed else ()
+        attempt = correction.Attempt(
+            number=number, patch=point["patch_sha256"], patch_lines=point["patch_lines"], failures=report.failures,
+            integrity=tuple(findings), gate=tuple(point["violations"]), denied=point["denials"] - denials,
+            corrected=corrected, review=tuple(sorted({review.signature(f) for f in blocking})))
+        denials = point["denials"]
+        history.append(attempt)
+        if reviewed is not None:
+            if cancel.is_set():
+                raise Cancelled
+            outside = [f for f in blocking if not writable(f.path, contract.write_allow, contract.write_task,
+                                                           contract.write_deny)[0]]
+            stop = None
+            if reviewed.status == "failed":
+                stop = f"the independent review failed closed: {reviewed.reason}"
+            elif outside:
+                stop = (f"{len(outside)} blocking review finding(s) need changes outside the task's write scope; "
+                        "a human must decide")
+            if stop:
+                return _escalate(executor, execution_id, sid, history, correction.Decision(
+                    action="escalate", trigger="review", reason=stop, rounds_used=number - 1),
+                    review=_summary(reviewed, reviews))
         decision = correction.decide(history, setup.correction)
         summary = (f"Validation attempt {number}: " + ("passed" if decision.action == "pass" else
                    f"{len(attempt.open)} failure(s) for the agent, {len(findings)} integrity finding(s)"))
         executor.event(execution_id, "validation", summary,
                        dict(attempt=number, action=decision.action, failures=len(report.failures),
                             integrity=len(findings), seconds=report.seconds))
+        extra = dict(review=_summary(reviewed, reviews)) if reviewed is not None else {}
         if decision.action == "pass":
-            return dict(status="passed", attempts=number, rounds=decision.rounds_used)
+            return dict(status="passed", attempts=number, rounds=decision.rounds_used, **extra)
         if decision.action == "escalate":
-            return _escalate(executor, execution_id, sid, history, decision)
-        message = correction.request(decision, report, integrity=tuple(findings), listed=listed)
+            return _escalate(executor, execution_id, sid, history, decision, **extra)
+        message = correction.request(decision, report, integrity=tuple(findings), listed=listed, review=blocking)
         _record(executor.engine, db.CorrectionRequest(
             execution_id=execution_id, session_id=sid, round=decision.rounds_used + 1, items=list(decision.items),
             reason=decision.reason, message=message))
@@ -114,11 +148,40 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
             raise Failed("session")
 
 
-def _escalate(executor, execution_id, sid, history, decision) -> dict:
+def _summary(reviewed: review.Outcome, reviews: int) -> dict:
+    return dict(status=reviewed.status, reviews=reviews, provider=reviewed.provider,
+                same_provider=reviewed.same_provider, blocking=len(reviewed.blocking),
+                findings=len(reviewed.findings))
+
+
+def _record_review(executor, manager, execution_id, sid, number, revision, reviewed: review.Outcome):
+    with Session(executor.engine) as s, s.begin():
+        row = db.ReviewRun(execution_id=execution_id, session_id=sid, review_session_id=reviewed.session_id,
+                           attempt=number, revision=revision, provider=reviewed.provider, model=reviewed.model,
+                           same_provider=reviewed.same_provider, status=reviewed.status, reason=reviewed.reason,
+                           usage=review.usage_of(manager, reviewed), seconds=reviewed.seconds)
+        s.add(row)
+        s.flush()
+        for f in reviewed.findings:
+            s.add(db.ReviewFinding(review_id=row.id, severity=f.severity, path=f.path, line=f.line,
+                                   evidence=f.evidence, rule=f.rule))
+    text = {"passed": "no findings", "failed": f"failed closed ({reviewed.reason})",
+            "findings": f"{len(reviewed.blocking)} blocking, {len(reviewed.findings) - len(reviewed.blocking)} other"}
+    executor.event(execution_id, "review", f"Review of attempt {number}" + (" (same provider)" if reviewed.same_provider
+                   else f" by {reviewed.provider}") + f": {text[reviewed.status]}",
+                   dict(attempt=number, status=reviewed.status, provider=reviewed.provider,
+                        same_provider=reviewed.same_provider, blocking=len(reviewed.blocking),
+                        findings=len(reviewed.findings)))
+
+
+def _escalate(executor, execution_id, sid, history, decision, review=None) -> dict:
     package = correction.escalation(history, decision)
     _record(executor.engine, db.Escalation(execution_id=execution_id, session_id=sid, trigger=decision.trigger,
                                            reason=decision.reason, package=package))
     executor.event(execution_id, "escalated", f"Escalated: {decision.reason}",
                    dict(trigger=decision.trigger, rounds=decision.rounds_used))
-    return dict(status="escalated", attempts=len(history), rounds=decision.rounds_used,
-                escalation=dict(trigger=decision.trigger, reason=decision.reason, options=package["options"]))
+    out = dict(status="escalated", attempts=len(history), rounds=decision.rounds_used,
+               escalation=dict(trigger=decision.trigger, reason=decision.reason, options=package["options"]))
+    if review is not None:
+        out["review"] = review
+    return out
