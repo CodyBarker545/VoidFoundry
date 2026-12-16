@@ -2,6 +2,14 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Codex lane change approval UI
+
+The Workbench diff panel and task branch controls show review attempts, findings and approval state. Workbench reports the merge commit or conflicting files, refreshes the review and session, and offers **Merge anyway** after a findings refusal. Task branches can approve the displayed patch hash for the selected target. The review endpoint describes the checked-out target, so the alternate-target control uses the successful approval receipt for that patch and revision. The run panel uses each available branch review to explain integration blocks and displays the server's reason if integration is refused.
+
+Projects with optional or absent approval keep their merge controls. The UI retains the current review during a refresh and ignores late responses for a previous session.
+
+**Verification (mock).** `npm test --prefix frontend` passed 55 tests in 6 files. `npm run build --prefix frontend` passed TypeScript checking and transformed 1,726 modules. Git integrity and the game-index exclusion checks passed. Live backend integration, a browser walkthrough, backend tests, Alembic and startup checks were outside this mocked frontend pass.
+
 ## December 16, 2026 · Milestone D wired into task runs (mock only, branch `c-local`)
 
 **What runs.** A project may set an optional `validation` section in the catalog (`ValidationSetup`: a `ValidationProfile` and a `CorrectionPolicy`, 2 rounds by default). After a local task session's turn completes, `validation_loop.run`:

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, useChangeApproval } from "./workbench/approval";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 /* Supervised execution views: plan-card activity, Tasks page and Changes page.
@@ -62,47 +63,62 @@ async function call<T>(url: string, method = "GET", data?: unknown): Promise<T> 
   return response.json();
 }
 
-const BRANCH_ERRORS: Record<string, string> = {
-  dirty_target: "Your target branch has uncommitted changes. Commit or stash them, then merge again.",
-  findings: "Confirm the review-gate findings first.",
-  exists: "The integration branch already exists. Delete or rename it, then try again.",
-  empty: "No task in this run left changes to integrate.",
-  git: "Git refused the operation.",
-};
 async function branchCall<T>(url: string, data?: unknown): Promise<T> {
   const response = await fetch(url, { method: "POST", cache: "no-store",
     headers: { "X-Void-Foundry": "local", "Content-Type": "application/json" },
     body: data === undefined ? undefined : JSON.stringify(data) });
   if (!response.ok) {
     let detail: unknown;
-    try { detail = (await response.json()).detail; } catch { /* no body */ }
-    const code = typeof detail === "object" && detail && "code" in detail ? String((detail as { code: string }).code) : "";
-    throw new Error(BRANCH_ERRORS[code] ?? (typeof detail === "string" ? detail : `Request failed (${response.status})`));
+    try { detail = await response.json(); } catch { /* no body */ }
+    throw new Error(conflictMessage(detail));
   }
   return response.json();
 }
-type MergeResult = { merged: boolean; commit: string | null; conflicts: string[]; already?: boolean };
 type IntegrateResult = { branch: string; merged: string[]; failed: string | null; conflicts: string[]; commit?: string };
 
 /** Review findings and the merge or discard decision for one task branch (C23, C24 UI). */
 type Targets = { current: string | null; branches: string[] };
 
-function BranchActions({ base, sessionId, branch, findings, held = false, targets, onDone }: {
+export function BranchActions({ base, sessionId, branch, findings, held = false, targets, onDone, onApprovalReason }: {
   base: string; sessionId: string; branch: string; findings: Finding[]; held?: boolean; targets?: Targets;
-  onDone: () => void }) {
+  onApprovalReason?: (sessionId: string, reason: string) => void; onDone: () => void }) {
+  const approval = useChangeApproval(`${base}/sessions/${sessionId}`);
+  const reason = approvalReason(approval.review);
+  useEffect(() => {
+    onApprovalReason?.(sessionId, approval.review ? reason : "");
+  }, [sessionId, approval.review, reason, onApprovalReason]);
+  const [receipt, setReceipt] = useState<{ sessionId: string; target: string; hash: string; revision: string } | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [target, setTarget] = useState("");
   const into = target || targets?.current || "";
+  const binding = approval.review?.approval;
+  const otherTarget = !!binding?.required && !!into && into !== binding.target;
+  const accepted = receipt?.sessionId === sessionId && receipt.target === into &&
+    receipt.hash === binding?.patch_sha256 && receipt.revision === binding?.revision;
+  const mergeReason = otherTarget ? (accepted ? "" : "Approve the selected target before merging.") : reason;
+  async function approveSelected() {
+    if (!binding) return;
+    setReceipt(null);
+    const result = await approval.approve(into);
+    if (result?.state === "approved" && result.target === into && result.patch_sha256 === binding.patch_sha256)
+      setReceipt({ sessionId, target: into, hash: result.patch_sha256, revision: binding.revision });
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<MergeResult | null>(null);
   async function act(fn: () => Promise<unknown>) {
     setBusy(true); setError("");
-    try { await fn(); onDone(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+    try { await fn(); onDone(); } catch (e) { setReceipt(null); setError((e as Error).message); void approval.refresh(); } finally { setBusy(false); }
   }
   // Held without gate findings: a validation escalation the operator must confirm.
   const blocked = findings.length > 0 || held;
   return <div className="branch-actions" aria-label={`Branch ${branch}`}>
+    {approval.review && <ChangeApproval review={approval.review} onApprove={() => { setReceipt(null); void approval.approve(); }} onRevoke={() => { setReceipt(null); void approval.revoke(); }} busy={busy || approval.busy} detail={approval.error} />}
+    {!approval.review && approval.error && <p role="alert">{approval.error}</p>}
+    {mergeReason && <p>{mergeReason}</p>}
+    {otherTarget && <button disabled={busy || approval.busy || !binding.patch_sha256} onClick={() => void approveSelected()}>
+      Approve for {into}</button>}
+    {accepted && otherTarget && <p>Approved for {into}.</p>}
     {blocked && <ul className="findings" aria-label="Review findings">{findings.map((f, i) =>
       <li key={i}><span className="warn">{f.rule}</span>{f.path ? <> · <code>{f.path}</code></> : null}{f.detail ? ` · ${f.detail}` : ""}</li>)}</ul>}
     {blocked && <label><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
@@ -112,7 +128,7 @@ function BranchActions({ base, sessionId, branch, findings, held = false, target
         onChange={e => setTarget(e.target.value)}>
         {targets.branches.map(b => <option key={b} value={b}>{b}{b === targets.current ? " (checked out)" : ""}</option>)}
       </select>}
-      <button className="primary" disabled={busy || (blocked && !confirmed)} onClick={() => void act(async () => {
+      <button className="primary" disabled={busy || approval.busy || !!mergeReason || (blocked && !confirmed)} onClick={() => void act(async () => {
         const r = await branchCall<MergeResult>(`${base}/sessions/${sessionId}/merge`,
           { ...(into && into !== targets?.current ? { target: into } : {}), confirm: blocked && confirmed });
         setResult(r);
@@ -234,6 +250,10 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
   const local = run.data?.mode === "local";
   const targets = useQuery({ queryKey: ["branches", projectId], enabled: local, retry: false,
     queryFn: () => call<Targets>(`${base}/branches`) });
+  const [approvalReasons, setApprovalReasons] = useState<Record<string, string>>({});
+  const reportApproval = useCallback((id: string, reason: string) => {
+    setApprovalReasons(previous => previous[id] === reason ? previous : { ...previous, [id]: reason });
+  }, []);
   const [confirmAll, setConfirmAll] = useState(false);
   async function cancel(url: string) {
     setError("");
@@ -246,6 +266,7 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
   const reviewable = data.entries.filter(({ session: a }) => a && !a.live
     && (a.outcome === "proposed" || a.outcome === "blocked"));
   const anyBlocked = reviewable.some(({ session: a }) => a?.outcome === "blocked");
+  const pendingApproval = reviewable.find(({ session }) => session && approvalReasons[session.id])?.session;
   async function integrate() {
     setError(""); setIntegrated(null);
     try { setIntegrated(await branchCall<IntegrateResult>(`${base}/runs/${runId}/integrate`, { confirm: anyBlocked && confirmAll })); }
@@ -275,7 +296,7 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
       {a && open === a.id && <SessionTimeline projectId={projectId} sessionId={a.id} />}
       {v && <ValidationPanel v={v} />}
       {a && a.branch && data.mode === "local" && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") &&
-        <BranchActions base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
+        <BranchActions key={a.id} onApprovalReason={reportApproval} base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
           held={a.outcome === "blocked"}
           targets={targets.data}
           onDone={() => { void run.refetch(); onChange(); }} />}
@@ -283,8 +304,9 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
     {data.mode === "local" && data.state !== "active" && reviewable.length > 1 && <div className="exec-bar">
       {anyBlocked && <label><input type="checkbox" checked={confirmAll} onChange={ev => setConfirmAll(ev.target.checked)} />
         {" "}Include branches with review findings</label>}
-      <button className="ghost" disabled={anyBlocked && !confirmAll} onClick={() => void integrate()}>
+      <button className="ghost" disabled={!!pendingApproval || (anyBlocked && !confirmAll)} onClick={() => void integrate()}>
         Build integration branch</button>
+      {pendingApproval && <p>{pendingApproval.branch}: {approvalReasons[pendingApproval.id]}</p>}
       <small>Merges every task branch, in dependency order, into <code>vf/run-{runId}</code>; your branches are not touched.</small>
     </div>}
     {integrated && (integrated.failed

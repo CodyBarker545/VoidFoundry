@@ -34,7 +34,7 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 | `[ ]` | Checkpoints per turn and rewind (workspace and conversation) |
 | `[ ]` | Context meter and compaction |
 | `[~]` mock | The workbench supports /help, /diff, /cost and view-only /clear. 2026-12-16: help lists these supported commands only; other commands remain open. |
-| `[~]` mock | 2026-12-16: the session diff panel shows review findings and text-only per-file committed diffs with counts, covered by mock fixtures. Keep branch and Discard remain available. |
+| `[~]` mock | 2026-12-16: the session diff panel shows review attempts, findings, change approval and text-only per-file committed diffs with counts; approval uses the displayed patch hash. Keep branch and Discard remain available. |
 | `[ ]` | `/review`: a read-only review session over the current diff |
 | `[ ]` | Terminal panel for operator-allowed commands run by the platform in the workspace |
 | `[~]` mock | Open session tabs keep separate drafts and panels. Runtime tests verify independent turns on separate worktrees. |

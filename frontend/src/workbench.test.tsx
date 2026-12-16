@@ -14,9 +14,9 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; merge?: () => Response } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
-  const row = { id: "session", state: "active", outcome: null, branch: "vf/session",
+  const row = { id: "session", state: fixtures.ended ? "ended" : "active", outcome: null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
     running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 } } };
   const result = (data: unknown) => ({ ok: true, json: async () => data });
@@ -35,7 +35,8 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
       return result({ events: events.filter(e => e.sequence > after) });
     }
     if (target === path + "/tree") return result({ entries: [{ path: "src/test.py", folder: false }] });
-    if (target === path + "/review") return result({ ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true });
+    if (target === path + "/merge" && fixtures.merge) return fixtures.merge();
+    if (target === path + "/review") return result({ approval: fixtures.approval ?? null, ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true });
     if (target === path + "/diff") return result({ diff: fixtures.patch ?? "+synthetic committed diff" });
     if (target === path + "/messages") {
       row.turns = 1;
@@ -172,8 +173,8 @@ test("shows session markers and filters sessions", async () => {
   const kinds = ["session.started", "session.resumed", "session.ended", "context.usage", "attachment.added", "checkpoint.created", "provider.other", "session.cli", "unknown.future"];
   fake(kinds.map((kind, index) => ({ sequence: index + 1, kind, data: kind === "context.usage" ? { compacted: true, tokens: 42 } : kind === "attachment.added" ? { name: "fixture.png" } : kind === "checkpoint.created" ? { id: "cp1" } : kind === "provider.other" ? { text: "provider payload" } : {} })));
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  await screen.findByText("Context compacted ? tokens: 42");
-  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added ? name: fixture.png", "Checkpoint created ? id: cp1", "provider.other", "session.cli"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
+  await screen.findByText("Context compacted · tokens: 42");
+  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "provider.other", "session.cli"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
   expect(screen.queryByText("unknown.future")).toBeNull();
   fireEvent.click(screen.getByText("provider.other"));
   expect(screen.getByText(/provider payload/)).toBeTruthy();
@@ -270,4 +271,56 @@ test("truncated patches preserve file names and hunk counts", async () => {
   expect(await screen.findByText("x y.txt +1 -1")).toBeTruthy();
   expect(screen.getByText("[Diff truncated]").closest("details")).toBeNull();
   expect(screen.getByText("Preamble")).toBeTruthy();
+});
+
+const binding = { required: true, state: "missing", stale: false, approved: false,
+  patch_sha256: "a".repeat(64), target: "main", revision: "abc123" };
+async function openSessionDiff() {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  return within(await screen.findByRole("region", { name: "Session diff" }));
+}
+
+test.each([
+  ["missing", binding, true],
+  ["stale", { ...binding, state: "stale", stale: true }, true],
+  ["revoked", { ...binding, state: "revoked" }, true],
+  ["current", { ...binding, state: "approved", approved: true }, false],
+  ["optional", { ...binding, required: false }, false],
+  ["absent", null, false],
+] as const)("session diff merge gate with %s approval", async (_label, approval, blocked) => {
+  fake([], false, { approval });
+  const panel = await openSessionDiff();
+  await panel.findByText(/^Approval:/);
+  expect((panel.getByRole("button", { name: "Merge" }) as HTMLButtonElement).disabled).toBe(blocked);
+});
+
+test.each([true, false])("session diff confirms findings and reports merge outcome (merged %s)", async merged => {
+  let attempts = 0;
+  const calls = fake([], false, {
+    ended: true, approval: { ...binding, state: "approved", approved: true },
+    merge: () => ++attempts === 1
+      ? Response.json({ detail: { code: "findings", detail: [] } }, { status: 409 })
+      : Response.json({ merged, commit: merged ? "abc123" : null, conflicts: merged ? [] : ["src/file.ts"] }),
+  });
+  const panel = await openSessionDiff();
+  await panel.findByText("Approval: Approved");
+  fireEvent.click(panel.getByRole("button", { name: "Merge" }));
+  await panel.findByText("Confirm the review findings first.");
+  const anyway = await panel.findByRole("button", { name: "Merge anyway" }) as HTMLButtonElement;
+  await waitFor(() => expect(anyway.disabled).toBe(false));
+  expect(attempts).toBe(1);
+  const count = (route: string) => calls.filter(c => c.path === route && c.method === "GET").length;
+  const beforeSession = count(path);
+  const beforeReview = count(path + "/review");
+  fireEvent.click(anyway);
+  await panel.findByText(merged ? "abc123" : /Merge stopped on conflicts: src\/file.ts/);
+  await waitFor(() => {
+    expect(count(path)).toBeGreaterThan(beforeSession);
+    expect(count(path + "/review")).toBeGreaterThan(beforeReview);
+  });
+  expect(calls.filter(c => c.path === path + "/merge")).toEqual([false, true].map(confirm => ({
+    path: path + "/merge", method: "POST", data: { target: "main", confirm },
+  })));
 });
