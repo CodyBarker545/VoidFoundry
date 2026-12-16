@@ -83,6 +83,11 @@
 .chat .task .title {font-weight:600;color:#ece6fb;margin-right:auto}
 .chat .task p {margin:7px 0;font-size:13px;color:#cfcade}
 .chat .task .deps {font-size:12px;color:#9d97b4}
+.chat .task-assignment-summary {flex-basis:100%;display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:#cfcade}
+.chat .task-assignment-controls {margin:8px 0}
+.chat .task-assignment-editor {display:grid;justify-items:start;gap:4px;margin-top:6px;font-size:12px}
+.chat .task-assignment-editor label:not(:first-child) {margin-top:4px}
+.chat .task .assignment-error {color:#ffb4c1}
 .chat .state {font-size:10.5px;text-transform:uppercase;letter-spacing:.6px;border-radius:999px;padding:2px 7px;background:#24232c;color:#a9a6b8}
 .chat .state.approved {background:#122520;color:#67d7b0}
 .chat .state.invalidated {background:#2a2414;color:#f3d08a}
