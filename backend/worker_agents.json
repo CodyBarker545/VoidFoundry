@@ -1,0 +1,21 @@
+{
+  "model_servers": [],
+  "agents": [
+    {
+      "id": "claude",
+      "name": "Claude Code",
+      "adapter": "claude",
+      "enabled": true,
+      "sandbox": false,
+      "features": ["images", "interrupt", "plan_mode", "approvals", "reasoning", "todo", "sessions"]
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "adapter": "codex",
+      "enabled": true,
+      "sandbox": true,
+      "features": ["interrupt", "plan_mode", "approvals", "reasoning", "todo", "sessions"]
+    }
+  ]
+}

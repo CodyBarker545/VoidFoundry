@@ -58,8 +58,8 @@ Additional agents and local models (after C0–C11 are verified with Claude Code
 | Status | ID | Requirement |
 |---|---|---|
 | `[x]` mock | C15 | Generic ACP v1 adapter (`adapters/acp.py`) maps sessions, text and image prompts, streamed updates, tools, edits, plans, permissions, usage, and cancellation to existing events. The requested ACP, Claude, and Codex replay suites passed (79 tests). Real agent verification and activation remain with C16. |
-| `[ ]` | C16 | Operator-owned agent registry (`backend/worker_agents.json`): adapter, command (Windows executable in local mode, pinned package in isolated mode), models, verified features, egress (isolated mode), enabled flag; new entries disabled; add/enable procedure with adapter tests and one approved smoke |
-| `[ ]` | C17 | Local model servers: operator-registered loopback endpoints, used directly in local mode and through the egress proxy in isolated mode; project restriction to local-only agents; one local agent demonstrated end to end on a synthetic project |
+| `[~]` mock | C16 | Operator-owned registry, pinned local ACP launch, project role bindings, and documented enablement with an approval-gated smoke command. New agents default to disabled. Installed-agent evidence, a real smoke, and isolated worker launch and egress verification remain open. |
+| `[~]` mock | C17 | Operator-registered loopback endpoints, verified registry bindings for Windows ACP launches, and a project policy that rejects cloud provider fallback. A synthetic ACP process exercises the local route against a fake server. Installed-agent/model verification and isolated proxy routing remain open. |
 
 Parallel subagents ([AGENT_RUNTIME.md §15](../AGENT_RUNTIME.md#15-subagents-and-parallel-work)):
 

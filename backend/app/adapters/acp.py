@@ -10,6 +10,7 @@ from ..events import MAX_ITEMS, MAX_TEXT, REDACTED, SessionEvent, event
 from ..local import is_push, same_path
 from ..scope import normalize, protected
 from ..secretscan import find_secret
+from ..worker_agents import WorkerAgent
 from .base import SessionContext
 from .wire import ProtocolError, Wire, counts, identifier, relative, require, string
 
@@ -88,13 +89,17 @@ class AcpAdapter(Wire):
     name = "acp"
 
     def __init__(self, *, argv: tuple[str, ...], version: str, mode_ids: Mapping[str, str],
-                 resume: str | None = None):
+                 resume: str | None = None, agent_id: str = "acp", pinned: bool = False,
+                 enable_images: bool = True):
         # All launch and mode bindings are supplied by platform code. ACP IDs have no
         # standardized permission semantics, and full access can bypass push approvals.
         require(bool(argv) and all(isinstance(arg, str) and "\0" not in arg for arg in argv))
         require(bool(argv[0]) and set(mode_ids) <= set(MODES))
         self.argv = tuple(argv)
+        self.name = identifier(agent_id)
         self.version = identifier(version)
+        self.pinned = pinned
+        self.enable_images = enable_images
         self.mode_ids = {mode: identifier(value) for mode, value in mode_ids.items()}
         require(len(set(self.mode_ids.values())) == len(self.mode_ids))
         self.resume = identifier(resume) if resume is not None else None
@@ -107,6 +112,13 @@ class AcpAdapter(Wire):
         self.diffs: dict[str, list[SessionEvent]] = {}
         self.config_mode: str | None = None
         self.mode: str | None = None
+
+    @classmethod
+    def for_agent(cls, agent: WorkerAgent):
+        launch = agent.local
+        require(agent.adapter == "acp" and launch is not None)
+        return cls(argv=launch.command, version=launch.version, mode_ids=agent.mode_ids,
+                   agent_id=agent.id, pinned=True, enable_images="images" in agent.features)
 
     def send(self, **fields: Any) -> None:
         self.write({"jsonrpc": "2.0", **fields})
@@ -160,7 +172,11 @@ class AcpAdapter(Wire):
             require(applied and applied.get("id") == self.config_mode and applied.get("type") == "select"
                     and applied.get("currentValue") == target)
             return changed
-        return (yield from self.rpc(ctx, "session/set_mode", {"sessionId": self.session, "modeId": target}))
+        changed = yield from self.rpc(ctx, "session/set_mode", {"sessionId": self.session, "modeId": target})
+        require(changed.get("currentModeId", target) == target)
+        # The legacy mode method can acknowledge with an empty object. In that case
+        # the model reported during session setup is still the last reported model.
+        return changed if "configOptions" in changed else reply
 
     def start(self, ctx: SessionContext) -> Iterator[SessionEvent]:
         ceiling = ctx.mode_ceiling or ctx.mode
@@ -170,9 +186,10 @@ class AcpAdapter(Wire):
             init = yield from self.rpc(ctx, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
             require(type(init.get("protocolVersion")) is int and init["protocolVersion"] == 1)
             caps = object_value(init.get("agentCapabilities") or {})
-            self.image_support = object_value(caps.get("promptCapabilities") or {}).get("image") is True
+            self.image_support = (self.enable_images and
+                                  object_value(caps.get("promptCapabilities") or {}).get("image") is True)
             version = object_value(init.get("agentInfo") or {}).get("version")
-            if not ctx.local:
+            if not ctx.local or self.pinned:
                 require(version == self.version)
             params = {"cwd": ctx.ref.path, "mcpServers": []}
             method = "session/new"
