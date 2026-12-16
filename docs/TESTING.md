@@ -78,6 +78,12 @@ The last command should print nothing. The startup check uses ports 5173 and 800
 
 `scripts/check.ps1 [-Path <worktree>] [-Workers 4] [-Workspaces <root>]` runs the whole candidate check on one tree: the backend suite (`TEMP` and `TMP` inside the workspaces root, `VF_MODEL_CALL_BUDGET=0`, `-p no:cacheprovider`, `-n <Workers>`), `alembic heads` (fails unless exactly one head), `npm test --prefix frontend` and `npm run build --prefix frontend`. It first prints the tree fingerprint (HEAD sha plus a hash of the uncommitted diff and untracked files), then writes `<root>\runs\check-<sha>-<hash>-<time>.json` with the fingerprint, per-part status, counts, failed test names and wall time, and one log per part. It exits non-zero if any part fails. A green summary counts only for the exact fingerprint it names. The interpreter is `<Path>\.venv` or else the platform checkout's `.venv` (override with `-Python`); `-SkipBackend` and `-SkipFrontend` run a subset and the summary then says `passed_partial`.
 
+Exit codes and logs are kept apart. Each step's pass or fail comes only from the tool's own exit code (`alembic heads` also needs exactly one head). Reading or parsing a step's log happens afterwards and cannot change the verdict: if the log is missing, unreadable or fails to parse, the step keeps its tool-decided status and gains a `collection_error` field (and a `warnings` entry) with the message; its counts and failure list are then empty. The overall result and exit code are failed (non-zero) only when a tool failed. A `collection_error` means the summary's detail for that step is incomplete, not that the step failed; read the log path if it exists.
+
+`-Trace` is off by default and leaves the command line and environment untouched. When set, the backend step runs pytest with `-p vf_trace -p vf_diag`, `PYTHONPATH` prefixed with `D:\SoftwareEng\VoidFoundryWorkspaces\diag` (override with `-TraceDir`), `VF_TRACE_OUT` and `VF_DIAG_OUT` set to `<run base>-trace.jsonl` and `<run base>-diag.jsonl` beside the summary, and `VF_TRACE_OBSERVE=120`; the summary's `trace` object records `enabled` and both paths. The plugins are observe-only. Use it on the next normal validation run of a merge candidate, to capture "worker did not finish" timings past the 20 s cutoff for T-TOOL-2. Do not use it for routine runs.
+
+Helpers for checking the script itself: `-PytestTarget`/`-PytestArgs` narrow the backend run, `-DryRun` prints each command line and the trace environment without running anything or writing a summary, and `-SimulateLogLoss` deletes each log before it is parsed (to exercise `collection_error`).
+
 Run it through the job runner so it has a deadline and a record:
 
 ~~~powershell
@@ -99,4 +105,5 @@ Only after the operator reviews credentials, permissions and possible charges, c
 ~~~
 
 Each uses a single fixed prompt, no retries, a 30-second execution deadline, and a disposable Git repository inside D:/SoftwareEng/VoidFoundryWorkspaces/scratch. The expected answer is OK. The smoke tool checks task and execution status, approval, event order, session UUID, final answer and text redaction against a fresh SQLite database inside the disposable Git metadata. It prints event kinds, status, fixed error codes, session verification, event count and available token counts. It deletes the database with the repository. Codex smoke mode uses --ephemeral. CLI-owned histories can persist. A successful run would verify one interaction, not continuation, project permissions or implementation quality.
+
 
