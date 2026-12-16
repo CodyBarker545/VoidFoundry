@@ -157,3 +157,97 @@ def test_reapproval_supersedes_and_changed_assignment_makes_old_approval_stale(r
         assert view["allowed_providers"] == ["claude"]
         assert view["approvals"]["cooldown"] == "stale"
         assert task_of(view)["assignment"]["source"] == "preference"
+
+
+# ================================================================ session path (non-restricted)
+
+import threading  # noqa: E402
+
+import pytest  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+
+from backend.app import local as lm  # noqa: E402
+from backend.app import task_driver  # noqa: E402
+from backend.app.adapters.mock import MockAdapter  # noqa: E402
+from backend.tests.test_orchestration import HEADERS  # noqa: E402
+
+
+def session_rig(rig):
+    """Local-mode session manager; claude is preferred, codex and mock are permitted adapters."""
+    spec = rig.make(mode_ceiling="ask")
+    spec = spec.model_copy(update=dict(
+        permissions=spec.permissions.model_copy(update=dict(providers=("mock", "claude", "codex"))),
+        preferences=dict(spec.preferences, gameplay_engineer=projects.Preference(provider="claude"))))
+    rig.state["spec"] = spec
+    made = []
+
+    def factory(name):
+        def make():
+            made.append(name)
+            return MockAdapter([[{"edit": "src/a.py", "content": "A = 1\n"}]])
+        return make
+
+    chat = Fake(chat=[plan_reply(*TASKS)])
+    app = main.create(rig.engine, {}, chat_providers={"mock": chat},
+                      adapters={n: factory(n) for n in ("mock", "claude", "codex")}, local_worker=lm.LocalWorker())
+    c = TestClient(app, base_url="http://localhost", headers=HEADERS)
+    c.__enter__()
+    pid = c.get("/api/workspace").json()["projects"][0]["id"]
+    base = f"/api/projects/{pid}/chat"
+    cid = c.post(base, json={}).json()["id"]
+    message, _ = send(c, base, cid, "Plan it", intent="plan", provider="mock")
+    assert message["meta"]["plan"]["version"] == 1
+    return c, pid, f"{base}/{cid}", cid, made
+
+
+def test_session_path_runs_the_approved_adapter(rig):
+    c, pid, url, cid, made = session_rig(rig)
+    with c:
+        r = c.post(f"{url}/plan/approve-all", json=dict(version=1, assignments=dict(
+            cooldown=dict(provider="codex", model="m-3"))))
+        assert r.status_code == 200, r.text
+        run = c.post(f"/api/projects/{pid}/runs", json=dict(conversation_id=cid, version=1))
+        assert run.status_code == 201, run.text
+        assert drive(c, run.json()["id"], timeout=120).state == "completed"
+        (row,) = executions(rig.engine)
+        assert (row.state, row.provider, row.model) == ("completed", "codex", "m-3")
+        assert "codex" in made and "claude" not in made
+
+
+def dispatched_but_not_started(c, rig, pid, cid, monkeypatch):
+    """Dispatch the run but hold the worker so the test can change things before perform()."""
+    held = []
+    executor = c.app.state.executor
+    monkeypatch.setattr(executor, "work", lambda execution_id, cancel: held.append((execution_id, cancel)))
+    run = c.post(f"/api/projects/{pid}/runs", json=dict(conversation_id=cid, version=1))
+    assert run.status_code == 201, run.text
+    executor.tick()
+    assert len(held) == 1
+    return executor, held[0]
+
+
+def perform_code(c, executor, held):
+    with pytest.raises(Exception) as caught:
+        task_driver.perform(executor, c.app.state.sessions, held[0], threading.Event())
+    return getattr(caught.value, "code", repr(caught.value))
+
+
+def test_session_perform_rejects_altered_row(rig, monkeypatch):
+    c, pid, url, cid, made = session_rig(rig)
+    with c:
+        c.post(f"{url}/plan/approve-all", json=dict(version=1, assignments=dict(cooldown=dict(provider="codex"))))
+        executor, held = dispatched_but_not_started(c, rig, pid, cid, monkeypatch)
+        with Session(rig.engine) as s, s.begin():
+            s.get(db.TaskExecution, held[0]).provider = "claude"
+        assert perform_code(c, executor, held) == "approval"
+        assert made == []  # rejected before any adapter launched
+
+
+def test_session_perform_rejects_changed_approval(rig, monkeypatch):
+    c, pid, url, cid, made = session_rig(rig)
+    with c:
+        c.post(f"{url}/plan/approve-all", json=dict(version=1, assignments=dict(cooldown=dict(provider="codex"))))
+        executor, held = dispatched_but_not_started(c, rig, pid, cid, monkeypatch)
+        assert approve(c, url, "cooldown", assignment=dict(provider="mock")).status_code == 200
+        assert perform_code(c, executor, held) == "approval"
+        assert made == []  # rejected before any adapter launched
