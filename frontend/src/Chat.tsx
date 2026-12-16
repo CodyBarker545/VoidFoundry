@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import Markdown from "./Markdown";
+import Workbench from "./Workbench";
 import { PlanActivity } from "./Execution";
 import "./chat.css";
 
@@ -67,6 +68,16 @@ function explain(e: unknown) {
 const INTENTS = [["auto", "Auto"], ["ask", "Ask only"], ["plan", "Plan"]] as const;
 
 export default function Chat({ project }: { project: Project }) {
+  const workbenchKey = "vf.workbench.open." + project.id;
+  const [workbench, setWorkbench] = useState(() => sessionStorage.getItem(workbenchKey) === "yes");
+  function openWorkbench(open: boolean) {
+    if (open) {
+      sessionStorage.removeItem("vf.workbench.session." + project.id);
+      sessionStorage.setItem(workbenchKey, "yes");
+    }
+    else sessionStorage.removeItem(workbenchKey);
+    setWorkbench(open);
+  }
   const base = "/api/projects/" + project.id + "/chat";
   const [id, choose] = useState("");
   const [filter, search] = useState("");
@@ -239,8 +250,11 @@ export default function Chat({ project }: { project: Project }) {
     .filter(t => t.archived === archived && t.title.toLowerCase().includes(filter.toLowerCase()));
   const versions = new Map((row?.plan?.versions ?? []).map(v => [v.version, v]));
 
+  if (workbench) return <Workbench projectId={project.id} onBack={() => openWorkbench(false)} />;
+
   return <div className="chat">
     <aside className="library" aria-label="Conversations">
+      <button className="ghost" onClick={() => openWorkbench(true)}>New session</button>
       <button className="primary" disabled={busy} onClick={() => void create()}>＋ New conversation</button>
       <input aria-label="Search conversations" placeholder="Search titles" value={filter} onChange={e => search(e.target.value)} />
       <div className="threads">

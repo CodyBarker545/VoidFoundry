@@ -1,0 +1,158 @@
+"""Human workbench routes with disposable Git worktrees and deterministic mock turns."""
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.app import main
+from backend.app.adapters.mock import MockAdapter
+from backend.app.gitsafe import git
+from backend.tests.test_local import lo  # noqa: F401 - fixture
+from backend.tests.test_orchestration import HEADERS
+
+
+@pytest.fixture
+def workbench(lo, monkeypatch):
+    spec = lo.make(mode_ceiling="ask")
+
+    class Scripted(MockAdapter):
+        script = ()
+
+        def __init__(self):
+            super().__init__(self.script)
+
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "0")
+    monkeypatch.setenv("VF_SCHEDULER", "0")
+    monkeypatch.setattr(main, "catalog", lambda: [spec])
+    app = main.create(lo.engine, {}, adapters={"mock": Scripted}, local_worker=lo.local)
+    with TestClient(app, base_url="http://localhost", headers=HEADERS) as client:
+        yield client, f"/api/projects/{lo.pid}/sessions", Scripted
+
+
+def create(client, base, **fields):
+    response = client.post(base, json={"provider": "mock", "mode": "ask", **fields})
+    assert response.status_code == 201, response.text
+    return f"{base}/{response.json()['id']}", response.json()
+
+
+def wait_for(get, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = get()
+        if value:
+            return value
+        time.sleep(0.02)
+    pytest.fail("workbench state did not arrive in time")
+
+
+def test_create_send_events_keep_and_discard(workbench, lo):
+    client, base, adapter = workbench
+    adapter.script = [[{"reasoning": "Synthetic thought"}, {"say": "Synthetic answer"},
+                       {"edit": "src/workbench.py", "content": "example = True\n"},
+                       {"todo": [{"content": "Write sample", "status": "completed"}]},
+                       {"usage": {"input_tokens": 8, "output_tokens": 3}}]]
+    url, row = create(client, base, effort="high")
+    assert row["branch"].startswith("vf/") and row["effort"] == "high"
+    listed = client.get(base).json()
+    assert listed["providers"][0]["models"][0]["modes"] == ["plan", "ask"]
+    assert listed["sessions"][0]["id"] == row["id"]
+    assert client.get(url).json()["telemetry"]["output"] is None
+
+    def requested():
+        events = client.get(url + "/events").json()["events"]
+        return next((e["data"]["request_id"] for e in events if e["kind"] == "approval.requested"), None)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sending = pool.submit(client.post, url + "/messages", json={"text": "Write one synthetic file"})
+        approval = wait_for(requested)
+        wait_for(lambda: client.post(url + "/approvals/" + approval, json={"decision": "allow"}).status_code == 200)
+        assert sending.result(timeout=10).json()["outcome"] == "completed"
+
+    events = client.get(url + "/events").json()["events"]
+    assert {"message.delta", "reasoning.delta", "file.changed", "plan.updated", "usage"} <= {e["kind"] for e in events}
+    started = next(e["sequence"] for e in events if e["kind"] == "turn.started")
+    assert all(e["sequence"] > started for e in client.get(url + f"/events?after={started}").json()["events"])
+    detail = client.get(url).json()
+    assert detail["turn_telemetry"][str(started)]["output"] == detail["telemetry"]["output"] == 3
+    assert detail["telemetry"]["cache_read"] is None
+    kept = client.post(url + "/end", json={"outcome": "keep"})
+    assert kept.status_code == 200 and kept.json()["outcome"] == "proposed"
+    assert git(["show", row["branch"] + ":src/workbench.py"], cwd=lo.repo).strip() == "example = True"
+    assert not (lo.repo / "src/workbench.py").exists()
+    assert client.post(url + "/end", json={"outcome": "discard"}).json()["branch"] is None
+    assert git(["branch", "--list", row["branch"]], cwd=lo.repo).strip() == ""
+
+
+def test_session_approval_scope_and_deny(workbench):
+    client, base, adapter = workbench
+    adapter.script = [[{"shell": command} for command in ("pytest", "pytest", "npm test", "npm run build")]]
+    url, _ = create(client, base)
+    seen = set()
+
+    def pending():
+        events = client.get(url + "/events").json()["events"]
+        return next((e["data"]["request_id"] for e in events if e["kind"] == "approval.requested"
+                     and e["data"]["request_id"] not in seen), None)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sending = pool.submit(client.post, url + "/messages", json={"text": "Run scripted commands"})
+        for decision in ("allow_session", "deny", "allow"):
+            rid = wait_for(pending)
+            wait_for(lambda: client.post(url + "/approvals/" + rid, json={"decision": decision}).status_code == 200)
+            seen.add(rid)
+            if decision == "allow_session":
+                def repeated():
+                    return any(e["data"].get("decided_by") == "operator-session-grant"
+                               for e in client.get(url + "/events").json()["events"])
+                wait_for(repeated)
+                resolved = client.get(url + "/events").json()["events"]
+                seen.update(e["data"]["request_id"] for e in resolved if e["kind"] == "approval.resolved")
+        assert sending.result(timeout=10).json()["outcome"] == "completed"
+    events = client.get(url + "/events").json()["events"]
+    assert [e["data"]["decision"] for e in events if e["kind"] == "approval.resolved"] == [
+        "allow", "allow", "deny", "allow",
+    ]
+    assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+
+
+def test_interrupt_and_reject_parallel_send_or_end(workbench, lo):
+    client, base, adapter = workbench
+    adapter.script = [[{"hang": True}]]
+    url, _ = create(client, base, mode="plan")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(client.post, url + "/messages", json={"text": "Wait"})
+        wait_for(lambda: client.get(url).json()["interruptible"])
+        assert client.post(url + "/messages", json={"text": "Second"}).json()["detail"]["code"] == "busy"
+        assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 409
+        assert client.post(url + "/interrupt").json()["interrupted"]
+        assert first.result(timeout=10).json()["outcome"] == "interrupted"
+    assert client.get(url).json()["turns"] == 1
+    assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+    assert not lo.local.workspaces(lo.pid) and not list(lo.worktrees.glob("*/*"))
+
+
+def test_guards(workbench, lo):
+    client, base, _ = workbench
+    assert client.post(base, json={"provider": "mock"}, headers={"origin": "http://example.invalid"}).status_code == 403
+    for values, code in [({"mode": "auto"}, "mode"), ({"provider": "claude"}, "provider"),
+                         ({"model": "not-configured"}, "provider")]:
+        response = client.post(base, json={"provider": "mock", **values})
+        assert response.status_code == 409 and response.json()["detail"]["code"] == code
+    client.app.state.active[lo.pid] = lo.make().model_copy(update={
+        "permissions": lo.make().permissions.model_copy(update={"agent_execution": False}),
+    })
+    assert client.post(base, json={"provider": "mock"}).json()["detail"]["code"] == "disabled"
+    assert client.get(base).json()["sessions"] == []
+
+
+def test_keep_after_failed_turn_leaves_the_branch_for_explicit_discard(workbench, lo):
+    client, base, adapter = workbench
+    adapter.script = [[{"fail": "synthetic"}]]
+    url, row = create(client, base)
+    assert client.post(url + "/messages", json={"text": "Fail this turn"}).json()["outcome"] == "failed"
+    rejected = client.post(url + "/end", json={"outcome": "keep"})
+    assert rejected.status_code == 409 and rejected.json()["detail"]["code"] == "failed_turn"
+    assert client.get(url).json()["state"] == "active"
+    assert row["branch"] in git(["branch", "--list", row["branch"]], cwd=lo.repo)
+    assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
