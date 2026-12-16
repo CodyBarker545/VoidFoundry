@@ -3,23 +3,25 @@ import { ChangeValidation } from "./validation/RunValidation";
 import { runDetailQuery } from "./validation/runDetails";
 import { Reexecute } from "./validation/Reexecute";
 import { CandidateComparison } from "./validation/CandidateComparison";
+import { isFinishedExecution, ResultCard, taskDetailQuery, type ReviewVerdict } from "./validation/ResultCard";
 export { ValidationPanel, type Validation } from "./validation/ValidationPanel";
 import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, OPERATOR_PREFIX, useChangeApproval } from "./workbench/approval";
 import { IntegrationLink, IntegrationsList } from "./integrations/Integrations";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
 /* Supervised execution views: plan-card activity, Tasks page and Changes page.
    Every action here is a human decision; patches are never applied (Milestone D). */
 
-export type ExecEvent = { sequence: number; kind: string; summary: string | null; at: string };
+export type ExecEvent = { sequence: number; kind: string; summary: string | null; at: string; data?: Record<string, unknown> | null };
 export type Execution = {
   id: string; run_id: string; plan_version: number; task_key: string; attempt: number; state: string;
   role: string; title: string; provider: string; model: string | null; error: string | null;
   error_text: string | null; usage: Record<string, number> | null; created_at: string;
   base_revision: string; conversation_id?: string;
   output: { status: string; summary: string; assumptions?: string[]; escalations?: string[];
-    violations?: Finding[]; findings?: Finding[]; branch?: string | null; session_id?: string } | null;
+    violations?: Finding[]; findings?: Finding[]; branch?: string | null; session_id?: string;
+    review?: ReviewVerdict | null; validation?: { review?: ReviewVerdict | null } | null } | null;
   patch: { id: string; sha256: string; files: number; status: string } | null;
   events?: ExecEvent[]; contract?: Record<string, unknown>; contract_sha?: string;
 };
@@ -35,7 +37,8 @@ export type LiveSession = { id: string; state: string; outcome: string | null; l
   model: string | null; mode: string; turns: number; tool_calls: number; denials: number; waiting_approvals: number;
   branch: string | null; error: string | null; last_event: { sequence: number; kind: string; at: string } | null;
   telemetry: Telemetry };
-type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null; validation?: Validation | null };
+type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null;
+  validation?: (Validation & { review?: ReviewVerdict | null }) | null };
 export type RunDetail = Run & { entries: RunEntry[]; concurrency: number; mode: string };
 type SessionEvent = { sequence: number; kind: string; data: Record<string, unknown>; at: string };
 type FileChange = { path: string; change: string; lines_added: number; lines_removed: number };
@@ -229,6 +232,8 @@ function RunPanelContent({ projectId, runId, onChange, onOpen }: {
     refetchInterval: q => (q.state.data && (q.state.data.state === "active"
       || q.state.data.entries.some(e => e.session?.live)) ? 1000 : false) });
   const [open, setOpen] = useState("");
+  const { openPatch, toggleDiff, diff } = usePatchDiff(`${base}/changes`);
+  const panelId = useId();
   const [error, setError] = useState("");
   const [integrated, setIntegrated] = useState<IntegrateResult | null>(null);
   const local = run.data?.mode === "local";
@@ -266,27 +271,41 @@ function RunPanelContent({ projectId, runId, onChange, onOpen }: {
     {data.source_run_id && <p>Re-run of {data.source_run_id}</p>}
     <Reexecute base={base} run={data} onQueued={() => void run.refetch()} onOpen={onOpen} />
     {error && <ErrorLine error={error} />}
-    <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a, validation: v }) => <li key={task_key}>
-      <span className={"state " + (e?.state ?? "waiting")}>{e?.state ?? "waiting"}</span> <b>{task_key}</b>
-      {e && <> · {e.provider}{e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}</>}
-      {a && <> · {a.live ? `turn ${a.turns} · ${a.tool_calls} tool calls` : a.outcome ?? a.state}
-        {a.waiting_approvals > 0 && <> · <span className="warn">waiting for approval</span></>}
-        {a.branch && (a.live || a.outcome === "proposed" || a.outcome === "blocked") && <> · <code>{a.branch}</code></>}
-        {tokens(a.telemetry) && <> · {tokens(a.telemetry)}</>}</>}
-      {e?.output?.status === "blocked" && findingsOf(e).length > 0 &&
-        <> · <span className="warn">review gate: {findingsOf(e).length} finding(s)</span></>}
-      {v?.escalation && <> · <span className="warn">validation escalated</span></>}
-      {e?.error_text && <> · {e.error_text}</>}
-      {a && <button className="ghost" onClick={() => setOpen(open === a.id ? "" : a.id)}>{open === a.id ? "Close" : "Open"}</button>}
-      {e && ACTIVE.includes(e.state) && <button className="ghost" onClick={() => void cancel(`${base}/tasks/${e.id}/cancel`)}>Cancel</button>}
-      {a && open === a.id && <SessionTimeline projectId={projectId} sessionId={a.id} />}
-      {v && <ValidationPanel v={v} base={base} onResolved={() => run.refetch()} />}
-      {a && a.branch && data.mode === "local" && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") &&
-        <BranchActions key={a.id} onApprovalReason={reportApproval} base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
-          held={a.outcome === "blocked"}
-          targets={targets.data}
-          onDone={() => { void run.refetch(); onChange(); }} />}
-    </li>)}</ul>
+    <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a, validation: v }, index) => {
+      const prefix = `${panelId}-${index}`;
+      const validationId = v ? `${prefix}-validation` : undefined;
+      const branchReview = a?.branch && local && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") ? a.branch : null;
+      const gateFindings = e?.output?.status === "blocked" ? findingsOf(e).length : 0;
+      const reviewId = branchReview || gateFindings ? `${prefix}-review` : validationId;
+      const finished = e && isFinishedExecution(e);
+      const diffOpen = !!e?.patch && openPatch === e.patch.id;
+      const diffId = `${prefix}-diff`;
+      return <li key={task_key}>
+        {finished && <ResultCard base={base} execution={e} taskKey={task_key} validation={v} validationId={validationId}
+          reviewId={reviewId} gateFindings={gateFindings} onOpenDiff={toggleDiff} diffOpen={diffOpen} diffId={diffId} />}
+        <span className={"state " + (e?.state ?? "waiting")}>{e?.state ?? "waiting"}</span> <b>{task_key}</b>
+        {e && <> · {e.provider}{e.attempt > 1 ? ` · attempt ${e.attempt}` : ""}</>}
+        {a && <> · {a.live ? `turn ${a.turns} · ${a.tool_calls} tool calls` : a.outcome ?? a.state}
+          {a.waiting_approvals > 0 && <> · <span className="warn">waiting for approval</span></>}
+          {a.branch && (a.live || a.outcome === "proposed" || a.outcome === "blocked") && <> · <code>{a.branch}</code></>}
+          {tokens(a.telemetry) && <> · {tokens(a.telemetry)}</>}</>}
+        {gateFindings > 0 &&
+          <> · <span className="warn" id={branchReview ? undefined : reviewId} tabIndex={branchReview ? undefined : -1}>review gate: {gateFindings} finding(s)</span></>}
+        {v?.escalation && <> · <span className="warn">validation escalated</span></>}
+        {!finished && e?.error_text && <> · {e.error_text}</>}
+        {a && <button className="ghost" onClick={() => setOpen(open === a.id ? "" : a.id)}>{open === a.id ? "Close" : "Open"}</button>}
+        {e && ACTIVE.includes(e.state) && <button className="ghost" onClick={() => void cancel(`${base}/tasks/${e.id}/cancel`)}>Cancel</button>}
+        {a && open === a.id && <SessionTimeline projectId={projectId} sessionId={a.id} />}
+        {v && <div id={validationId} tabIndex={-1}><ValidationPanel v={v} base={base} onResolved={() => run.refetch()} /></div>}
+        {a && branchReview && <div id={reviewId} tabIndex={-1}>
+          <BranchActions key={a.id} onApprovalReason={reportApproval} base={base} sessionId={a.id} branch={branchReview} findings={a.outcome === "blocked" ? findingsOf(e) : []}
+            held={a.outcome === "blocked"}
+            targets={targets.data}
+            onDone={() => { void run.refetch(); onChange(); }} />
+        </div>}
+        {diffOpen && <div id={diffId}>{diff}</div>}
+      </li>;
+    })}</ul>
     {data.mode === "local" && data.state !== "active" && reviewable.length > 1 && <div className="exec-bar">
       {anyBlocked && <label><input type="checkbox" checked={confirmAll} onChange={ev => setConfirmAll(ev.target.checked)} />
         {" "}Include branches with review findings</label>}
@@ -380,8 +399,7 @@ export function TasksPage({ projectId }: { projectId: string }) {
   const tasks = useTasks(projectId);
   const [open, setOpen] = useState("");
   const [openRun, setOpenRun] = useState("");
-  const detail = useQuery({ queryKey: ["task", open], enabled: !!open, retry: false,
-    queryFn: () => call<Execution>(`/api/projects/${projectId}/tasks/${open}`),
+  const detail = useQuery({ ...taskDetailQuery(`/api/projects/${projectId}`, open), enabled: !!open,
     refetchInterval: q => (q.state.data && ACTIVE.includes(q.state.data.state) ? 1000 : false) });
   if (tasks.isError) return <p role="alert">Tasks unavailable.</p>;
   const data = tasks.data;
@@ -439,13 +457,25 @@ export function TasksPage({ projectId }: { projectId: string }) {
   </div>;
 }
 
+function usePatchDiff(base: string) {
+  const [openPatch, setOpenPatch] = useState("");
+  const detail = useQuery({ queryKey: [base, openPatch], enabled: !!openPatch, retry: false,
+    queryFn: () => call<ChangeDetail>(`${base}/${encodeURIComponent(openPatch)}`) });
+  function toggleDiff(id: string) {
+    setOpenPatch(previous => previous === id ? "" : id);
+  }
+  const diff = detail.data ? <pre className="diff" aria-label="Patch diff">{detail.data.diff.split("\n").map((line, i) =>
+    <span key={i} className={line.startsWith("+") && !line.startsWith("+++") ? "add"
+      : line.startsWith("-") && !line.startsWith("---") ? "del" : line.startsWith("@@") ? "hunk" : ""}>{line + "\n"}</span>)}</pre>
+    : detail.isError ? <p role="alert">Patch diff unavailable.</p> : <p role="status">Loading patch diff…</p>;
+  return { openPatch, toggleDiff, diff };
+}
+
 export function ChangesPage({ projectId }: { projectId: string }) {
   const base = `/api/projects/${projectId}/changes`;
   const list = useQuery({ queryKey: [base], retry: false,
     queryFn: () => call<{ changes: Change[]; apply_note: string }>(base) });
-  const [open, setOpen] = useState("");
-  const detail = useQuery({ queryKey: [base, open], enabled: !!open, retry: false,
-    queryFn: () => call<ChangeDetail>(`${base}/${open}`) });
+  const { openPatch, toggleDiff, diff } = usePatchDiff(base);
   if (list.isError) return <p role="alert">Changes unavailable.</p>;
   return <div className="exec-page">
     <p className="warn">{list.data?.apply_note ?? "Applying patches is disabled."}</p>
@@ -454,7 +484,7 @@ export function ChangesPage({ projectId }: { projectId: string }) {
       <div className="exec-bar">
         <b>{c.execution.task_key}</b> · {c.execution.role} · patch <code>{short(c.sha256)}</code> · base <code>{short(c.base_revision)}</code>
         <span className="tag">{c.status}</span>
-        <button className="ghost" onClick={() => setOpen(open === c.id ? "" : c.id)}>{open === c.id ? "Hide diff" : "View diff"}</button>
+        <button className="ghost" onClick={() => toggleDiff(c.id)}>{openPatch === c.id ? "Hide diff" : "View diff"}</button>
         <button disabled title="Applying changes is disabled until Milestone D">Apply</button>
       </div>
       <ChangeValidation projectId={projectId} runId={c.execution.run_id} executionId={c.execution.id} />
@@ -464,9 +494,7 @@ export function ChangesPage({ projectId }: { projectId: string }) {
       {(c.unclaimed.length > 0 || c.claimed_unchanged.length > 0) && <p className="warn">
         {c.unclaimed.length > 0 && <>Changed but not claimed by the agent: {c.unclaimed.join(", ")}. </>}
         {c.claimed_unchanged.length > 0 && <>Claimed but unchanged: {c.claimed_unchanged.join(", ")}.</>}</p>}
-      {open === c.id && detail.data && <pre className="diff" aria-label="Patch diff">{detail.data.diff.split("\n").map((line, i) =>
-        <span key={i} className={line.startsWith("+") && !line.startsWith("+++") ? "add"
-          : line.startsWith("-") && !line.startsWith("---") ? "del" : line.startsWith("@@") ? "hunk" : ""}>{line + "\n"}</span>)}</pre>}
+      {openPatch === c.id && diff}
     </section>)}
   </div>;
 }

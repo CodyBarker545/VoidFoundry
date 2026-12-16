@@ -142,6 +142,10 @@
 .chg { display: inline-block; min-width: 64px; opacity: .8; }
 .chg.added { color: #7be0a4; } .chg.deleted { color: #ff8a8a; } .chg.modified { color: #e8c56d; }
 .run-panel { margin-top: 8px; }
+.result-card { margin: 6px 0; padding: 8px 12px; border: 1px solid var(--line, #333); border-radius: 8px; }
+.result-card p { margin: 4px 0; overflow-wrap: anywhere; }
+.result-card a { text-decoration: underline; }
+.run-panel .diff { overflow: auto; max-height: 420px; }
 .timeline { margin: 6px 0 4px 18px; padding: 6px 10px; border-left: 2px solid rgba(124,196,255,.35); }
 .timeline .events { margin: 0 0 4px; padding-left: 18px; font-size: 12px; max-height: 260px; overflow: auto; }
 .state.waiting { color: #b8b8b8; }
