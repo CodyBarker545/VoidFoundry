@@ -34,6 +34,8 @@ Execution core tests (`backend/tests/test_execution_core.py`, Milestone C0) cove
 
 The fixture refuses to run unless the pytest temp folder is inside `VoidFoundryWorkspaces`.
 
+Validation, review and change approval tests (Milestone D: `backend/tests/test_validation_loop.py`, `test_review.py`, `test_change_approval.py`) run local task sessions in real Git worktrees of a synthetic repository with a real pytest validation profile. The implementer and the reviewers are scripted mock adapters; a second mock is registered under the `codex` name in the test only, for cross-provider selection, so `VF_MODEL_CALL_BUDGET` stays 0. They cover review pass, correction of blocking findings, escalation, fail-closed reviewer output, reviewer edits, same-provider fallback, change approval, staleness after branch, target, policy and profile changes, the route guard and the merge gate.
+
 **Speed (2026-12-16).** The suite runs in parallel with `pytest-xdist` (`-n 4` on the spinning `D:` drive, where 4 workers beat 8: 2 min 48 s against 3 min 17 s; `-n auto` on an SSD; each worker has its own temporary folders and its own copy of the schema). The full database schema is built once per worker and copied for each test (`schema_template` and `schema_copy` in `backend/tests/conftest.py`); test engines skip disk flushes and keep the rollback journal in memory. `pytest.ini` keeps temporary folders only for failed tests. Most remaining time is real Git and child processes writing small files: on a spinning disk (`D:` on the development machine) a `git add` plus `git commit` takes about 0.5 s, against about 0.1 s on an SSD, so the workspace drive dominates the run time.
 
 ~~~powershell

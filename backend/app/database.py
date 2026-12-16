@@ -299,9 +299,58 @@ class Escalation(Base):
     resolution = col(String)                    # set when a human acts on it
 
 
+class ReviewRun(Base):
+    """Independent review of one validated attempt of a task branch (Milestone D, review.py).
+    status: passed (no findings), findings, failed (fails closed: the branch is held)."""
+    __tablename__ = "review_runs"
+    execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)          # the task session
+    review_session_id = col(ForeignKey("agent_sessions.id"))                   # the reviewer's own session
+    attempt = col(Integer, nullable=False)
+    revision = col(String, nullable=False)
+    provider = col(String, nullable=False)
+    model = col(String)
+    same_provider = col(Boolean, nullable=False)
+    status = col(String, nullable=False)
+    reason = col(String)
+    usage = col(JSON)
+    seconds = col(Integer, nullable=False)
+    __table_args__ = (UniqueConstraint("execution_id", "attempt"),)
+
+
+class ReviewFinding(Base):
+    """One structured finding of a review run (replaces the legacy review_findings for D)."""
+    __tablename__ = "review_run_findings"
+    review_id = col(ForeignKey("review_runs.id"), nullable=False)
+    severity = col(String, nullable=False)      # blocking, should_fix, nit
+    path = col(String, nullable=False)
+    line = col(Integer)
+    evidence = col(Text, nullable=False)
+    rule = col(String, nullable=False)
+
+
+class ChangeApproval(Base):
+    """A human's approval of a kept branch, bound to what they saw (Milestone D). Stale when the
+    branch tip, its patch, its base, the merge target's tip, the policy or the profile changes."""
+    __tablename__ = "change_approvals"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    branch = col(String, nullable=False)
+    revision = col(String, nullable=False)
+    patch_sha256 = col(String, nullable=False)
+    base_revision = col(String, nullable=False)
+    target = col(String)
+    target_revision = col(String)
+    policy_hash = col(String, nullable=False)
+    profile_version = col(String)
+    decided_by = col(String, nullable=False)
+    revoked_at = col(DateTime)
+
+
 class AgentSession(Base):
     """An agent session in the worker (Milestone C runtime). driver is "task" (a task
-    contract answers approval requests) or "human" (the workbench, C.5)."""
+    contract answers approval requests), "human" (the workbench, C.5) or "review" (a read-only
+    Plan-mode reviewer of a task branch, Milestone D; not linked to an execution)."""
     __tablename__ = "agent_sessions"
     project_id = col(ForeignKey("projects.id"), nullable=False)
     execution_id = col(ForeignKey("task_executions.id"))

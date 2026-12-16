@@ -16,6 +16,15 @@ LocalWorker (a Git worktree on branch vf/<id>). Propose commits to that branch, 
 review checks and keeps the worktree; the operator then merges or discards it explicitly.
 Push requests are always denied by the platform. Full access exists only for human sessions
 in local mode when the catalog sets `allow_full_access`.
+
+Review sessions (Milestone D, review.py): driver "review" is a read-only Plan-mode session in
+its own worktree, started from a task branch's commit. Every approval request is denied; the
+platform checks afterwards that it changed nothing and always discards it.
+
+Change approval (Milestone D): a human approval of a kept branch binds the branch tip, the
+patch hash of its diff against the session base, the merge target and its tip, the policy hash
+and the profile version. For projects with a `validation` section, merge and integration need a
+current approval, re-checked here at merge time.
 """
 import json
 import threading
@@ -49,6 +58,9 @@ KEPT = ("proposed", "blocked")  # local-mode outcomes whose branch waits for mer
 CONTRACT = "task-contract"
 MAX_DENIALS = 10
 LIVE_STATES = ("starting", "active")
+# What a change approval binds. Integration checks the approval's own target and its tip too.
+APPROVAL_BINDING = ("branch", "revision", "patch_sha256", "base_revision", "target", "target_revision",
+                    "policy_hash", "profile_version")
 
 
 class SessionError(Exception):
@@ -94,6 +106,8 @@ class _Live:
         self.grants: dict[str, set[str]] = {}
         self.task_cancel: threading.Event | None = None
         self.failed_turn = False
+        self.last_message: str | None = None  # the final assistant message of the latest turn
+        self.write_attempts = 0  # edit or write tool calls, file changes and file_change requests
         self.lock = threading.Lock()
 
 
@@ -105,6 +119,8 @@ class SessionManager:
         self.runtime_agents = runtime_agents
         self.live: dict[str, _Live] = {}
         self.lock = threading.Lock()
+        # Serializes approve, revoke and the approval check plus merge or integration (D).
+        self.merge_lock = threading.RLock()
 
     def worker_for(self, spec) -> Worker:
         """execution.mode picks the worker. Without a local worker everything uses `worker`."""
@@ -190,7 +206,8 @@ class SessionManager:
     def start(self, *, spec, project_id: str, provider: str, mode: str, driver: str,
               contract: TaskContract | None = None, execution_id: str | None = None,
               upstream: tuple[str, ...] = (), model: str | None = None,
-              upstream_branches: tuple[str, ...] = (), effort: str | None = None) -> str:
+              upstream_branches: tuple[str, ...] = (), effort: str | None = None,
+              timeout: int | None = None) -> str:
         pol = spec.execution
         if effort is not None and effort not in EFFORTS:
             raise SessionError("effort", f"effort must be one of {', '.join(EFFORTS)}")
@@ -209,6 +226,15 @@ class SessionManager:
             if contract.policy_hash != policy_hash(spec):
                 raise SessionError("contract", "execution policy changed since the contract was bound")
             factory, allowed_models = self._adapter_for(spec, provider, model, mode, contract.role)
+            base = contract.base_revision
+        elif driver == "review":
+            # A reviewer reads one task branch in its own worktree: Plan mode, local mode, bound
+            # to the task's contract; the provider may differ from the implementer's (review.py).
+            if contract is None or contract.project_id != project_id or contract.policy_hash != policy_hash(spec):
+                raise SessionError("contract", "review sessions need the task's current contract")
+            if mode != "plan" or not local or len(upstream_branches) != 1 or upstream:
+                raise SessionError("driver", "review sessions are read-only Plan-mode sessions on one local branch")
+            factory, allowed_models = self._adapter_for(spec, provider, model, mode, None)
             base = contract.base_revision
         elif driver == "human" and contract is None:
             factory, allowed_models = self._adapter_for(spec, provider, model, mode, None)
@@ -257,6 +283,8 @@ class SessionManager:
                                  decide=lambda kind, details: self._decide(sid, kind, details))
             if contract is not None:
                 ctx.deadline = min(ctx.deadline, time.monotonic() + contract.limits.timeout)
+            if timeout is not None:
+                ctx.deadline = min(ctx.deadline, time.monotonic() + timeout)
             live = _Live(adapter, ctx, driver, contract, spec, execution_id)
             with self.lock:
                 self.live[sid] = live
@@ -313,12 +341,16 @@ class SessionManager:
     # ------------------------------------------------------------ approvals
     def _decide(self, sid, kind, details) -> str:
         live = self.live[sid]
+        if kind == "file_change":
+            live.write_attempts += 1
         request_id = str(uuid.uuid4())
         with Session(self.engine) as s, s.begin():
             s.add(db.SessionApproval(session_id=sid, request_id=request_id, kind=kind, details=details))
         self._record(sid, event("approval.requested", request_id=request_id, kind=kind, details=details))
         if kind == "command" and (details.get("push") or localmode.is_push(str(details.get("command", "")))):
             decision, decided_by, reason = "deny", PLATFORM, "agents never push"
+        elif live.driver == "review":
+            decision, decided_by, reason = "deny", PLATFORM, "reviewers are read-only"
         elif live.driver == "task":
             decision, reason = contract_decision(live.contract, kind, details)
             decided_by = CONTRACT
@@ -366,7 +398,7 @@ class SessionManager:
     def send_task(self, sid: str, text: str, cancel: threading.Event) -> str:
         """Connect an Executor cancellation signal for exactly one task turn."""
         live = self.live.get(sid)
-        if live is None or live.driver != "task" or live.task_cancel is not None:
+        if live is None or live.driver not in ("task", "review") or live.task_cancel is not None:
             raise SessionError("state")
         original = live.ctx.cancel
         live.task_cancel = cancel
@@ -407,18 +439,23 @@ class SessionManager:
             outcome = "failed"
         if outcome == "failed":
             live.failed_turn = True
-        if live.driver == "task" and self.row(sid).denials >= MAX_DENIALS:
+        if live.driver in ("task", "review") and self.row(sid).denials >= MAX_DENIALS:
             self.end(sid, "discard", error="denials")
             return "ended"
         return outcome
 
     def _turn(self, sid, live, text, tool_calls, pol, scope):
         outcome = "failed"
+        live.last_message = None
         for ev in live.adapter.turn(live.ctx, text):
             if ev.kind == "file.changed":
                 ok, rule = writable(str(ev.data.get("path", "")), *scope)
                 ev = event("file.changed", **ev.data, in_scope=ok, rule=rule)
             self._record(sid, ev)
+            if ev.kind == "message.completed":
+                live.last_message = ev.data.get("text") if isinstance(ev.data.get("text"), str) else None
+            if (ev.kind == "tool.started" and ev.data.get("tool") in ("edit", "write")) or ev.kind == "file.changed":
+                live.write_attempts += 1
             if ev.kind == "tool.started":
                 tool_calls += 1
                 self._update(sid, tool_calls=tool_calls)
@@ -476,6 +513,18 @@ class SessionManager:
         return dict(revision=revision, violations=result["violations"], files=len(result["manifest"]["files"]),
                     patch_sha256=result["manifest"]["patch_sha256"], patch_lines=lines,
                     denials=row.denials, base_revision=row.base_revision)
+
+    def review_result(self, sid: str) -> dict:
+        """After a review turn: whether the reviewer changed anything in its worktree (committed
+        or not, tracked or untracked), whether it tried to (an edit or write tool call, a file
+        change event or a file_change request, refused or not), and its final message. The
+        caller then discards it."""
+        live = self.live.get(sid)
+        if live is None or live.driver != "review":
+            raise SessionError("state", "not a live review session")
+        raw, _, _ = live.ctx.worker.changes(live.ctx.ref, self.row(sid).start_tree)
+        return dict(changed=bool(raw.strip("\0").strip()), attempted=live.write_attempts > 0,
+                    message=live.last_message)
 
     # ------------------------------------------------------------ end
     def end(self, sid: str, outcome: str, *, claimed=(), error: str | None = None, hold: bool = False) -> dict | None:
@@ -543,20 +592,114 @@ class SessionManager:
             raise SessionError("state", "no branch is waiting for review in this session")
         return row, WorkspaceRef.model_validate(row.workspace)
 
-    def merge(self, sid: str, project_id: str, root, target: str, *, confirm: bool = False) -> dict:
-        """Merge a reviewed session branch on the operator's explicit request (--no-ff).
-        Blocked findings need `confirm`. Conflicts abort the merge and are reported."""
+    # ------------------------------------------------------------ change approval (D)
+    def profile_version(self, sid: str, profiles) -> str | None:
+        """Current version of the task's specialist profile; None for workbench sessions."""
+        with Session(self.engine) as s:
+            row = s.get(db.AgentSession, sid)
+            execution = s.get(db.TaskExecution, row.execution_id) if row and row.execution_id else None
+        if execution is None:
+            return None
+        role = TaskContract.model_validate(execution.contract).role
+        return profiles[role].version if role in profiles else "(missing)"
+
+    def change_binding(self, sid: str, project_id: str, spec, profiles, target: str | None) -> dict:
+        """What an approval of this kept branch binds right now (platform-computed only)."""
         row, ref = self.kept(sid, project_id)
-        if row.outcome == "blocked" and not confirm:
-            raise SessionError("findings", "review-gate findings must be confirmed before merging")
-        result = localmode.merge(root, ref.branch, target)
-        self._record(sid, event("session.warning", code="merged" if result["merged"] else "merge_conflict",
-                                target=target, conflicts=result["conflicts"][:100],
-                                confirmed_findings=row.outcome == "blocked"))
-        if result["merged"]:
-            self.local.discard(ref)  # cleanup on merge: worktree and (merged) branch
-            self._update(sid, outcome="merged")
-        return result
+        tip, patch = localmode.branch_patch(spec.root, row.base_revision, ref.branch)
+        return dict(branch=ref.branch, revision=tip, patch_sha256=patch, base_revision=row.base_revision,
+                    target=target, target_revision=localmode.branch_tip(spec.root, target) if target else None,
+                    policy_hash=policy_hash(spec), profile_version=self.profile_version(sid, profiles))
+
+    def approval_state(self, sid: str, project_id: str, spec, profiles, target: str | None, *,
+                       integration: bool = False) -> dict:
+        """missing | revoked | stale (with the changed fields) | approved, for the latest approval.
+        Integration has no merge target of its own: it checks the approval's target and that
+        target's tip, so a moved target invalidates the approval on that path too."""
+        with Session(self.engine) as s:
+            latest = s.scalar(select(db.ChangeApproval).filter_by(session_id=sid, project_id=project_id)
+                              .order_by(db.ChangeApproval.created_at.desc()).limit(1))
+        if integration:
+            target = latest.target if latest is not None else None
+        binding = self.change_binding(sid, project_id, spec, profiles, target)
+        stale = []
+        if latest is None:
+            state = "missing"
+        elif latest.revoked_at is not None:
+            state = "revoked"
+        else:
+            stale = [f for f in APPROVAL_BINDING if getattr(latest, f) != binding[f]]
+            if latest.target is None or latest.target_revision is None:
+                stale = list(dict.fromkeys([*stale, "target"]))  # an approval must name its target
+            state = "stale" if stale else "approved"
+        return dict(state=state, stale=stale, current=binding,
+                    approved=dict(at=latest.created_at, revision=latest.revision, patch_sha256=latest.patch_sha256,
+                                  target=latest.target, target_revision=latest.target_revision,
+                                  revoked_at=latest.revoked_at) if latest else None)
+
+    def approve_change(self, sid: str, project_id: str, spec, profiles, target: str | None, patch_sha256: str) -> dict:
+        """The operator approves the branch exactly as shown: `patch_sha256` must still be current."""
+        with self.merge_lock:
+            binding = self.change_binding(sid, project_id, spec, profiles, target)
+            if binding["patch_sha256"] != patch_sha256:
+                raise SessionError("changed", "the branch changed since it was shown; review it again")
+            if not target or binding["target_revision"] is None:
+                raise SessionError("target", "the merge target branch does not exist")
+            with Session(self.engine) as s, s.begin():
+                s.add(db.ChangeApproval(project_id=project_id, session_id=sid, decided_by=OPERATOR, **binding))
+        self._record(sid, event("session.warning", code="change_approved", patch_sha256=patch_sha256,
+                                revision=binding["revision"], target=target))
+        return self.approval_state(sid, project_id, spec, profiles, target)
+
+    def revoke_change(self, sid: str, project_id: str) -> int:
+        self.kept(sid, project_id)
+        with self.merge_lock, Session(self.engine) as s, s.begin():
+            count = s.execute(update(db.ChangeApproval).where(
+                db.ChangeApproval.session_id == sid, db.ChangeApproval.project_id == project_id,
+                db.ChangeApproval.revoked_at.is_(None)).values(revoked_at=db.now())).rowcount
+        if count:
+            self._record(sid, event("session.warning", code="change_approval_revoked"))
+        return count
+
+    def _require_approval(self, sid, project_id, spec, profiles, target, integration=False) -> dict | None:
+        """The merge gate for projects with a validation section, checked at merge time under
+        merge_lock. Returns the approved pins (commit and target tip) the merge must use."""
+        if spec is None or getattr(spec, "validation", None) is None:
+            return None
+        state = self.approval_state(sid, project_id, spec, profiles, target, integration=integration)
+        if state["state"] != "approved":
+            raise SessionError(f"approval_{state['state']}", ",".join(state["stale"]))
+        return dict(revision=state["approved"]["revision"], target=state["approved"]["target"],
+                    target_revision=state["approved"]["target_revision"])
+
+    def merge(self, sid: str, project_id: str, root, target: str, *, confirm: bool = False,
+              spec=None, profiles=None) -> dict:
+        """Merge a reviewed session branch on the operator's explicit request (--no-ff).
+        Blocked findings need `confirm`; projects with a validation section also need a current
+        change approval (`spec`, `profiles`). Conflicts abort the merge and are reported."""
+        with self.merge_lock:
+            row, ref = self.kept(sid, project_id)
+            if row.outcome == "blocked" and not confirm:
+                raise SessionError("findings", "review-gate findings must be confirmed before merging")
+            pins = self._require_approval(sid, project_id, spec, profiles, target) or {}
+            try:
+                # The approved commit is merged by SHA, and only if the target is still at its tip.
+                result = localmode.merge(root, ref.branch, target, revision=pins.get("revision"),
+                                         target_revision=pins.get("target_revision"))
+            except localmode.Moved as exc:
+                raise SessionError("approval_stale", exc.what) from None
+            self._record(sid, event("session.warning", code="merged" if result["merged"] else "merge_conflict",
+                                    target=target, conflicts=result["conflicts"][:100],
+                                    confirmed_findings=row.outcome == "blocked"))
+            if result["merged"]:
+                if pins and localmode.branch_tip(root, ref.branch) != pins["revision"]:
+                    # The branch moved after the approved commit: keep it (its new commits were not
+                    # merged and the approval is now stale) instead of deleting unreviewed work.
+                    self._record(sid, event("session.warning", code="branch_moved_after_approval"))
+                    return result
+                self.local.discard(ref)  # cleanup on merge: worktree and (merged) branch
+                self._update(sid, outcome="merged")
+            return result
 
     def discard_branch(self, sid: str, project_id: str) -> None:
         _, ref = self.kept(sid, project_id)
@@ -565,15 +708,25 @@ class SessionManager:
         self._update(sid, outcome="discarded")
 
     def integrate(self, project_id: str, root, name: str, base: str, sids: list[str], *,
-                  confirm: bool = False) -> dict:
-        """Integration branch for a run: session branches merged in the given (dependency) order."""
-        branches = []
-        for sid in sids:
-            row, ref = self.kept(sid, project_id)
-            if row.outcome == "blocked" and not confirm:
-                raise SessionError("findings", "review-gate findings must be confirmed before merging")
-            branches.append(ref.branch)
-        return localmode.integrate(root, name, base, branches)
+                  confirm: bool = False, spec=None, profiles=None) -> dict:
+        """Integration branch for a run: session branches merged in the given (dependency) order.
+        With a validation section every branch needs a current change approval."""
+        with self.merge_lock:
+            branches, revisions, targets = [], [], []
+            for sid in sids:
+                row, ref = self.kept(sid, project_id)
+                if row.outcome == "blocked" and not confirm:
+                    raise SessionError("findings", "review-gate findings must be confirmed before merging")
+                pins = self._require_approval(sid, project_id, spec, profiles, None, integration=True) or {}
+                branches.append(ref.branch)
+                revisions.append(pins.get("revision"))
+                if pins:
+                    # Re-verified inside the transaction that creates the integration branch.
+                    targets.append((pins["target"], pins["target_revision"]))
+            try:
+                return localmode.integrate(root, name, base, branches, revisions, targets)
+            except localmode.Moved as exc:
+                raise SessionError("approval_stale", exc.what) from None
 
     # ------------------------------------------------------------ restart
     def recover(self, project_ids=()) -> None:

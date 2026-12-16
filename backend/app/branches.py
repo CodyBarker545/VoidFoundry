@@ -3,6 +3,13 @@
 Every route is a human decision from the local UI: the same origin and header guard as the
 Tasks API. Nothing here pushes. Merging runs `git merge --no-ff` only on these explicit
 requests, stops on conflicts and reports them; review-gate findings need `confirm`.
+
+Change approval (Milestone D): the operator approves a kept branch exactly as shown (the patch
+hash from GET review must still be current) or revokes the approval. The request carries only
+the patch hash and the merge target; no route accepts provider output. For projects with a
+`validation` section, merge and integrate need a current approval (409, code `approval_missing`,
+`approval_stale` with the changed fields, or `approval_revoked`); other projects keep the
+confirm-on-blocked behaviour.
 """
 from graphlib import TopologicalSorter
 
@@ -27,6 +34,11 @@ class MergeRequest(Strict):
 
 class IntegrateRequest(Strict):
     confirm: bool = False
+
+
+class ApproveChange(Strict):
+    patch_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    target: str | None = Field(default=None, max_length=100)
 
 
 def router(engine):
@@ -55,6 +67,35 @@ def router(engine):
                  if not n.startswith("vf/")]
         return dict(current=current, branches=names[:200])
 
+    def current_target(spec):
+        return git(["symbolic-ref", "-q", "--short", "HEAD"], cwd=spec.root, check=False).strip() or None
+
+    def approval_view(request, project_id, session_id, spec):
+        """Additive (Milestone D): None unless the branch waits for review."""
+        try:
+            state = request.app.state.sessions.approval_state(
+                session_id, project_id, spec, request.app.state.profiles, current_target(spec))
+        except (SessionError, GitError, ValueError):
+            return None
+        current = state["current"]
+        return dict(required=spec.validation is not None, state=state["state"], stale=state["stale"],
+                    patch_sha256=current["patch_sha256"], revision=current["revision"], target=current["target"],
+                    approved=state["approved"])
+
+    def review_view(s, session_id):
+        runs = s.scalars(select(db.ReviewRun).filter_by(session_id=session_id)
+                         .order_by(db.ReviewRun.attempt)).all()
+        if not runs:
+            return None
+        found = {}
+        for f in s.scalars(select(db.ReviewFinding).where(db.ReviewFinding.review_id.in_([r.id for r in runs]))
+                           .order_by(db.ReviewFinding.created_at)):
+            found.setdefault(f.review_id, []).append(dict(severity=f.severity, path=f.path, line=f.line,
+                                                          evidence=f.evidence, rule=f.rule))
+        return [dict(attempt=r.attempt, status=r.status, reason=r.reason, provider=r.provider, model=r.model,
+                     same_provider=r.same_provider, revision=r.revision[:12], seconds=r.seconds,
+                     telemetry=normalize(r.provider, r.usage), findings=found.get(r.id, [])) for r in runs]
+
     @api.get("/sessions/{session_id}/review")
     def review(request: Request, project_id: str, session_id: str, spec=Depends(project)):
         manager = request.app.state.sessions
@@ -64,17 +105,42 @@ def router(engine):
         with Session(engine) as s:
             last = s.scalar(select(db.SessionEvent).filter_by(session_id=session_id, kind="checkpoint.created")
                             .order_by(db.SessionEvent.sequence.desc()).limit(1))
+            reviews = review_view(s, session_id)
+        # Existing fields keep their names and shapes (the workbench reads them); D adds
+        # `reviews` (independent review runs with findings) and `approval` (change approval state).
         return dict(session_id=session_id, outcome=row.outcome, state=row.state,
                     branch=(row.workspace or {}).get("branch"), base_revision=row.base_revision,
                     files=last.data.get("files") if last else 0,
                     findings=last.data.get("violations", []) if last else [],
-                    provider=row.provider, telemetry=normalize(row.provider, row.usage))
+                    provider=row.provider, telemetry=normalize(row.provider, row.usage),
+                    reviews=reviews, approval=approval_view(request, project_id, session_id, spec))
+
+    @api.post("/sessions/{session_id}/approval")
+    def approve(request: Request, project_id: str, session_id: str, data: ApproveChange, spec=Depends(project)):
+        """Human change approval bound to the patch hash the operator saw."""
+        try:
+            target = data.target or current_target(spec)
+            state = request.app.state.sessions.approve_change(
+                session_id, project_id, spec, request.app.state.profiles, target, data.patch_sha256)
+        except (SessionError, GitError, ValueError) as exc:
+            fail(exc)
+        return dict(session_id=session_id, state=state["state"], patch_sha256=state["current"]["patch_sha256"],
+                    target=state["current"]["target"])
+
+    @api.post("/sessions/{session_id}/approval/revoke")
+    def revoke(request: Request, project_id: str, session_id: str, spec=Depends(project)):
+        try:
+            count = request.app.state.sessions.revoke_change(session_id, project_id)
+        except (SessionError, GitError) as exc:
+            fail(exc)
+        return dict(session_id=session_id, revoked=count)
 
     @api.post("/sessions/{session_id}/merge")
     def merge(request: Request, project_id: str, session_id: str, data: MergeRequest, spec=Depends(project)):
         try:
             target = data.target or git(["symbolic-ref", "--short", "HEAD"], cwd=spec.root).strip()
-            return request.app.state.sessions.merge(session_id, project_id, spec.root, target, confirm=data.confirm)
+            return request.app.state.sessions.merge(session_id, project_id, spec.root, target, confirm=data.confirm,
+                                                    spec=spec, profiles=request.app.state.profiles)
         except (SessionError, GitError, ValueError, PermissionError) as exc:
             fail(exc)
 
@@ -110,7 +176,8 @@ def router(engine):
             raise HTTPException(409, dict(code="empty"))
         try:
             return request.app.state.sessions.integrate(project_id, spec.root, f"vf/run-{run_id}",
-                                                        run.selection["base_revision"], sids, confirm=data.confirm)
+                                                        run.selection["base_revision"], sids, confirm=data.confirm,
+                                                        spec=spec, profiles=request.app.state.profiles)
         except (SessionError, GitError, ValueError, PermissionError) as exc:
             fail(exc)
 

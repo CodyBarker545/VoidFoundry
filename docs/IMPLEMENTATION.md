@@ -2,6 +2,56 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Milestone D independent review and human change approval (mock only, branch `c-local`, Claude lane)
+
+**Review.** `ValidationSetup.review` (`ReviewPolicy`: `mode` on/off, `require_cross_provider` globs, `cross_provider_lines`, `timeout`, operator `rules`) turns on an independent review per project. It is left out of the dump while unset, so it enters the policy hash only when set. In `validation_loop.run`, once an attempt's validation, integrity and exit gate are clean, `review.run`:
+1. picks the reviewer: another provider configured for the project and registered (the `code_reviewer` preference first), else the implementer's provider and model, recorded as `same_provider`; a patch matching `require_cross_provider` or over `cross_provider_lines` without another provider fails closed;
+2. builds the prompt from the diff of the checkpoint commit against the base, the contract's task fields and the cited rules (six platform rules plus the operator's) only, within the contract's prompt limit and the credential scan;
+3. starts a `review` driver session (Plan mode, local mode, its own worktree branched from the task branch's commit, no execution link, every approval request denied, its own `timeout`), sends one turn, checks with `SessionManager.review_result` that the worktree has no change (committed, tracked or untracked), parses the final message and always discards the session and its branch.
+
+`review.parse` accepts exactly one fenced `vf-review` block with JSON matching `ReviewOutput` (findings: severity `blocking`, `should_fix` or `nit`, path, optional line, evidence, rule); extra fields, unknown rules, paths that fail `scope.normalize` and credential values are rejected. Any review problem (malformed output, failed or refused session, timeout, cancellation, reviewer change, missing cross-provider reviewer) escalates with the new trigger `review` and holds the branch. Blocking findings become `correction.Attempt.review` signatures (`review|path|rule`), so they count as open items in `decide` (round limit, ineffective-correction and repeated-failure guards) and appear in `correction.request` as quoted data; after the correction the branch is re-validated and re-reviewed. A blocking finding outside the task's write scope escalates instead of widening scope. Non-blocking findings are recorded only. Records: `review_runs` (provider, model, same_provider, status, reason, usage of the review session, seconds) and `review_run_findings`; the task output's `validation` gains a `review` summary only when a review ran.
+
+**Change approval.** `change_approvals` binds branch, tip revision, sha256 of the branch diff against the session base (`local.branch_patch`, platform Git without text conversion or external diff), base revision, merge target and its tip, policy hash and profile version (`SessionManager.change_binding`). `POST /sessions/{id}/approval` takes only the patch hash the operator was shown and an optional target (a different current hash returns 409 `changed`); `POST /sessions/{id}/approval/revoke` revokes. Both sit behind the local header and origin guard. `SessionManager.merge` and `integrate` re-check the approval at merge time for projects with a `validation` section (409 `approval_missing`, `approval_stale` with the changed fields, `approval_revoked`; integration ignores the target fields), after the existing confirm-on-blocked check. Projects without a validation section merge as before. `GET /sessions/{id}/review` keeps every existing field and adds `reviews` (review runs with findings) and `approval` (required, state, stale fields, current patch hash, revision, target, the latest approval).
+
+**Decisions.** Review sessions are not linked to the task execution, so run views and the task's usage lookup see only the implementer session; review usage is stored on `review_runs`. The approval binds the merge target's tip as the "base revision" check, because a kept session's own base never changes. Cross-provider review for protected paths and large patches is opt-in per project rather than on by default. The approval does not replace `confirm` on blocked branches: both are needed.
+
+**Files.** `backend/app/review.py` (new), `validation_loop.py`, `correction.py` (trigger `review`, `Attempt.review`, review items in `request`), `sessions.py` (driver `review`, `timeout`, `review_result`, change approval and the merge gate), `branches.py` (approval routes, additive review view), `local.py` (`branch_tip`, `branch_patch`), `projects.py` (`ReviewPolicy`), `database.py` and `migrations/versions/i550_review_approval.py`; tests `backend/tests/test_review.py` and `test_change_approval.py` (new).
+
+**Verification.** `test_review.py`, 28 tests: cross-provider review in its own Plan-mode worktree (prompt holds the diff and rules but no hashes or AGENTS.md; session discarded with its branch); a blocking finding corrected in the same session, re-validated and re-reviewed; a repeated blocking finding escalates `ineffective_correction`; 0 rounds escalates `rounds_exhausted`; prose without a block, an unknown rule, an extra `approve` field, a failed reviewer turn and a reviewer that writes despite Plan mode each fail closed with the branch held and untouched; Plan mode refuses a reviewer edit; same-provider fallback recorded; a protected path without another provider fails closed before any reviewer starts; `mode: off` and failing validation skip review; the policy hash is unchanged while review is unset; 11 strict-parser cases, operator rules and credential rejection; reviewer selection and cross-provider triggers. `test_change_approval.py`, 9 tests: approve then merge; merge refused without approval, wrong hash and extra fields refused, revoke refuses merge; stale after a new branch commit (then re-approved and merged), a target change, a policy change and a profile change; integration needs approvals; header and origin guard; projects without validation merge unchanged. Backend suite with `-n 4`: 591 passed, 15 skipped in 4 min 52 s. Alembic on a disposable `VF_DATABASE`: upgrade head, `check` clean, downgrade to `h540`, upgrade, `check` clean. No model ran (budget 0). Not verified: a real Claude Code or Codex review, real Plan-mode enforcement by the CLIs (the platform's own check after the turn is what is tested), a reviewer timeout through the real deadline (a failed turn stands in for it), and UI for review findings and approval.
+
+**Fix round 1 (Codex cross-review).** All six findings and the nit were confirmed and fixed:
+- merge and integrate merge the approved commit by SHA (`local._pinned`, `Moved`). They do this only while the branch tip and the target tip still equal the approval, and they run under `SessionManager.merge_lock` together with approve and revoke. A branch that moves after the merge keeps its unreviewed commit.
+- Integration checks the approval's own target and its tip, and an approval must name a target.
+- `ReviewOutput.findings` is required, and the `vf-review` block must be the last thing in the reply.
+- Any reviewer edit attempt fails the review, even one Plan mode refused (`_Live.write_attempts`).
+- Reviewer evidence reaches the implementer only as JSON lines between `<<<vf-reviewer-data` and `>>>vf-reviewer-data`, after a fixed untrusted-data preface and the must-nots. It is capped at 500 characters per finding and 20 findings.
+- The credential scan covers path, rule and evidence.
+- The review row in MILESTONE_D is `[~]` (cross-provider by default for protected paths and large patches is still open).
+
+New tests:
+- strict parser cases (`{}`, null findings, trailing text, a dangling fence);
+- a credential in a finding's path;
+- the fenced injection evidence;
+- integration with a moved target;
+- a branch commit after the approval check (refused);
+- a branch commit after the tip check (only the approved SHA merged, branch kept);
+- a target move after the check (refused).
+
+`test_review.py` 33 and `test_change_approval.py` 13 pass. Backend suite with `-n 4`: 600 passed, 15 skipped in 4 min 32 s. No model ran (budget 0).
+
+**Fix round 2 (Codex re-review).**
+- External Git processes are now handled by compare-and-swap ref updates; the in-process lock only serializes Void Foundry's own actions.
+- `local.merge` builds the merge commit in a temporary worktree detached at the pinned target tip. It then moves the target with one `git update-ref --stdin` transaction that expects that tip (`_update_refs`). A checked-out target must be clean and is advanced with `read-tree -u -m` after the swap. If that step fails, the swap is reverted by compare-and-swap.
+- `local.integrate` builds in a detached worktree from the run base. It creates the branch in one transaction that verifies every approved target pin (carried from `SessionManager.integrate`) and expects the branch to be absent. A conflict or any mismatch creates nothing.
+- Finding 5 (reviewer evidence reaching the implementer) is accepted as reduced risk and stated in SECURITY.md.
+
+New tests:
+- a target commit from a separate Git process just before the ref update (merge refused, the target keeps the external commit, the checkout is clean, no temporary worktree is left, the branch is kept);
+- integration with the target moved after the approval check;
+- integration with the target moved at the ref write (refused, no branch created).
+
+Focused run after a machine crash (test_change_approval, test_review, test_local, test_validation_loop, test_parallel, `-n 4`): 125 passed. The full suite is left to the coordinator on the finished candidate.
+
 ## December 16, 2026 · Milestone D wired into task runs (mock only, branch `c-local`)
 
 **What runs.** A project may set an optional `validation` section in the catalog (`ValidationSetup`: a `ValidationProfile` and a `CorrectionPolicy`, 2 rounds by default). After a local task session's turn completes, `validation_loop.run`:
