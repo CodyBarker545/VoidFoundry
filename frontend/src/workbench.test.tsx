@@ -14,7 +14,7 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; merge?: () => Response } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; merge?: () => Response; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
   const row = { id: "session", state: fixtures.ended ? "ended" : "active", outcome: null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
@@ -35,8 +35,10 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
       return result({ events: events.filter(e => e.sequence > after) });
     }
     if (target === path + "/tree") return result({ entries: [{ path: "src/test.py", folder: false }] });
+    const extra = fixtures.extra?.(target, method, data);
+    if (extra) return extra;
     if (target === path + "/merge" && fixtures.merge) return fixtures.merge();
-    if (target === path + "/review") return result({ approval: fixtures.approval ?? null, ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true });
+    if (target === path + "/review") return result({ approval: fixtures.approval ?? null, ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true, escalation: fixtures.escalation ?? null });
     if (target === path + "/diff") return result({ diff: fixtures.patch ?? "+synthetic committed diff" });
     if (target === path + "/messages") {
       row.turns = 1;
@@ -323,4 +325,41 @@ test.each([true, false])("session diff confirms findings and reports merge outco
   expect(calls.filter(c => c.path === path + "/merge")).toEqual([false, true].map(confirm => ({
     path: path + "/merge", method: "POST", data: { target: "main", confirm },
   })));
+});
+
+const escalation = { id: "esc1", execution_id: "e", session_id: "session", trigger: "ineffective_correction",
+  reason: "still failing", options: ["abandon"], resolution: null, note: null, resolved_by: null, resolved_at: null, branch: "held" };
+
+test("session diff shows the review escalation and resolves it with a refetch", async () => {
+  let resolved = false;
+  const calls = fake([], false, { escalation,
+    extra: (target, method, data) => {
+      if (target === "/api/projects/synthetic/escalations/esc1/resolve") {
+        resolved = true;
+        expect(data).toEqual({ decision: "accept_and_hold" });
+        return Response.json({ escalation: { ...escalation, resolution: "accept_and_hold" } });
+      }
+    } });
+  const panel = await openSessionDiff();
+  await panel.findByText("Awaiting resolution");
+  const reviews = () => calls.filter(c => c.path === path + "/review").length;
+  const before = reviews();
+  fireEvent.click(panel.getByRole("button", { name: "Accept and hold" }));
+  await waitFor(() => expect(resolved).toBe(true));
+  await waitFor(() => expect(reviews()).toBeGreaterThan(before));
+});
+
+test("session diff links the merge result to its integration", async () => {
+  fake([], false, { ended: true, approval: { ...binding, state: "approved", approved: true },
+    merge: () => Response.json({ merged: true, commit: "abc123", conflicts: [], integration_id: "int1" }),
+    extra: target => target === "/api/projects/synthetic/integrations/int1" ? Response.json({
+      id: "int1", kind: "merge", state: "validated", reason: null, session_id: "session", run_id: null, target: "main",
+      target_before: "b".repeat(40), merge_commit: "c".repeat(40), patch_sha256: null, approval_id: null, members: [],
+      revert_commit: null, reverted_by: null, reverted_at: null, validated_at: null, can_revert: false,
+      validation: { required: true, revert_on_failure: false, runs: [] }, created_at: "t", updated_at: "t" }) : undefined });
+  const panel = await openSessionDiff();
+  await panel.findByText("Approval: Approved");
+  fireEvent.click(panel.getByRole("button", { name: "Merge" }));
+  fireEvent.click(await panel.findByRole("button", { name: "View integration int1" }));
+  await panel.findByText(/State:/);
 });

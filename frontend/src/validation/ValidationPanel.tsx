@@ -1,3 +1,5 @@
+import { EscalationPanel, type Escalation } from "../escalation/EscalationPanel";
+
 /** Milestone D: platform validation, correction rounds and escalation for one task attempt. */
 type ValidationFailure = { check: string; cls: string; detail: string; test: string | null; route: string };
 type IntegrityFinding = { rule: string; path: string; detail: string; test?: string | null };
@@ -8,7 +10,7 @@ type ValidationAttempt = {
   failures: ValidationFailure[]; integrity: IntegrityFinding[] };
 export type Validation = {
   attempts: ValidationAttempt[]; corrections: { round: number; reason: string; items: number }[];
-  escalation: { trigger: string; reason: string; options: string[]; resolution: string | null } | null };
+  escalation: Escalation | null };
 
 const ROUTE: Record<string, string> = { agent: "sent to the agent", operator: "needs you", none: "not blocking" };
 
@@ -20,7 +22,8 @@ export function validationStatus(v?: Validation | null) {
 }
 
 /** Validation attempts, failures routed to the agent, correction rounds and any escalation. */
-export function ValidationPanel({ v }: { v: Validation }) {
+export function ValidationPanel({ v, base, onResolved }: {
+  v: Validation; base?: string; onResolved?: () => void | Promise<unknown> }) {
   const status = validationStatus(v);
   return <div className="validation" aria-label="Validation">
     <div className="exec-bar">
@@ -45,10 +48,7 @@ export function ValidationPanel({ v }: { v: Validation }) {
     </li>)}</ol>
     {v.corrections.length > 0 && <ul className="corrections" aria-label="Correction rounds">{v.corrections.map(c =>
       <li key={c.round}>Round {c.round}: {c.items} item(s) sent back to the same session ({c.reason})</li>)}</ul>}
-    {v.escalation && <div className="escalation" role="alert">
-      <b>Escalated</b> ({v.escalation.trigger.replaceAll("_", " ")}): {v.escalation.reason}
-      <small> Options: {v.escalation.options.join(" · ")}</small>
-      <p>{v.escalation.resolution ? `Resolution: ${v.escalation.resolution}` : "Awaiting resolution"}</p>
-    </div>}
+    {v.escalation && <EscalationPanel base={base ?? ""} escalation={base ? v.escalation : { ...v.escalation, id: undefined }}
+      onResolved={onResolved} />}
   </div>;
 }

@@ -1,3 +1,5 @@
+import { EscalationPanel } from "./escalation/EscalationPanel";
+import { IntegrationLink } from "./integrations/Integrations";
 import { ApprovalError, ChangeApproval, type MergeResult, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -51,9 +53,12 @@ function DiffApproval({ url, refreshVersion, refreshSession }: { url: string; re
     }
   }
   const disabled = merging || approval.busy || !!reason;
+  const base = url.replace(/\/sessions\/[^/]+$/, "");
   return <>
     {review && <><p>{review.outcome ? (review.findings ?? []).length + " review findings" : "Review pending"}</p>
       <ChangeApproval review={review} onApprove={() => void approval.approve()} onRevoke={approval.revoke} busy={merging || approval.busy} /></>}
+    {review?.escalation && <EscalationPanel base={base} escalation={review.escalation}
+      onResolved={() => { void approval.refresh(); refreshSession(); }} />}
     {reason && <p>{reason}</p>}
     {approval.error && <p role="alert">{approval.error}</p>}
     {error && <p role="alert">{error}</p>}
@@ -61,7 +66,8 @@ function DiffApproval({ url, refreshVersion, refreshSession }: { url: string; re
       ? <button disabled={disabled} onClick={() => void merge(true)}>Merge anyway</button>
       : <button disabled={disabled} onClick={() => void merge(false)}>Merge</button>}
     {result && (result.merged
-      ? <p role="status">{result.already ? "Already merged" : "Merged"} at <code>{result.commit}</code>.</p>
+      ? <><p role="status">{result.already ? "Already merged" : "Merged"} at <code>{result.commit}</code>.</p>
+        <IntegrationLink base={base} id={result.integration_id} /></>
       : <p role="alert">Merge stopped on conflicts: {result.conflicts.join(", ")}</p>)}
     {review?.findings?.map((finding, index) => { const f = object(finding); return <section key={index}><strong>{text(f.severity) || "Finding"}</strong> {text(f.path)}{typeof f.line === "number" && ":" + f.line}<p>{text(f.message) || text(f.evidence)}</p>{text(f.message) && text(f.evidence) && <p>{text(f.evidence)}</p>}</section>; })}
   </>;

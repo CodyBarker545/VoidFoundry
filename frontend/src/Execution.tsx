@@ -3,6 +3,7 @@ import { ChangeValidation } from "./validation/RunValidation";
 import { runDetailQuery } from "./validation/runDetails";
 export { ValidationPanel, type Validation } from "./validation/ValidationPanel";
 import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, useChangeApproval } from "./workbench/approval";
+import { IntegrationLink, IntegrationsList } from "./integrations/Integrations";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 
@@ -67,7 +68,7 @@ async function branchCall<T>(url: string, data?: unknown): Promise<T> {
   }
   return response.json();
 }
-type IntegrateResult = { branch: string; merged: string[]; failed: string | null; conflicts: string[]; commit?: string };
+type IntegrateResult = { integration_id?: string; branch: string; merged: string[]; failed: string | null; conflicts: string[]; commit?: string };
 
 /** Review findings and the merge or discard decision for one task branch (C23, C24 UI). */
 type Targets = { current: string | null; branches: string[] };
@@ -132,7 +133,8 @@ export function BranchActions({ base, sessionId, branch, findings, held = false,
       }}>Discard</button>
     </div>
     {result && (result.merged
-      ? <small>{result.already ? "Already merged." : <>Merged as <code>{short(result.commit)}</code>.</>}</small>
+      ? <><small>{result.already ? "Already merged." : <>Merged as <code>{short(result.commit)}</code>.</>}</small>
+        <IntegrationLink base={base} id={result.integration_id} /></>
       : <p className="error" role="alert">Merge stopped on conflicts, nothing was changed: {result.conflicts.join(", ")}</p>)}
     {error && <p className="error" role="alert">{error}</p>}
   </div>;
@@ -254,7 +256,7 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
       {a && <button className="ghost" onClick={() => setOpen(open === a.id ? "" : a.id)}>{open === a.id ? "Close" : "Open"}</button>}
       {e && ACTIVE.includes(e.state) && <button className="ghost" onClick={() => void cancel(`${base}/tasks/${e.id}/cancel`)}>Cancel</button>}
       {a && open === a.id && <SessionTimeline projectId={projectId} sessionId={a.id} />}
-      {v && <ValidationPanel v={v} />}
+      {v && <ValidationPanel v={v} base={base} onResolved={() => run.refetch()} />}
       {a && a.branch && data.mode === "local" && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") &&
         <BranchActions key={a.id} onApprovalReason={reportApproval} base={base} sessionId={a.id} branch={a.branch} findings={a.outcome === "blocked" ? findingsOf(e) : []}
           held={a.outcome === "blocked"}
@@ -272,6 +274,7 @@ export function RunPanel({ projectId, runId, onChange }: { projectId: string; ru
     {integrated && (integrated.failed
       ? <p className="error" role="alert">Integration stopped at {integrated.failed} on conflicts ({integrated.conflicts.join(", ")}); the partial branch was removed.</p>
       : <small>Built <code>{integrated.branch}</code> from {integrated.merged.length} branch(es) at <code>{short(integrated.commit)}</code>.</small>)}
+    {integrated && !integrated.failed && <IntegrationLink base={base} id={integrated.integration_id} />}
   </div>;
 }
 const short = (sha?: string | null) => (sha ?? "").slice(0, 10);
@@ -422,6 +425,7 @@ export function ChangesPage({ projectId }: { projectId: string }) {
         <button disabled title="Applying changes is disabled until Milestone D">Apply</button>
       </div>
       <ChangeValidation projectId={projectId} runId={c.execution.run_id} executionId={c.execution.id} />
+      {c.execution.output?.session_id && <IntegrationsList compact base={`/api/projects/${projectId}`} sessionId={c.execution.output.session_id} />}
       <ul className="files">{c.files.map(f => <li key={f.path}><span className={"chg " + f.change}>{f.change}</span> {f.path}
         <small> +{f.lines_added} −{f.lines_removed}</small></li>)}</ul>
       {(c.unclaimed.length > 0 || c.claimed_unchanged.length > 0) && <p className="warn">

@@ -1,5 +1,6 @@
 ﻿import { useState } from "react";
 import { type Run, useTasks } from "./Execution";
+import { IntegrationsList } from "./integrations/Integrations";
 import { RunValidation } from "./validation/RunValidation";
 
 function RunRow({ projectId, run }: { projectId: string; run: Run }) {
@@ -15,6 +16,18 @@ function RunRow({ projectId, run }: { projectId: string; run: Run }) {
 }
 
 export function ValidationPage({ projectId }: { projectId: string }) {
+  const [tab, setTab] = useState<"runs" | "integrations">("runs");
+  return <div>
+    <div className="exec-bar" role="group" aria-label="Validation views">
+      <button className="ghost" aria-pressed={tab === "runs"} onClick={() => setTab("runs")}>Runs</button>
+      <button className="ghost" aria-pressed={tab === "integrations"} onClick={() => setTab("integrations")}>Integrations</button>
+    </div>
+    {tab === "runs" ? <RunsView projectId={projectId} />
+      : <section className="panel"><IntegrationsList base={`/api/projects/${projectId}`} /></section>}
+  </div>;
+}
+
+function RunsView({ projectId }: { projectId: string }) {
   const tasks = useTasks(projectId);
   if (!tasks.data) {
     if (tasks.isError) return <p role="alert">Validation runs unavailable. <button onClick={() => void tasks.refetch()}>Retry</button></p>;

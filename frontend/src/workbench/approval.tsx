@@ -1,7 +1,7 @@
 ﻿import { useCallback, useEffect, useRef, useState } from "react";
 
 export type ReviewFinding = { severity: string; path: string | null; line: number | null; rule: string | null; evidence: string | null };
-export type Review = { outcome: string | null; findings?: ReviewFinding[]; reviews: { attempt: number; status: string; reason: string | null; provider: string; model: string | null; same_provider: boolean; revision: string | null; seconds: number | null; telemetry: unknown; findings: ReviewFinding[] }[] | null; approval: { required: boolean; state: string; stale: boolean | string[]; patch_sha256: string; revision: string; target: string; approved: boolean } | null };
+export type Review = { escalation?: import("../escalation/EscalationPanel").Escalation | null; outcome: string | null; findings?: ReviewFinding[]; reviews: { attempt: number; status: string; reason: string | null; provider: string; model: string | null; same_provider: boolean; revision: string | null; seconds: number | null; telemetry: unknown; findings: ReviewFinding[] }[] | null; approval: { required: boolean; state: string; stale: boolean | string[]; patch_sha256: string; revision: string; target: string; approved: boolean } | null };
 export type Conflict = { code: string; detail: unknown };
 const messages: Record<string, string> = { approval_missing: "Approval is required before merging.", approval_stale: "Approval is stale. Review the updated change and approve it again.", approval_revoked: "Approval was revoked. Approve the change again.", changed: "The change has changed. Refresh the review.", target: "The target branch is invalid or has changed.", state: "The session is not ready for this action.", findings: "Confirm the review findings first.", empty: "There are no changes to integrate.", dirty_target: "The target branch has uncommitted changes.", exists: "The integration branch already exists.", git: "Git refused the operation." };
 function parseConflict(body: unknown) {
@@ -21,7 +21,7 @@ export class ApprovalError extends Error {
     super(conflictMessage(body));
   }
 }
-export type MergeResult = { merged: boolean; commit: string | null; conflicts: string[]; already?: boolean };
+export type MergeResult = { integration_id?: string; merged: boolean; commit: string | null; conflicts: string[]; already?: boolean };
 export async function approvalCall<T>(url: string, data?: unknown): Promise<T> {
   const response = await fetch(url, { method: data === undefined ? "GET" : "POST", cache: "no-store", headers: { "X-Void-Foundry": "local", "Content-Type": "application/json" }, body: data === undefined ? undefined : JSON.stringify(data) });
   const body = await response.json().catch(() => null);
