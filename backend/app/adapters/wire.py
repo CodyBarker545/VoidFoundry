@@ -3,6 +3,8 @@ import json
 import re
 import threading
 import time
+import traceback
+from pathlib import Path
 from collections.abc import Iterator
 
 from ..events import SessionEvent, event
@@ -43,6 +45,34 @@ def relative(ctx, path):
 def unique(pairs):
     result = dict(pairs)
     require(len(result) == len(pairs))
+    return result
+
+
+def shape(msg) -> str:
+    """Type and subtype of a provider message, for diagnosis. Never any content."""
+    if not isinstance(msg, dict):
+        return type(msg).__name__
+    parts = [msg.get("type"), msg.get("subtype"), msg.get("method")]
+    inner = msg.get("event") if isinstance(msg.get("event"), dict) else None
+    if inner:
+        parts.append(inner.get("type"))
+        delta = inner.get("delta") if isinstance(inner.get("delta"), dict) else None
+        block = inner.get("content_block") if isinstance(inner.get("content_block"), dict) else None
+        parts.append((delta or block or {}).get("type"))
+    words = [p for p in parts if isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_./-]{1,60}", p)]
+    return ":".join(words)[:200] or "unknown"
+
+
+def diagnosis(exc, last) -> dict:
+    """Where an adapter rejected a message (C6): exception type, adapter file and line, and the
+    message's shape. No provider text is recorded."""
+    frames = [f for f in traceback.extract_tb(exc.__traceback__) if Path(f.filename).parent.name == "adapters"]
+    where = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}:{frames[-1].name}" if frames else None
+    result = dict(exception=type(exc).__name__)
+    if where:
+        result["where"] = where
+    if last:
+        result["message"] = last
     return result
 
 
@@ -101,7 +131,10 @@ class Wire:
     def receive(self, ctx, *, interrupt=None):
         try:
             for line in self.process.lines(ctx.cancel, ctx.deadline):
-                yield frame(line)
+                self.last_shape = None
+                msg = frame(line)
+                self.last_shape = shape(msg)
+                yield msg
         except InterruptedError:
             if not interrupt:
                 raise
@@ -143,4 +176,4 @@ class Wire:
             self.abort()
             category = str(exc) if isinstance(exc, ProtocolError) else (
                 "timed_out" if isinstance(exc, TimeoutError) else "protocol")
-            yield event("turn.failed", error=category)
+            yield event("turn.failed", error=category, **diagnosis(exc, getattr(self, "last_shape", None)))

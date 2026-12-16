@@ -242,10 +242,16 @@ class ClaudeAdapter(Wire):
                 part = msg["event"]
                 if part["type"] == "content_block_delta":
                     delta = part["delta"]
+                    # Streamed chunks may be empty (Claude sends empty thinking deltas when its
+                    # reasoning is redacted or summarized): skip those, still require a string.
                     if delta["type"] == "text_delta":
-                        yield event("message.delta", text=string(delta["text"]))
+                        require(isinstance(delta["text"], str))
+                        if delta["text"]:
+                            yield event("message.delta", text=string(delta["text"]))
                     elif delta["type"] == "thinking_delta":
-                        yield event("reasoning.delta", text=string(delta["thinking"]))
+                        require(isinstance(delta["thinking"], str))
+                        if delta["thinking"]:
+                            yield event("reasoning.delta", text=string(delta["thinking"]))
                     else:
                         yield event("provider.other", method=string(delta["type"]))
                 elif part["type"] == "message_start":

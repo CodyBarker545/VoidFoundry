@@ -1,6 +1,6 @@
 # Milestone D — Validation, review and self-correction
 
-Status: `[ ]` pending. [Master roadmap](../MILESTONE.md). Architecture: [PLATFORM_WORKFLOWS.md §9](../PLATFORM_WORKFLOWS.md#9-execution-and-validation-workflow). Design input: `agent-design/SELF_CORRECTION.md`, `agent-design/GUARDRAIL_POLICIES.md` §15 and §18, [AGENT_RUNTIME.md](../AGENT_RUNTIME.md).
+Status: `[~]` in progress (2026-12-16: validation runner, classification and test integrity as libraries; not yet wired into runs). [Master roadmap](../MILESTONE.md). Architecture: [PLATFORM_WORKFLOWS.md §9](../PLATFORM_WORKFLOWS.md#9-execution-and-validation-workflow). Design input: `agent-design/SELF_CORRECTION.md`, `agent-design/GUARDRAIL_POLICIES.md` §15 and §18, [AGENT_RUNTIME.md](../AGENT_RUNTIME.md).
 
 Revised 2026-12-15: agents now test and fix their own work in their own worktree (or the C worker), so D's job is *independent* confirmation. Platform validation failures are fed back into the same agent session for a small, bounded number of rounds on synthetic and sandboxed work. C + C.5 + D together form the first end-to-end slice.
 
@@ -16,17 +16,17 @@ C runtime and exit gate; C.5 for workbench proposals. Validation profiles are wr
 ## Functional requirements
 | Status | Requirement |
 |---|---|
-| `[ ]` | Automated validation profiles: typed, allowlisted command invocations with timeouts and parsers, operator-owned |
+| `[~]` | Automated validation profiles: typed, allowlisted command invocations with timeouts and parsers, operator-owned | 2026-12-16: `validation.py` (`ValidationProfile`, `Check`: absolute native executable outside the project and workspaces, fixed arguments, no shell, timeout; parsers `exit_code`, `pytest -rA`, `dotnet`). Runs on a fresh detached checkout in a kill-on-close job object, scrubbed environment, 64 KB evidence tail with secrets redacted, one validation at a time. Not yet in the project catalog or the UI |
 | `[ ]` | Project-specific validation requirements (from B.5 recommendations, approved by the human) |
 | `[ ]` | Independent review by a separate execution, preferably a different provider (OD7); cross-provider review on by default for protected paths and large patches |
 | `[ ]` | Best of two (opt-in): the same task on Claude Code and Codex in parallel, both validated, the reviewer or human picks |
 | `[ ]` | Structured review findings (severity, path, evidence, rule citation) |
-| `[ ]` | Deterministic failure classification (build, test, lint, environment, flake, timeout, policy) |
-| `[ ]` | Bounded correction: failing validation evidence and blocking review findings are sent back into the same agent session. Default **2 rounds**, configurable per project (0 to turn off); progress and abuse detection (no progress, scope expansion, test weakening) stop the loop and escalate |
+| `[x]` | Deterministic failure classification (build, test, lint, environment, flake, timeout, policy) | 2026-12-16: `validation.classify`: base results cached per (project, revision, profile); failing on base is `pre_existing` (never a correction); `test_regression` and `new_test_failure`; a human-approved flake signature reruns once and a recurrence is a real failure (GP-TEST-5); missing tools and base timeouts go to the operator, never to the agent; each failure has a routing and a normalized signature for repeated-failure detection |
+| `[~]` | Bounded correction: failing validation evidence and blocking review findings are sent back into the same agent session. Default **2 rounds**, configurable per project (0 to turn off); progress and abuse detection (no progress, scope expansion, test weakening) stop the loop and escalate | 2026-12-16: `correction.py`: `decide` (pass, correct or escalate; the only path back to the agent), `CorrectionPolicy.max_rounds` 2 by default, 0 to 5; stops on repeated failure, no progress, oscillation, suspected rewrite, 10 denied requests, test weakening during a correction, gate violations and environment problems; `request` (what must become true, the standard must-nots, bounded failing evidence only) and `escalation` (SELF_CORRECTION.md §5). Not yet driving real sessions; review findings join with `review.py` |
 | `[ ]` | Selective task re-execution (only failed or affected tasks) |
 | `[ ]` | Regression detection against measured baselines |
 | `[ ]` | Approval invalidation when patch hash, base revision, policy or profile changes |
-| `[ ]` | Test integrity enforcement (no deleted, skipped or weakened tests without explicit approval) |
+| `[~]` | Test integrity enforcement (no deleted, skipped or weakened tests without explicit approval) | 2026-12-16: `integrity.py` detects GP-TEST-1 (deleted file, removed test, added skip or xfail, fewer or changed assertions, catch-all body, vacuous assertion, removed parametrized cases or InlineData rows, new `#if` in C# tests, production code that detects tests), GP-TEST-2 (existing test changed in an unlisted file), GP-TEST-3 (conftest, pytest sections, .runsettings, test projects) and GP-TEST-4 (test count floor). Python via `ast`, C# via patterns; unparseable files fail closed. Approval flow not yet wired |
 | `[ ]` | Human change approval bound to patch hash |
 | `[ ]` | Conflict-safe merge of approved branches (local mode: `git merge --no-ff` with conflict detection and no partial merge; isolated mode: patch application with base revision and three-way checks) |
 | `[ ]` | Rollback and recovery (merge commits revertable with one click; backup before applying patches in isolated mode; revert on post-merge validation failure) |
@@ -69,7 +69,7 @@ All rows `[x]` with mock verification and one approved real run per provider; co
 C, C.5. B.5 recommendations are optional input. Required by F and G.
 
 ## Current implementation status
-Only legacy `validation_results` and `review_findings` tables from A. No producers.
+Legacy `validation_results` and `review_findings` tables from A, no producers yet. Since 2026-12-16: `validation.py` and `integrity.py` with 33 tests in `test_validation.py` (real checks run the test interpreter on synthetic repositories; no model calls). `correction.py` with 16 tests in `test_correction.py`. Next: profiles in the project catalog, an Alembic revision for validation and integrity results, running both after each task session and holding the branch on failures, then the correction loop (`correction.py`).
 
 ## Remaining work
 All.

@@ -362,3 +362,39 @@ def test_worker_rejects_invalid_physical_frames(data):
     proc._read()
     with pytest.raises(ValueError):
         list(proc.lines(threading.Event(), time.monotonic()+1))
+
+
+def stream(delta):
+    return dict(type="stream_event", session_id=SID, event=dict(type="content_block_delta", index=0, delta=delta))
+
+
+def test_claude_empty_stream_chunks_are_skipped_not_fatal():
+    """Real run 2026-12-16: Claude sends empty thinking deltas when reasoning is redacted or
+    summarized; one used to fail the whole turn as `protocol`."""
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    for delta in (dict(type="thinking_delta", thinking=""), dict(type="text_delta", text=""),
+                  dict(type="signature_delta", signature="sig")):
+        worker.incoming.insert(-1, stream(delta))
+    result = events(adapter, ctx)
+    assert result[-1].kind == "turn.completed"
+    assert not any(e.kind in ("message.delta", "reasoning.delta") and not e.data.get("text") for e in result)
+
+
+@pytest.mark.parametrize("delta", [dict(type="thinking_delta", thinking=None), dict(type="text_delta", text=7)])
+def test_claude_non_string_chunks_still_fail_closed_with_a_diagnosis(delta):
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    worker.incoming.insert(-1, stream({**delta}))
+    result = events(adapter, ctx)
+    failed = result[-1]
+    assert failed.kind == "turn.failed" and failed.data["error"] == "protocol" and worker.killed
+    assert failed.data["where"].startswith("wire.py:") or failed.data["where"].startswith("claude.py:")
+    assert failed.data["message"] == f"stream_event:content_block_delta:{delta['type']}"
+    assert set(failed.data) == {"turn_id", "error", "exception", "where", "message"} - {"turn_id"} | (
+        {"turn_id"} if "turn_id" in failed.data else set())
+
+
+def test_failure_diagnosis_never_records_content():
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    worker.incoming.insert(-1, '{"type":"secret sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA", "x":1}x')
+    result = events(adapter, ctx)
+    assert result[-1].kind == "turn.failed" and "sk-ant" not in str(result[-1].data)

@@ -2,6 +2,35 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Milestone D start: validation runner and test integrity (mock only, branch `c-local`)
+
+New modules only, so they cannot conflict with the C16 agent-registry work running in parallel (which touches `execution.py`, `projects.py`, `sessions.py` and `local.py`). Nothing calls them yet. Uncommitted.
+
+- `backend/app/validation.py`: operator-owned `ValidationProfile` and `Check` (absolute native executable outside the project and Void Foundry workspaces, fixed arguments, no shell, timeout). Each check runs on a fresh detached checkout of the task commit (not the agent's worktree) inside a kill-on-close job object, with billing keys and `VF_` settings removed and a 64 KB evidence tail (ANSI stripped, secrets redacted). Parsers: exit code, `pytest -rA`, `dotnet test`. Deterministic classification against cached base results: `pre_existing`, `test_regression`, `new_test_failure`, build, lint, `timeout`, `environment` (operator only), and known flakes rerun once (GP-TEST-5). One validation at a time.
+- `backend/app/integrity.py`: GP-TEST-1 to GP-TEST-4 between base and task commit, read through `gitsafe`; Python parsed with `ast` (never imported), C# with patterns; renames detected so a moved test file is not a deletion; unparseable or oversized files are findings.
+
+- `backend/app/correction.py`: the correction loop's decisions, without sessions yet. `decide` returns pass, correct or escalate; correction rounds default to 2 per project (0 turns them off, at most 5). Escalation triggers: rounds used up, the same failure through two corrections, the same open set after a correction, no score progress over two corrections, a fixed failure coming back, a suspected rewrite (patch +50 % and +200 lines without fixing items), 10 denied requests, test weakening during a correction, exit-gate violations and environment problems. `request` builds the message for the same session (what must become true, must-nots, last 4 KB of failing output per check); `escalation` builds the human's package.
+
+**Verification.** `backend/tests/test_validation.py`: 33 passed in 47 s. `backend/tests/test_correction.py`: 16 passed (mock loop scenarios). Real checks run the test interpreter on synthetic repositories (pass, regression, new failing test, pre-existing failure, process-tree timeout, missing program, bounded and redacted evidence, scrubbed environment); flake reruns and base caching use a fake runner; 17 integrity scenarios plus listed-file, unparseable-file, count-floor and revision checks. No model calls (budget 0).
+
+**Next.** Profiles in the project catalog, an Alembic revision for results, running validation and integrity after each task session (holding the branch on failure), then `correction.py` (2 rounds by default).
+
+## December 16, 2026 · First real parallel run with Claude Code and Codex (approved, branch `c-local`)
+
+Operator-approved real run on one synthetic repository (scratchpad, deleted afterwards), budget capped at 4 model calls, all 4 used. Planning was a scripted Main Chat reply (no model call). Details and token figures: [BENCHMARKS.md](BENCHMARKS.md). Uncommitted.
+
+**Result.** Two independent tasks ran at the same time in Ask mode on separate branches: Codex 0.178.0 (`gpt-6.2-sol`) wrote `tests/test_taunt.py`; Claude Code 2.1.347 added `cooldown_remaining()` to `src/taunt.py` ($0.139 by Claude's own estimate, 3 requests). Each made a live file-change approval request answered `allow` by the task contract; both branches were proposed with 0 review findings, merged into the synthetic `main` (Claude's through the Run view's Merge button, Codex's through the same route because its run belonged to plan version 1), and Codex's tests pass against Claude's code. No `vf/` branches or worktrees remained.
+
+**Fixes found by the run.**
+- `adapters/claude.py`: empty streamed `text_delta`/`thinking_delta` chunks are skipped instead of failing the turn as `protocol` (Claude sends empty thinking deltas when reasoning is redacted or summarized). This was the intermittent failure of the 2026-12-15 benchmark. Two Claude attempts failed on it before the fix; a third attempt needed a new plan version because of the 3-attempt limit, re-issued with the operator's explicit approval.
+- `adapters/wire.py`: `turn.failed` records `exception`, `where` (adapter file, line, function) and `message` (type and subtype only, never content).
+- `providers.py`: Codex 0.178.0 moved `codex.exe` from `vendor/<target>/codex/` to `vendor/<target>/bin/`; both layouts are found, `VF_CODEX_EXE` still overrides.
+- Codex 0.130.0 could not read the current model list (reasoning effort `max`); the operator updated Codex to 0.178.0. A start-only check (no model call) passed in Plan, Ask and Auto.
+
+**Open.** One Claude start hung before answering `initialize` (about 2 minutes, no model call); it did not reproduce in isolation or with a simultaneous Codex start. Plan mode with a real turn is not yet observed (C7).
+
+**Verification.** New tests in `test_adapters.py` (empty chunks skipped; non-string chunks fail closed with a diagnosis; no content in the diagnosis). Backend suite: 409 passed, 15 skipped in 9 min 42 s. Managed repositories untouched.
+
 ## December 15, 2026 · C2 task mode, C10 merge target, C25 assets (mock only, branch `c-local`)
 
 No model was called (`VF_MODEL_CALL_BUDGET=0`); synthetic repositories only. Uncommitted. No schema change (contracts are stored as JSON; older contracts default to Ask).
