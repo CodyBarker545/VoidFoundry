@@ -36,6 +36,7 @@ Every unit of work is a ticket on [docs/TICKETS.md](TICKETS.md) with:
 - **Allowed files**: the only files the builder may change. Two active tickets never share a file.
 - **Dependencies**: tickets or interfaces that must exist first.
 - **Check**: the exact command(s) and expected result that prove the ticket works (focused tests, a route call, a build).
+- **Test cost**: builders run only the test file next to what they changed while iterating, run the ticket's focused command once at the end with `-q --tb=short`, and read only the summary and failures. No full suite in a ticket. Codex briefs ask only for the ticket's own test file (and the build when it changes imports); the orchestrator reruns the frontend suite before committing.
 - **Status**: `ready`, `active`, `verify`, `done`, `blocked` or `failed`, with the run ID and candidate commit.
 
 Rules:
