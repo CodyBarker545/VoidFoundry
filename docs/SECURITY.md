@@ -34,6 +34,7 @@ The operator accepts that agents run on Windows with their own tools and the ope
 * Codex runs with its native Windows `workspace-write` sandbox rooted at the worktree. Claude Code has no OS sandbox on native Windows; its commands follow permission prompts and the project's allow-list.
 * Full-access modes (`bypassPermissions`, `danger-full-access`) exist only when the project catalog sets `allow_full_access: true`, and those sessions are marked.
 * The review gate checks every branch diff (scope, protected files, credentials, size, links) and shows its findings before merge.
+* With `permissions.local_models_only`, VoidFoundry rejects cloud chat and analysis providers at catalog validation and requires a verified loopback route for runtime agents. The URL accepts only a literal loopback address and explicit port. The policy governs provider selection and launch configuration. Windows network access remains part of the trusted local boundary, so the operator verifies the agent's fallback behavior and the model server's configuration.
 * Not protected: files outside the repository, git-ignored assets when `assets.mode` is `link`, uncommitted work in other checkouts, and anything the provider services receive. The Projects page says so, and link mode requires an asset-backup confirmation.
 
 ### Isolated mode (optional)

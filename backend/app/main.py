@@ -17,6 +17,7 @@ from .adapters.codex import CodexAdapter
 from .adapters.mock import MockAdapter
 from .sessions import SessionManager
 from .worker import WslWorker
+from .worker_agents import load_registry
 from .local import LocalWorker
 from . import branches
 from .profiles import profiles
@@ -58,6 +59,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
 
     @asynccontextmanager
     async def lifespan(app):
+        runtime_agents = load_registry() if adapters is None else None
         app.state.projects = catalog()
         app.state.agents = seed(engine, app.state.projects)
         app.state.profiles = profiles()
@@ -78,12 +80,18 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
             s.execute(update(db.Message).where(db.Message.status == "streaming").values(
                 status="interrupted", meta=func.json_set(func.coalesce(db.Message.meta, "{}"),
                                                          "$.error", "interrupted")))
-        factories = {"mock": MockAdapter, "claude": ClaudeAdapter, "codex": CodexAdapter}
-        local = local_worker if local_worker is not None else LocalWorker()
+        native = {"claude": ClaudeAdapter, "codex": CodexAdapter}
+        factories = {"mock": MockAdapter}
+        if runtime_agents is not None:
+            factories.update({agent.id: native[agent.adapter] for agent in runtime_agents.agents
+                              if agent.enabled and agent.adapter in native})
+        local = local_worker if local_worker is not None else LocalWorker(
+            registered_commands=runtime_agents.local_commands() if runtime_agents else None,
+            model_routes=runtime_agents.local_model_routes() if runtime_agents else None)
         local.roots.update({pid: spec.root for pid, spec in app.state.active.items()})
         app.state.sessions = SessionManager(engine, worker or WslWorker(),
                                             factories if adapters is None else adapters, app.state.budget,
-                                            local=local)
+                                            local=local, runtime_agents=runtime_agents)
         app.state.executor = Executor(engine, app, sessions=None if restricted_mode else app.state.sessions)
         app.state.executor.recover()
         if os.environ.get("VF_SCHEDULER", "1") != "0":

@@ -25,11 +25,14 @@ import subprocess
 import sys
 import threading
 import uuid
+from hashlib import file_digest
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 
 from .gitsafe import GitError, git, git_bytes, head
+from .local_models import LocalModelRoute
 from .policy import WORKSPACES, checked
-from .worker import (MAX_LINE, REV, UUID, WorkerStatus, WorkspaceRef, _WslProcess, check_args)
+from .worker import (ENV_KEEP, MAX_LINE, REV, UUID, WorkerStatus, WorkspaceRef, _WslProcess, check_args)
 
 WORKTREES = WORKSPACES / "worktrees"
 LOCAL_USER = "local"
@@ -38,6 +41,9 @@ IDENTITY = ["-c", "user.name=Void Foundry", "-c", "user.email=void-foundry@local
             "-c", "commit.gpgsign=false", "-c", "core.longpaths=true"]
 # Removed from agent environments so a CLI uses its own sign-in and never API billing.
 BILLING_KEYS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"}
+# Third-party agents can recognize credential variables beyond the native adapters' list.
+REGISTERED_ENV_KEEP = ENV_KEEP | {"SYSTEMDRIVE", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEDRIVE",
+                                 "HOMEPATH", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"}
 # Streams stdin and stdout straight through once the helper belongs to the job object.
 _GATE = ("import os,subprocess,sys\n"
          "if os.read(0,1)!=b'!':sys.exit(126)\n"
@@ -76,7 +82,14 @@ def dirty(root: Path) -> bool:
     return bool(git(["status", "--porcelain", "--untracked-files=no"], cwd=root, timeout=30).strip())
 
 
-def local_env() -> dict:
+def local_env(*, registered: bool = False, model_route: LocalModelRoute | None = None) -> dict:
+    if registered:
+        env = {k: v for k, v in os.environ.items() if k.upper() in REGISTERED_ENV_KEEP}
+        if model_route is not None:
+            env[model_route.endpoint_env] = model_route.base_url
+        return env
+    if model_route is not None:
+        raise PermissionError("model routes require a registered process")
     return {k: v for k, v in os.environ.items()
             if k.upper() not in BILLING_KEYS and not k.upper().startswith("VF_")}
 
@@ -99,9 +112,10 @@ def resolve_cli(name: str) -> list[str]:
 class LocalProcess(_WslProcess):
     """A long-lived CLI on Windows, owned by a kill-on-close job object."""
 
-    def __init__(self, argv, cwd):
+    def __init__(self, argv, cwd, *, registered: bool = False, model_route: LocalModelRoute | None = None):
         import win32api
         import win32job
+        env = local_env(registered=registered, model_route=model_route)
         self.job = win32job.CreateJobObject(None, "")
         kind = win32job.JobObjectExtendedLimitInformation
         limits = win32job.QueryInformationJobObject(self.job, kind)
@@ -109,7 +123,7 @@ class LocalProcess(_WslProcess):
         win32job.SetInformationJobObject(self.job, kind, limits)
         self.proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", _GATE, *argv], cwd=cwd,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env=local_env(),
+                                     stderr=subprocess.DEVNULL, env=env,
                                      creationflags=subprocess.CREATE_NO_WINDOW)
         try:
             handle = win32api.OpenProcess(0x0101, False, self.proc.pid)
@@ -141,9 +155,15 @@ class LocalWorker:
     """Worker protocol over Git worktrees of the real repository."""
     local = True
 
-    def __init__(self, roots: dict[str, Path] | None = None, resolver=resolve_cli):
+    def __init__(self, roots: dict[str, Path] | None = None, resolver=resolve_cli, *,
+                 registered_commands: dict[tuple[str, ...], str] | None = None,
+                 model_routes: dict[tuple[str, ...], LocalModelRoute] | None = None):
         self.roots = roots if roots is not None else {}
         self.resolver = resolver
+        self.registered_commands = MappingProxyType(dict(registered_commands or {}))
+        self.model_routes = MappingProxyType(dict(model_routes or {}))
+        if self.model_routes.keys() - self.registered_commands.keys():
+            raise ValueError("model routes require registered commands")
         self.lock = threading.Lock()
 
     def status(self) -> WorkerStatus:
@@ -274,9 +294,26 @@ class LocalWorker:
 
     def spawn(self, ref, argv):
         argv = check_args(argv)
-        if argv[0] not in AGENT_PROGRAMS:
+        if argv[0] in AGENT_PROGRAMS:
+            return LocalProcess([*self.resolver(argv[0]), *argv[1:]], cwd=ref.path)
+        pin = self.registered_commands.get(tuple(argv))
+        if pin is None:
             raise PermissionError("program not allowed")
-        return LocalProcess([*self.resolver(argv[0]), *argv[1:]], cwd=ref.path)
+        try:
+            exe = Path(argv[0])
+            if exe.suffix.lower() != ".exe" or not exe.is_absolute():
+                raise PermissionError
+            exe = checked(Path(exe.anchor), str(exe.relative_to(exe.anchor))).resolve(strict=True)
+            if (not exe.is_file() or exe.is_relative_to(WORKSPACES.resolve())
+                    or any(exe.is_relative_to(Path(root).resolve()) for root in self.roots.values())):
+                raise PermissionError
+            with exe.open("rb") as handle:
+                if file_digest(handle, "sha256").hexdigest() != pin:
+                    raise PermissionError
+        except (OSError, ValueError):
+            raise PermissionError("registered executable does not match its launch pin") from None
+        return LocalProcess([str(exe), *argv[1:]], cwd=ref.path, registered=True,
+                            model_route=self.model_routes.get(tuple(argv)))
 
     def discard(self, ref):
         """Delete the worktree and the session branch."""

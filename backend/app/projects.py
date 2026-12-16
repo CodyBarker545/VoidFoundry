@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, model_validator
 from sqlalchemy import select
 
 from . import database as db
@@ -12,6 +12,7 @@ from .profiles import profiles
 from .planning import Key, Label, Strict
 from .policy import ROOT, WORKSPACES, checked
 from .scope import valid_glob
+from .worker_agents import AgentBinding
 
 GLOBAL_PROFILES = (
     "orchestrator",
@@ -41,6 +42,7 @@ class Permissions(Strict):
     agent_execution: bool = False
     apply_changes: Literal[False] = False
     providers: tuple[ProviderName, ...] = Field(default=(), max_length=3)
+    local_models_only: StrictBool = Field(default=False, exclude_if=lambda enabled: not enabled)
 
     @model_validator(mode="after")
     def ordered(self):
@@ -50,6 +52,8 @@ class Permissions(Strict):
             raise ValueError("agent execution requires planning")
         if len(set(self.providers)) != len(self.providers):
             raise ValueError("duplicate provider")
+        if self.local_models_only and set(self.providers) - {"mock"}:
+            raise ValueError("local-only projects may only use the mock chat provider")
         return self
 
 
@@ -70,6 +74,7 @@ class ExecutionPolicy(Strict):
     roles: tuple[Key, ...] = Field(default=(), max_length=4)
     path_classes: dict[Key, PathClass] = Field(default_factory=dict, max_length=32)
     role_write: dict[Key, tuple[Key, ...]] = Field(default_factory=dict)
+    agent_bindings: dict[Key, AgentBinding] = Field(default_factory=dict, max_length=4)
     max_files: int = Field(default=20, ge=1, le=50)
     max_file_bytes: int = Field(default=131072, ge=1024, le=2_097_152)
     max_prompt_chars: int = Field(default=60000, ge=8000, le=90000)
@@ -102,6 +107,8 @@ class ExecutionPolicy(Strict):
             raise ValueError("invalid execution roles")
         if set(self.role_write) - set(self.roles):
             raise ValueError("write classes for a role that cannot execute")
+        if set(self.agent_bindings) - set(self.roles):
+            raise ValueError("runtime agent binding for a role that cannot execute")
         for classes in self.role_write.values():
             for name in classes:
                 if name not in self.path_classes or self.path_classes[name].protection != "writable":
@@ -173,6 +180,9 @@ class ProjectSpec(BaseModel):
             raise ValueError("execution role not assigned to project")
         if self.permissions.agent_execution and not (self.execution.roles and self.execution.role_write):
             raise ValueError("agent execution needs explicit roles and write classes")
+        if (self.permissions.local_models_only and self.permissions.agent_execution
+                and set(self.execution.roles) - self.execution.agent_bindings.keys()):
+            raise ValueError("local-only execution needs a runtime agent binding for every enabled role")
         return self
 
 

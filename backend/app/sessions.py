@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from . import database as db
 from . import exitgate
+from .adapters.acp import AcpAdapter
 from .adapters.base import Adapter, SessionContext
 from .events import event
 from .execution import OPERATOR, TaskContract, policy_hash
@@ -36,6 +37,7 @@ from .telemetry import accumulate, normalize
 from .scope import writable
 from .secretscan import find_secret
 from .worker import Worker, WorkerUnavailable, WorkspaceRef, project_user, require_ready, workspace_path
+from .worker_agents import AgentBinding, RegistryError, WorkerAgent, WorkerAgents
 
 MODES = ("plan", "ask", "auto")
 FULL = "full"  # local mode only, human sessions only, allow_full_access only
@@ -77,9 +79,10 @@ class _Live:
 
 class SessionManager:
     def __init__(self, engine, worker: Worker, adapters: dict[str, Callable[[], Adapter]], budget=None,
-                 local: Worker | None = None):
+                 local: Worker | None = None, runtime_agents: WorkerAgents | None = None):
         self.engine, self.worker, self.adapters, self.budget = engine, worker, adapters, budget
         self.local = local
+        self.runtime_agents = runtime_agents
         self.live: dict[str, _Live] = {}
         self.lock = threading.Lock()
 
@@ -91,6 +94,49 @@ class SessionManager:
 
     def _worker_of(self, ref) -> Worker:
         return self.local if ref is not None and ref.user == localmode.LOCAL_USER and self.local else self.worker
+
+    def _agent(self, spec, binding: AgentBinding, mode: str) -> WorkerAgent:
+        if self.runtime_agents is None:
+            raise SessionError("provider", "runtime agent registry is unavailable")
+        try:
+            worker = self.worker_for(spec)
+            local = spec.execution.mode == "local" and getattr(worker, "local", False)
+            agent = self.runtime_agents.authorize(binding, mode, local=local,
+                                                  local_models_only=spec.permissions.local_models_only)
+            route = self.runtime_agents.route_for(agent)
+            if route is not None and (not isinstance(worker, localmode.LocalWorker) or agent.local is None
+                                      or worker.model_routes.get(agent.local.command) != route):
+                raise RegistryError("local worker is missing the authorized model route")
+            return agent
+        except RegistryError as exc:
+            raise SessionError("provider", str(exc)) from None
+
+    def agent_available(self, spec, binding: AgentBinding) -> bool:
+        try:
+            self._agent(spec, binding, spec.execution.task_mode)
+        except SessionError:
+            return False
+        return True
+
+    def _adapter_for(self, spec, provider: str, model: str | None, mode: str,
+                     role: str | None) -> tuple[Callable[[], Adapter], tuple[str, ...]]:
+        bindings = spec.execution.agent_bindings
+        if role is not None:
+            bound = bindings.get(role)
+        else:
+            bound = next((item for item in bindings.values()
+                          if (item.agent, item.model) == (provider, model)), None)
+        if bound is not None:
+            if (bound.agent, bound.model) != (provider, model):
+                raise SessionError("provider", "provider and model must match the role binding")
+            agent = self._agent(spec, bound, mode)
+            return lambda: AcpAdapter.for_agent(agent), agent.models
+        if spec.permissions.local_models_only:
+            raise SessionError("provider", "this project requires a bound local-model agent")
+        if provider not in spec.permissions.providers or provider not in self.adapters:
+            raise SessionError("provider", "provider not allowed for this project")
+        allowed = tuple(p.model for p in spec.preferences.values() if p.provider == provider and p.model)
+        return self.adapters[provider], allowed
 
     # ------------------------------------------------------------ persistence
     def _record(self, sid, ev, s=None):
@@ -130,8 +176,6 @@ class SessionManager:
         local = getattr(worker, "local", False)
         if not spec.permissions.agent_execution:
             raise SessionError("disabled", "agent execution is disabled for this project")
-        if provider not in spec.permissions.providers or provider not in self.adapters:
-            raise SessionError("provider", "provider not allowed for this project")
         if mode == FULL:
             if not (pol.allow_full_access and local and driver == "human"):
                 raise SessionError("mode", "full access is not enabled for this project")
@@ -142,8 +186,10 @@ class SessionManager:
                 raise SessionError("contract", "task sessions need the task's contract")
             if contract.policy_hash != policy_hash(spec):
                 raise SessionError("contract", "execution policy changed since the contract was bound")
+            factory, allowed_models = self._adapter_for(spec, provider, model, mode, contract.role)
             base = contract.base_revision
         elif driver == "human" and contract is None:
+            factory, allowed_models = self._adapter_for(spec, provider, model, mode, None)
             try:
                 base = head(spec.root)
             except (GitError, OSError, ValueError):
@@ -179,11 +225,10 @@ class SessionManager:
                     raise SessionError("assets", str(exc)) from None
             start_tree = worker.start_tree(ref)
             self._update(sid, workspace=ref.model_dump(), start_tree=start_tree)
-            adapter = self.adapters[provider]()
+            adapter = factory()
             ctx = SessionContext(worker=worker, ref=ref, mode=mode, model=model, local=local,
                                  mode_ceiling=pol.mode_ceiling,
-                                 allowed_models=tuple(p.model for p in spec.preferences.values()
-                                                      if p.provider == provider and p.model),
+                                 allowed_models=allowed_models,
                                  deadline=time.monotonic() + pol.session_timeout,
                                  decide=lambda kind, details: self._decide(sid, kind, details))
             if contract is not None:

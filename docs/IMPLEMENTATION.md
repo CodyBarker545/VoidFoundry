@@ -31,6 +31,42 @@ Operator-approved real run on one synthetic repository (scratchpad, deleted afte
 
 **Verification.** New tests in `test_adapters.py` (empty chunks skipped; non-string chunks fail closed with a diagnosis; no content in the diagnosis). Backend suite: 409 passed, 15 skipped in 9 min 42 s. Managed repositories untouched.
 
+## December 16, 2026 · C17 local model routing
+
+`backend/worker_agents.json` accepts operator-owned `model_servers` records with a literal IPv4 or IPv6 loopback URL and a model allowlist. An ACP agent can bind a server and the endpoint variable its installed CLI recognizes. The local launcher delivers that URL through its existing registered-process environment allowlist, overriding any inherited value for the variable. The registry fingerprint includes the server record, so a changed endpoint or model list invalidates the attestation and project binding. The approved smoke uses the same route as runtime launch.
+
+`permissions.local_models_only` permits the mock planning provider and requires every enabled execution role to have a bound runtime agent. Task and interactive session startup require the registered local route and reject cloud ACP or native-provider fallback. The default policy has the same serialized form and approval hash as before. This policy governs VoidFoundry's routing. Trusted Windows agents retain operating-system network access, so installed-agent and server behavior still needs operator verification. No database migration or managed-project change was needed.
+
+The synthetic ACP process exercises the registered endpoint through the Windows job-object launcher. It covers the legacy ACP permission-mode acknowledgement that leaves the previously reported model in effect. An installed agent, real local model and isolated proxy route remain unverified. The isolated launcher stays closed for ACP while C4 is parked.
+
+**Verification.** The final combined C16 and C17 backend run passed 137 tests with `VF_MODEL_CALL_BUDGET=0`. It covered registry validation, literal loopback routing, cloud-fallback refusal, stale endpoint fingerprints, a synthetic project session and disabled-agent smoke against a fake HTTP server, adapter replays, native job-object launch, startup, and legacy approval-hash compatibility. The two HTTP fixture paths use in-memory allowances for fake model responses. No live model or real ACP agent was started. `git diff --check` passed.
+
+## December 16, 2026 · C16 runtime agent registry
+
+The backend loads `backend/worker_agents.json` at startup. The shipped entries preserve the native Claude Code and Codex adapters. New ACP agents default to disabled and require an operator attestation bound to the registry fingerprint. The Windows launcher requires the registered argv, checks the executable's SHA-256, rejects binaries in managed repositories or disposable workspaces, and gives registered processes an OS environment allowlist. ACP compares the reported version and model before sending a prompt.
+
+`execution.agent_bindings` lets an operator pin a runtime agent and model to a project role. The binding enters the policy hash for new approvals, and the default empty map preserves existing approval hashes. Task and session dispatch reject disabled, stale, or incompatible bindings. Main Chat keeps its existing provider settings. The bindings live in catalog JSON and require no database migration.
+
+The runbook and `backend.agent_smoke` command support a future operator-approved single-turn smoke in a fresh empty repository. Its approval flag and call budget are required. Installed-agent help, real tool and permission behavior, and a real ACP smoke remain unverified. Isolated command and egress metadata are validated at load time, and new isolated agents remain blocked while the worker launch and egress controls are parked.
+
+**Verification.** The final focused run passed 105 tests with `VF_MODEL_CALL_BUDGET=0`. It covered the C16 registry, task binding and local launch policy, a fake smoke, the ACP and native adapter transcripts, and the native Windows job-object launcher with a Python stand-in. All 13 frontend tests, the production build, Alembic's check against a disposable database, `git fsck --full --no-dangling`, and `git diff --check` passed. The startup diagnostic was skipped because it probes installed providers. No real agent or model was started.
+
+The broader zero-budget backend regression run passed 410 tests and skipped 15 opt-in worker escape checks. It excluded `test_execution.py` and `test_orchestration.py` because their legacy fake-provider fixtures set nonzero budgets. It began before the registered-process environment allowlist was added. The final focused run covered that change.
+
+## December 16, 2026 · C15 ACP adapter on `c15-acp`
+
+`backend/app/adapters/acp.py` implements ACP v1 over the shared worker JSONL transport. It creates and resumes sessions via the advertised `session/resume` or `session/load` capability. It sends text and capability-gated images and maps streamed text and thoughts, tool activity, edit diffs, plans, and reported token counts to existing events. Cancellation sends `session/cancel`, replies to pending approvals with the ACP cancellation outcome, and ends the process through the worker. Unknown messages retain a fixed category and omit provider strings and payloads. [ACP v1 session setup](https://agentclientprotocol.com/protocol/v1/session-setup), [ACP v1 prompt turns](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+
+The adapter uses operator-supplied argv, version, and mode IDs. It requires a reported mode within the ceiling before sending a prompt and fails on unsolicited mode changes. ACP approval requests go through `SessionContext.decide` and grants are one-time. The adapter declines pushes, unbound operations, and permissions outside the selected mode. Full access stays disabled because ACP cannot enforce push approval in a bypass mode. Client-side filesystem and terminal capabilities stay disabled. [`session/request_permission` and tool updates](https://agentclientprotocol.com/protocol/v1/tool-calls)
+
+The C16 registry and launcher allowlists still control activation. Agent-specific launch flags, sandbox and approval enforcement, real sessions, and optional worker operation require verification against a pinned agent before activation. The adapter checks a requested model against the agent's reported configuration, so model selection remains a launch or agent configuration concern. `sessions.py` and `events.py` needed no changes.
+
+**Verification.** `pytest backend/tests/test_acp.py backend/tests/test_adapters.py -q -p no:cacheprovider` passed all 79 tests with `VF_MODEL_CALL_BUDGET=0` and temp files under `VoidFoundryWorkspaces`. The fake ACP process replayed synthetic frames and covered both approval outcomes, push denial, invalid frames, mismatched permission IDs, cancellation, an image round trip, and enforcement of the mode ceiling. Git's object check passed and reported dangling objects. No real agent or model was started.
+
+All 13 frontend tests, the production build, and Alembic's schema check on a fresh disposable database passed. Vite reported ignored React Query `use client` directives. The startup diagnostic was skipped because it probes installed providers.
+
+Backend regression with the zero model-call budget enforced passed 386 tests and skipped 15 opt-in worker escape checks. The initial broader run was stopped after identifying nonzero budget overrides in legacy fake-provider fixtures. The completed run used `--ignore=backend/tests/test_execution.py --ignore=backend/tests/test_orchestration.py` to exclude those fixtures.
+
 ## December 15, 2026 · C2 task mode, C10 merge target, C25 assets (mock only, branch `c-local`)
 
 No model was called (`VF_MODEL_CALL_BUDGET=0`); synthetic repositories only. Uncommitted. No schema change (contracts are stored as JSON; older contracts default to Ask).

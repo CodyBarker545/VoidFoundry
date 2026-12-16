@@ -123,7 +123,7 @@ class ExecutionOutput(Strict):
 # Runtime fields added in Milestone C. At their defaults they are left out of the hash, so
 # approvals bound before they existed stay valid; any non-default value changes the hash.
 RUNTIME_DEFAULTS = dict(mode_ceiling="plan", max_turns=20, max_tool_calls=400, session_timeout=1800,
-                        mode="local", allow_full_access=False, task_mode="ask")
+                        mode="local", allow_full_access=False, task_mode="ask", agent_bindings={})
 
 
 def policy_hash(spec) -> str:
@@ -506,6 +506,9 @@ class Executor:
                 continue
             if task.role not in spec.execution.roles:
                 problems.append(f"{key}: role {task.role} is not enabled for execution")
+            binding = spec.execution.agent_bindings.get(task.role)
+            if binding is not None and (self.sessions is None or not self.sessions.agent_available(spec, binding)):
+                problems.append(f"{key}: the bound runtime agent is unavailable for this task")
             if not spec.execution.role_write.get(task.role):
                 problems.append(f"{key}: role {task.role} has no writable path classes")
             if not task.write_scope:
@@ -719,6 +722,9 @@ class Executor:
             self.wake.set()
 
     def provider_for(self, spec, role):
+        binding = spec.execution.agent_bindings.get(role)
+        if binding is not None:
+            return binding.agent, binding.model
         available = self.sessions.adapters if self.sessions is not None else self.app.state.providers
         allowed = [p for p in spec.permissions.providers if p in available]
         pref = spec.preferences.get(role)

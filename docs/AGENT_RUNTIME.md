@@ -226,28 +226,44 @@ Every agent runs the same way: in its own worktree and branch (local mode) or in
 
 ### Agent registry
 
-Agents are operator-owned entries in an agent registry (`backend/worker_agents.json`), never profile fields or model output:
+The backend loads the operator-owned `backend/worker_agents.json` at startup and fails closed on invalid entries. Specialist profiles and Main Chat use their own provider settings. The shipped Claude Code and Codex entries use the existing native adapter commands. Their registry switches control runtime availability.
 
 | Field | Meaning |
 |---|---|
 | `id`, `name` | Stable ID and display name |
 | `adapter` | `claude`, `codex` or `acp` |
-| `command` | Fixed command and arguments: the Windows executable in local mode, the pinned package inside the worker in isolated mode |
-| `models` | Allowed models; for local models the registered model server and model names |
+| `local` | ACP `command` as an argv array starting with an absolute Windows `.exe`, the exact reported `version`, and the executable's `sha256` |
+| `isolated` | Reserved ACP `command` under `/opt/vf/agents` and pinned `version` |
+| `models` | Model IDs allowed for the ACP entry. Select one in the project binding and configure the agent to report it. Native adapters keep their project model preferences. |
 | `sandbox` | Whether the agent has its own OS sandbox. In local mode, agents without one rely on permission prompts and their branch; projects can require isolated mode for them |
 | `features` | Capabilities the adapter verified (images, interrupt, plan mode, approvals, reasoning, todo list, sessions) so the UI shows only what works |
-| `egress` | Isolated mode: provider endpoints or local model server IDs it may reach |
-| `enabled` | Operator switch; new entries start disabled |
+| `mode_ids` | Agent-specific ACP IDs for Plan, Ask and Auto. Include only modes verified for the pinned installation. Plan is required for local smoke. |
+| `model_server` | Optional local-model binding with `server` and `endpoint_env`. The server and its allowed models become part of the verified registry fingerprint. |
+| `egress` | Isolated worker endpoint records in `host:port` format |
+| `enabled` and `verification` | New entries default to disabled. Local ACP enablement requires an operator attestation tied to the exact registry fingerprint. |
 
-Adding an agent: install it (on Windows for local mode, pinned in the worker for isolated mode), sign it in, add the registry entry disabled, run the adapter fixture tests, make one operator-approved smoke, then enable it. Removing it is disabling the entry and uninstalling it from the worker.
+1. Install the Windows agent outside managed projects and `VoidFoundryWorkspaces`. Review the installed CLI help for the ACP launch flags and permission settings. Record the version and SHA-256 of the executable (`Get-FileHash -Algorithm SHA256`). Add a disabled ACP entry with fixed argv, mode IDs and an allowlist of models. Start the installed agent in Plan mode for the smoke. Registered processes inherit an OS environment allowlist. Supply any required provider sign-in through the agent's normal local credential store.
+2. Run the adapter and registry fixture tests. Include sanitized replay cases for the pinned agent's launch, capabilities, approval denial, cancellation and malformed responses. Verify that each claimed mode enforces its required restrictions and that pushes require a request the platform can deny. The generic fixtures exercise the platform side of these decisions.
+3. With explicit operator approval for one model call, run the smoke in a separate shell. It uses an empty synthetic Git repository, sends one fixed Plan prompt, denies every permission request, checks the agent's reported version and model, and prints only the result and fingerprint. The following example assumes `example_agent` and `example_model` already exist in the disabled entry.
+
+   ```powershell
+   $env:VF_MODEL_CALL_BUDGET = '1'
+   .\.venv\Scripts\python.exe -m backend.agent_smoke example_agent example_model --approve-model-use
+   ```
+
+4. Record the printed fingerprint in `verification.fingerprint` and set `help_reviewed`, `fixtures_passed`, and `smoke_passed` to `true` inside `verification`. Set `enabled` to `true` and restart VoidFoundry. The launch configuration, modes, models, and declared features all contribute to the fingerprint. Changes to those fields require fresh verification. Before each launch the local worker checks the exact argv and hashes the native executable again.
+5. In an execution-enabled project's catalog entry, bind a role through `execution.agent_bindings.<role>` with `agent`, `model` and `fingerprint`. This binding takes precedence over the role's native provider preference for tasks. The approval policy hash includes the binding. An unavailable or stale binding blocks the task. Chat still uses the project's `permissions.providers` and `preferences`.
+
+Disable the registry entry and restart to withdraw it. The isolated worker and its egress proxy remain parked. Registry records can describe isolated commands and endpoints, while new ACP launches in isolated mode fail closed pending worker-side allowlisting and verification.
 
 ### Local models
 
-* **Model server.** Ollama, LM Studio, vLLM or any OpenAI-compatible server runs on the Windows host (where the GPU and its drivers are) or inside WSL2 with GPU support. It listens on loopback only.
-* **Reaching it.** In local mode agents use the loopback address directly. In isolated mode the worker never talks to the host directly: The platform egress proxy forwards requests for a registered local model server to its loopback address. Each server is an operator-registered endpoint with an ID, URL and allowed model names.
-* **Agents.** Agents that can point at a local OpenAI-compatible server run the same way as other agents, with the same permission modes, events and review gate.
-* **Privacy.** A session or task that uses only local models sends no project content to a cloud provider. Projects can be restricted to local-only agents in the catalog (`permissions.providers`), which is useful for sensitive or managed projects.
-* **Quality.** Local models are usually weaker over long agent loops. D's independent validation applies unchanged, and F reports cost and verified-task rate per agent and model before a local agent becomes a default for any task type.
+1. Add a `model_servers` record to `backend/worker_agents.json` with `id`, `base_url` and `models`. Use a literal `127.0.0.1` or `[::1]`, an explicit port, and the base path the installed server expects. URLs accept HTTP or HTTPS and omit credentials, query strings and fragments. The application loads the registry at startup without probing the server.
+2. In a disabled ACP entry, set `model_server.server` to the server ID and `model_server.endpoint_env` to the endpoint variable supported by the installed agent. For example, a test agent can use `FIXTURE_BASE_URL`. The verified local executable receives only that registry-controlled endpoint value in addition to its existing OS environment allowlist. Configure the installed agent for a model listed by both the agent and the server. Confirm from its installed help and observed behavior that it uses the endpoint and has cloud fallback disabled.
+3. Follow the approved smoke and enablement procedure above. The fingerprint includes the server URL and model allowlist. Changing the server record or endpoint binding requires fresh verification and an updated project binding. The same explicit call budget applies to local and remote models.
+4. Set `permissions.local_models_only` to `true` for a local-only project. Its chat and analysis provider list can contain `mock`, and each enabled execution role needs an `execution.agent_bindings` entry tied to an enabled ACP agent with a registered model server. Task and human session startup refuse native and cloud ACP fallbacks. Local model inference is available through runtime agents, while Main Chat continues to use the existing planning providers.
+
+The restriction controls what VoidFoundry selects and passes to the agent. Trusted Windows processes retain their normal network access, and the operator verifies the installed agent and server settings. Isolated model routing still needs the worker egress proxy to forward to the registered host endpoint. Isolated ACP launch stays closed while that infrastructure is parked.
 
 ## 13. Assets: in and out of the worker
 
