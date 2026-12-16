@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HttpError, jsonCall } from "./http";
+import { Regressions, type Regression } from "../validation/Regressions";
 
-export type ValidationRun = { id: string; attempt: number; passed: boolean; revision: string; base_revision: string;
+export type ValidationRun = { id: string; attempt: number; passed: boolean; revision: string; base_revision: string; regression?: Regression | null;
   seconds: number; checks: { name: string; kind: string; exit_code: number | null; total: number | null;
     timed_out: boolean; missing: boolean; evidence: string | null }[];
   failures: { check: string; cls: string; detail: string; test: string | null; route: string }[]; created_at: string };
@@ -77,7 +78,9 @@ export function useIntegration(base: string, id: string, pollMs = POLL_MS, maxPo
   return { data, error, capped, setData, refresh };
 }
 
-export function IntegrationDetail({ base, id, pollMs, maxPolls }: { base: string; id: string; pollMs?: number; maxPolls?: number }) {
+export function IntegrationDetail({ base, id, pollMs, maxPolls, onUpdate }: {
+  base: string; id: string; pollMs?: number; maxPolls?: number; onUpdate?: (entry: Integration) => void;
+}) {
   const { data: i, error, capped, setData, refresh } = useIntegration(base, id, pollMs, maxPolls);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
@@ -91,6 +94,7 @@ export function IntegrationDetail({ base, id, pollMs, maxPolls }: { base: string
       const out = await jsonCall<{ reverted: boolean; commit: string | null; integration: Integration }>(
         `${base}/integrations/${encodeURIComponent(i.id)}/revert`, revertMessages, "POST");
       setData(out.integration);
+      onUpdate?.(out.integration);
       setResult(`Reverted as commit ${short(out.commit)}.`);
     } catch (e) {
       setFailure(e instanceof HttpError ? { code: e.code, message: e.message } : { code: "", message: "Revert failed." });
@@ -101,19 +105,20 @@ export function IntegrationDetail({ base, id, pollMs, maxPolls }: { base: string
   return <section className="integration" aria-label={`Integration ${i.id}`}>
     <p><b>{i.kind === "merge" ? "Merge" : "Integration branch"}</b> into <code>{i.target}</code> · merge commit <code>{short(i.merge_commit)}</code>
       {" "}(target before <code>{short(i.target_before)}</code>)</p>
-    <p>State: <span className={"state " + i.state}>{integrationStatus(i)}</span>{i.reason ? ` · ${i.reason}` : ""}</p>
+    <p role="status">State: <span className={"state " + i.state}>{integrationStatus(i)}</span>{i.reason ? ` · ${i.reason}` : ""}</p>
     {i.state === "merged" && i.validation.required && !i.validation.runs.length && !capped && <small>Post-merge validation is running.</small>}
     {capped && <p role="status">Validation is still running; this view stopped refreshing automatically.
       {" "}<button className="ghost" onClick={refresh}>Refresh</button></p>}
     {(i.revert_commit || i.reverted_at) && <p>Reverted{i.reverted_by ? ` by ${i.reverted_by}` : ""}
       {i.revert_commit ? <> as <code>{short(i.revert_commit)}</code></> : null}
       {i.reverted_at ? <> at <time dateTime={i.reverted_at}>{i.reverted_at}</time></> : null}.</p>}
-    {i.revert_reason && <p className="error">Last revert refused: {revertMessages[i.revert_reason] ?? i.revert_reason.replaceAll("_", " ")}</p>}
+    {i.revert_reason && !failure && <p className="error" role="alert">Last revert refused: {revertMessages[i.revert_reason] ?? i.revert_reason.replaceAll("_", " ")}</p>}
     {i.members.length > 0 && <><h5>Members</h5><ul aria-label="Integration members">{i.members.map(m =>
       <li key={m.session_id + m.revision}><code>{m.branch}</code> · revision <code>{short(m.revision)}</code>
         {m.patch_sha256 ? <> · patch <code>{short(m.patch_sha256)}</code></> : null}</li>)}</ul></>}
     {i.validation.runs.length > 0 && <><h5>Validation runs</h5><ul aria-label="Integration validation runs">{i.validation.runs.map(r =>
       <li key={r.id}>Attempt {r.attempt} · {r.passed ? "passed" : `failed · ${r.failures.length} failure(s)`} · <code>{short(r.revision)}</code> · {r.seconds}s
+        {r.regression && <Regressions regression={r.regression} />}
         {r.failures.length > 0 && <ul>{r.failures.map((f, n) => <li key={n}>{f.cls} · {f.detail.replaceAll("_", " ")} · check <code>{f.check}</code>{f.test ? <> · <code>{f.test}</code></> : null}</li>)}</ul>}
         {r.checks.length > 0 && <ul>{r.checks.map(c => <li key={c.name}><b>{c.name}</b> · {c.kind} · {c.missing ? "missing" : c.timed_out ? "timed out" : `exit ${c.exit_code ?? "unknown"}`}</li>)}</ul>}
       </li>)}</ul></>}
@@ -160,12 +165,13 @@ export function IntegrationsList({ base, sessionId, runId, compact = false }: {
     {items.length ? <ul className="exec-list">{items.map(i => <li key={i.id}>
       <div className="exec-bar">
         <span>{i.kind}</span> into <code>{i.target}</code> · <code>{short(i.merge_commit)}</code>
-        <span className={"state " + i.state}>{integrationStatus(i)}</span>
+        <span className={"state " + i.state} role="status" aria-label={`Integration ${i.id} status`}>{integrationStatus(i)}</span>
         {i.revert_commit && <small>reverted as <code>{short(i.revert_commit)}</code></small>}
         <button className="ghost" aria-expanded={open === i.id} onClick={() => setOpen(open === i.id ? "" : i.id)}>
           {open === i.id ? "Hide" : "View"} {i.id}</button>
       </div>
-      {open === i.id && <IntegrationDetail base={base} id={i.id} />}
+      {open === i.id && <IntegrationDetail base={base} id={i.id}
+        onUpdate={entry => setItems(current => current?.map(item => item.id === entry.id ? entry : item) ?? null)} />}
     </li>)}</ul> : <p>No integrations yet.</p>}
   </section>;
 }

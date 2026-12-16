@@ -44,6 +44,8 @@ Merging into a real project's branch is always a human click; it is available fo
 ## Frontend deliverables
 Validation page; findings and correction history on Changes; change approval with diff, evidence and residual risks.
 
+Progress (December 16, 2026, Sprint 1): Settings displays the effective cross-provider policy. Validation has requirements and baseline views, with confirmed decisions for proposals and task regressions. The Tasks run view queues a selective re-run and links to the new attempts. Tasks shows a side-by-side candidate preview. The full retry preview, regression acceptance notes, per-change cross-provider trigger, and candidate recommendation and selection await backend contract support. Integration list status refresh and accessible status announcements are mock-tested.
+
 Progress (December 16, 2026): the read-only Validation page and per-change validation status with a run link on Changes are implemented (mock-tested). Change approval UI is covered separately.
 
 Progress (December 16, 2026): escalation resolution (accept and hold, discard, resume with note) in the Validation page, run view and workbench review panel, and integration history with a human-confirmed revert (Validation Integrations tab, Changes, merge result link) are implemented against the backend contract and mock-tested; not yet run against the merged backend.

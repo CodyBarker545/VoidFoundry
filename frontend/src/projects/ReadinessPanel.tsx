@@ -83,7 +83,7 @@ export function ReadinessPanel({ project }: {
     {activation.isError && <p role="alert">{activation.error.message}</p>}
     {activation.isSuccess && <p role="status">Level 1 activation recorded.</p>}
     {readiness && <>
-      <p><strong>{stateLabels[readiness.state]}</strong>{readiness.level > 0 && ` · Level ${readiness.level} recorded`}</p>
+      <p role="status" aria-label="Readiness status"><strong>{stateLabels[readiness.state]}</strong>{readiness.level > 0 && ` · Level ${readiness.level} recorded`}</p>
       <ul aria-label="Readiness checklist">
         {readiness.items.map(item => {
           const { label, Icon } = itemStatuses[item.status];

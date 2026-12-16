@@ -363,3 +363,17 @@ test("session diff links the merge result to its integration", async () => {
   fireEvent.click(await panel.findByRole("button", { name: "View integration int1" }));
   await panel.findByText(/State:/);
 });
+
+test.each([
+  ["integration_record_failed", "The target ref advanced.", "Operator action needed."],
+  ["cross_provider_review_required", "Protected migration files changed.", "Protected migration files changed."],
+] as const)("renders the session merge refusal %s", async (code, detail, message) => {
+  fake([], false, { ended: true, approval: { ...binding, state: "approved", approved: true },
+    merge: () => Response.json({ detail: { code, detail } }, { status: 409 }) });
+  const panel = await openSessionDiff();
+  await panel.findByText("Approval: Approved");
+  fireEvent.click(panel.getByRole("button", { name: "Merge" }));
+  expect((await panel.findByRole("alert")).textContent).toContain(message);
+  expect(panel.getByRole("alert").textContent).toContain(detail);
+  expect(panel.queryByRole("button", { name: /view integration/i })).toBeNull();
+});

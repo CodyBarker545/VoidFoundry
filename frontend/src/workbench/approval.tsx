@@ -14,8 +14,10 @@ function parseConflict(body: unknown) {
 }
 export function conflictMessage(body: unknown): string {
   const { code, detail, fallback } = parseConflict(body);
+  if (code === "cross_provider_review_required")
+    return typeof detail === "string" && detail ? detail : "A passing cross-provider review of this commit is required.";
   const suffix = detail == null ? "" : typeof detail === "string" ? detail : JSON.stringify(detail);
-  return (messages[code] || fallback) + ((code === "approval_stale" || code === "integration_record_failed") && suffix ? " " + suffix : "");
+  return (messages[code] || (typeof detail === "string" ? detail : fallback)) + ((code === "approval_stale" || code === "integration_record_failed") && suffix ? " " + suffix : "");
 }
 export class ApprovalError extends Error {
   constructor(readonly status: number, readonly code: string, body: unknown) {

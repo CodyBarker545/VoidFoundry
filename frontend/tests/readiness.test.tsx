@@ -71,6 +71,7 @@ test("reads readiness on open, then records only after confirmation and refreshe
   markActive();
   fireEvent.click(screen.getByRole("button", { name: "Refresh readiness" }));
   expect(await screen.findByText("Active")).toBeTruthy();
+  expect(screen.getByRole("status", { name: "Readiness status" }).textContent).toContain("Active");
   expect(writes).toHaveLength(1);
 });
 

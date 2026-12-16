@@ -28,7 +28,7 @@ export function ChangeValidation({ projectId, runId, executionId }: {
   return <div>
     <div className="exec-bar">
       <b>Validation</b>
-      <span>{runId && run.isLoading ? "Loading validation…" : validationStatus(entry?.validation)}</span>
+      <span role="status" aria-label="Change validation status">{runId && run.isLoading ? "Loading validation…" : validationStatus(entry?.validation)}</span>
       {runId && <button className="ghost" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? "Hide" : "View"} run {runId}
       </button>}
