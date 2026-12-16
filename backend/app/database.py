@@ -371,6 +371,7 @@ class Integration(Base):
     members = col(JSON, nullable=False)                 # per branch: session, branch, revision, patch, approval
     state = col(String, nullable=False)
     reason = col(String)                                # fixed code for the last failure
+    revert_reason = col(String)                         # outcome of the last refused revert (k570); never overwrites reason of validation_failed
     revert_commit = col(String)
     reverted_by = col(String)                           # the operator, or "platform" (revert_on_failure)
     reverted_at = col(DateTime)

@@ -100,6 +100,7 @@ class IntegrationOut(Out):
     kind: Literal["merge", "integrate"]
     state: State
     reason: str | None
+    revert_reason: str | None     # why the last revert attempt was refused (state may stay validation_failed)
     session_id: str | None
     run_id: str | None
     target: str
@@ -133,7 +134,7 @@ def view(s, row: db.Integration, spec=None) -> IntegrationOut:
     runs = s.scalars(select(db.ValidationRun).filter_by(integration_id=row.id)
                      .order_by(db.ValidationRun.attempt)).all()
     return IntegrationOut(
-        id=row.id, kind=row.kind, state=row.state, reason=row.reason, session_id=row.session_id, run_id=row.run_id,
+        id=row.id, kind=row.kind, state=row.state, reason=row.reason, revert_reason=row.revert_reason, session_id=row.session_id, run_id=row.run_id,
         target=row.target, target_before=row.target_before, merge_commit=row.merge_commit,
         patch_sha256=row.patch_sha256, approval_id=row.approval_id,
         members=[Member(**{k: m.get(k) for k in Member.model_fields}) for m in row.members],
@@ -278,11 +279,17 @@ class Integrations:
             except GitError as exc:
                 reason = "dirty_target" if "uncommitted" in str(exc) else "git"
                 result = dict(reverted=False, commit=None, conflicts=[], reason=reason)
+            except ValueError:
+                result = dict(reverted=False, commit=None, conflicts=[], reason="git")
             if result["reverted"]:
-                self._set(iid, REVERTIBLE, state="reverted", reason=None, revert_commit=result["commit"],
-                          reverted_by=by, reverted_at=db.now())
+                self._set(iid, REVERTIBLE, state="reverted", reason=None, revert_reason=None,
+                          revert_commit=result["commit"], reverted_by=by, reverted_at=db.now())
             else:
-                self._set(iid, REVERTIBLE, state="revert_failed", reason=result["reason"])
+                # A failed revert keeps a validation outcome: validation_failed stays (reason
+                # checks_failed or validation_error) and the refusal goes to revert_reason only.
+                self._set(iid, ("merged", "validated", "revert_failed"), state="revert_failed",
+                          reason=result["reason"], revert_reason=result["reason"])
+                self._set(iid, ("validation_failed",), revert_reason=result["reason"])
             self._event(sid, code="integration_reverted" if result["reverted"] else "integration_revert_refused",
                         reason=result["reason"], by=by, conflicts=result["conflicts"][:100])
         if not result["reverted"]:

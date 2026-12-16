@@ -321,3 +321,193 @@ def test_escalation_route_is_guarded_and_strict(escalated, review_rig):
         esc = s.get(db.Escalation, r["esc"]["id"])
         assert esc.resolution is None and esc.resolved_by is None
     assert lm.branch_tip(review_rig.root, r["out"]["branch"]) is not None
+
+
+# ---------------------------------------------------------------- round 2 fixes
+
+def merged(kept, review_rig, guard=False, before=None):
+    r = kept()
+    if guard:
+        move_target_with_guard(review_rig)
+    if before:
+        before()  # after the task's own validation ran
+    approve(r)
+    result = merge(r).json()
+    return r, result, settled(r, result["integration_id"])
+
+
+def integration(r, iid):
+    return r["client"].get(f"/api/projects/{r['pid']}/integrations/{iid}").json()
+
+
+def fail_read_tree_then_refuse_swap_back(monkeypatch):
+    original_git, original_update, calls = lm.git, lm._update_refs, []
+
+    def fake_git(args, **kw):
+        if args and args[0] == "read-tree":
+            raise GitError("read-tree failed")
+        return original_git(args, **kw)
+
+    def update(root, commands):
+        calls.append(commands)
+        return original_update(root, commands) if len(calls) == 1 else False
+
+    monkeypatch.setattr(lm, "git", fake_git)
+    monkeypatch.setattr(lm, "_update_refs", update)
+
+
+@pytest.mark.parametrize("case", ["moved", "dirty_target", "target_checked_out", "not_restored"])
+def test_revert_refusals_are_recorded_and_the_target_is_unchanged(case, kept, review_rig, monkeypatch):
+    r, result, body = merged(kept, review_rig)
+    root = review_rig.root
+    before = lm.branch_tip(root, target(root))
+    if case == "moved":  # compare-and-swap refused: the target moved while the revert was built
+        monkeypatch.setattr(lm, "_update_refs", lambda *a, **k: False)
+    elif case == "dirty_target":
+        (root / "src" / "calc.py").write_text(ADDED + "# uncommitted\n")
+    elif case == "target_checked_out":
+        monkeypatch.setattr(lm, "checked_out", lambda *a, **k: {target(root): lm.WORKTREES / "session"})
+    else:
+        fail_read_tree_then_refuse_swap_back(monkeypatch)
+    out = revert(r, result["integration_id"])
+    assert out.status_code == 409 and out.json()["detail"]["code"] == case
+    after = integration(r, result["integration_id"])
+    assert after["state"] == "revert_failed" and after["reason"] == case == after["revert_reason"]
+    assert after["can_revert"] is True and after["revert_commit"] is None
+    if case != "not_restored":  # not_restored is the one case where the ref did move
+        assert lm.branch_tip(root, target(root)) == before == result["commit"]
+    assert "_merge" not in git(["worktree", "list", "--porcelain"], cwd=root)
+
+
+def test_failed_revert_keeps_the_validation_outcome(kept, review_rig, monkeypatch):
+    r, result, body = merged(kept, review_rig, guard=True)
+    assert body["state"] == "validation_failed" and body["reason"] == "checks_failed"
+    with monkeypatch.context() as m:
+        m.setattr(lm, "_update_refs", lambda *a, **k: False)
+        out = revert(r, result["integration_id"])
+    assert out.status_code == 409 and out.json()["detail"]["code"] == "moved"
+    after = integration(r, result["integration_id"])
+    assert after["state"] == "validation_failed" and after["reason"] == "checks_failed"
+    assert after["revert_reason"] == "moved" and after["can_revert"] is True
+    assert after["validation"]["runs"][0]["passed"] is False
+    done = revert(r, result["integration_id"])  # the retry works and clears the refusal
+    assert done.status_code == 200 and done.json()["integration"]["state"] == "reverted"
+    assert done.json()["integration"]["revert_reason"] is None
+
+
+def test_revert_on_failure_that_cannot_revert_stays_validation_failed(kept, review_rig, monkeypatch):
+    r = kept()
+    active = r["client"].app.state.active
+    spec = active[r["pid"]]
+    active[r["pid"]] = spec.model_copy(update=dict(validation=spec.validation.model_copy(
+        update=dict(revert_on_failure=True))))
+    move_target_with_guard(review_rig)
+    approve(r)
+    monkeypatch.setattr(lm, "revert", lambda *a, **k: (_ for _ in ()).throw(lm.Moved("target_revision")))
+    result = merge(r).json()
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        body = integration(r, result["integration_id"])
+        if body["revert_reason"]:
+            break
+        time.sleep(0.25)
+    assert body["state"] == "validation_failed" and body["reason"] == "checks_failed"
+    assert body["revert_reason"] == "moved"
+
+
+def test_a_value_error_from_revert_is_a_409_not_a_500(kept, review_rig, monkeypatch):
+    r, result, body = merged(kept, review_rig)
+
+    def bad(*a, **k):
+        raise ValueError("invalid revision")
+
+    monkeypatch.setattr(lm, "revert", bad)
+    out = revert(r, result["integration_id"])
+    assert out.status_code == 409 and out.json()["detail"]["code"] == "git"
+    assert integration(r, result["integration_id"])["revert_reason"] == "git"
+
+
+@pytest.mark.parametrize("error", [GitError("checkout missing"), OSError("gone"), ValueError("bad revision")])
+def test_post_validation_environment_errors_are_never_a_pass(error, kept, review_rig, monkeypatch):
+    def broken(*a, **k):
+        raise error
+
+    r, result, body = merged(kept, review_rig,
+                             before=lambda: monkeypatch.setattr("backend.app.validation.validate", broken))
+    assert body["state"] == "validation_failed" and body["reason"] == "validation_error"
+    assert body["validation"]["runs"] == [] and body["can_revert"] is True
+    assert lm.branch_tip(review_rig.root, target(review_rig.root)) == result["commit"]
+
+
+def test_a_failed_record_is_a_distinct_error_with_the_merge_commit(kept, review_rig, monkeypatch, caplog):
+    def boom(*a, **k):
+        raise RuntimeError("database is locked")
+
+    r = kept()
+    approve(r)
+    monkeypatch.setattr("backend.app.integration.record", boom)
+    out = merge(r)
+    root = review_rig.root
+    tip = lm.branch_tip(root, target(root))
+    assert out.status_code == 409 and out.json()["detail"]["code"] == "integration_record_failed"
+    assert tip in out.json()["detail"]["detail"]  # the commit that was written, for the operator
+    assert any(tip in rec.getMessage() and rec.levelname == "ERROR" for rec in caplog.records)
+    assert "database is locked" not in out.text
+    assert r["client"].get(f"/api/projects/{r['pid']}/integrations").json()["integrations"] == []
+    assert r["client"].get(f"{r['base']}/review").status_code == 200  # the branch is kept, not discarded
+
+
+def test_a_failed_record_of_an_integration_branch_is_a_distinct_error(kept, review_rig, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("database is locked")
+
+    r = kept()
+    approve(r)
+    monkeypatch.setattr("backend.app.integration.record", boom)
+    url = f"/api/projects/{r['pid']}/runs/{r['run_id']}/integrate"
+    out = r["client"].post(url, json={})
+    assert out.status_code == 409 and out.json()["detail"]["code"] == "integration_record_failed"
+
+
+# ---------------------------------------------------------------- local.revert and drop_branch refusals
+
+def test_revert_refuses_a_plain_commit_and_a_merge_not_on_the_target(repo):
+    merge_commit = lm.merge(repo, "feature", "main")["commit"]
+    base = git(["rev-parse", f"{merge_commit}^1"], cwd=repo).strip()
+    lm.lgit(["branch", "other", base], cwd=repo)
+    plain = lm.revert(repo, "main", base)
+    assert plain["reverted"] is False and plain["reason"] == "not_a_merge"
+    elsewhere = lm.revert(repo, "other", merge_commit)
+    assert elsewhere["reverted"] is False and elsewhere["reason"] == "not_on_target"
+    assert lm.branch_tip(repo, "main") == merge_commit and lm.branch_tip(repo, "other") == base
+    assert not git(["status", "--porcelain"], cwd=repo).strip()
+
+
+def test_revert_refuses_when_the_target_moves_during_the_swap(repo, monkeypatch):
+    merge_commit = lm.merge(repo, "feature", "main")["commit"]
+    monkeypatch.setattr(lm, "_update_refs", lambda *a, **k: False)
+    with pytest.raises(lm.Moved):
+        lm.revert(repo, "main", merge_commit)
+    monkeypatch.undo()
+    assert lm.branch_tip(repo, "main") == merge_commit and not git(["status", "--porcelain"], cwd=repo).strip()
+
+
+def test_revert_not_restored_when_the_checkout_cannot_follow(repo, monkeypatch):
+    merge_commit = lm.merge(repo, "feature", "main")["commit"]
+    fail_read_tree_then_refuse_swap_back(monkeypatch)
+    with pytest.raises(lm.NotRestored):
+        lm.revert(repo, "main", merge_commit)
+
+
+def test_drop_branch_is_a_compare_and_swap(repo):
+    old = head(repo)
+    lm.lgit(["branch", "vf/run-1", old], cwd=repo)
+    (repo / "c.txt").write_text("c\n")
+    git(["add", "-A"], cwd=repo)
+    lm.lgit(["commit", "-q", "--no-verify", "-m", "main moves"], cwd=repo)
+    new = head(repo)
+    lm.lgit(["branch", "-f", "vf/run-1", new], cwd=repo)  # the branch tip moved after the integration
+    assert lm.drop_branch(repo, "vf/run-1", old) is False
+    assert lm.branch_tip(repo, "vf/run-1") == new
+    assert lm.drop_branch(repo, "vf/run-1", new) is True
+    assert lm.branch_tip(repo, "vf/run-1") is None

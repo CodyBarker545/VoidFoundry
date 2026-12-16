@@ -27,6 +27,7 @@ and the profile version. For projects with a `validation` section, merge and int
 current approval, re-checked here at merge time.
 """
 import json
+import logging
 import threading
 import time
 import uuid
@@ -63,6 +64,9 @@ LIVE_STATES = ("starting", "active")
 # What a change approval binds. Integration checks the approval's own target and its tip too.
 APPROVAL_BINDING = ("branch", "revision", "patch_sha256", "base_revision", "target", "target_revision",
                     "policy_hash", "profile_version")
+
+
+log = logging.getLogger(__name__)
 
 
 class SessionError(Exception):
@@ -755,9 +759,9 @@ class SessionManager:
                               patch_sha256=pins.get("patch_sha256") or localmode.revision_patch(
                                   root, row.base_revision, result["revision"]),
                               approval_id=pins.get("approval_id"))
-                result["integration_id"] = integration.record(
-                    self.engine, project_id=project_id, kind="merge", session_id=sid, target=target,
-                    target_before=result["target_before"], merge_commit=result["commit"], members=[member])
+                self._record_integration(sid, result, project_id=project_id, kind="merge",
+                                         session_id=sid, target=target, target_before=result["target_before"],
+                                         merge_commit=result["commit"], members=[member])
             if result["merged"]:
                 if pins and localmode.branch_tip(root, ref.branch) != pins["revision"]:
                     # The branch moved after the approved commit: keep it (its new commits were not
@@ -767,6 +771,24 @@ class SessionManager:
                 self.local.discard(ref)  # cleanup on merge: worktree and (merged) branch
                 self._update(sid, outcome="merged")
             return result
+
+    def _record_integration(self, sid, result: dict, **fields) -> None:
+        """Write the integration row for a merge or integration branch that already moved a ref.
+        The commit exists before the row does, so a failed write must not look like a failed merge:
+        it is logged and recorded as a session warning with the commit, and raised as
+        SessionError("integration_record_failed") whose detail names the commit and target."""
+        try:
+            result["integration_id"] = integration.record(self.engine, **fields)
+        except Exception as exc:  # any storage failure: the git change cannot be undone here
+            commit, target = fields["merge_commit"], fields["target"]
+            log.error("integration record failed after a commit was written: target=%s commit=%s (%s)",
+                      target, commit, type(exc).__name__)
+            if sid:
+                self._record(sid, event("session.warning", code="integration_record_failed",
+                                        target=target, merge_commit=commit))
+            raise SessionError("integration_record_failed",
+                               f"the change was written to {target} as {commit} but its integration record "
+                               "could not be saved; it has no post-merge validation or revert button") from None
 
     def discard_branch(self, sid: str, project_id: str) -> None:
         _, ref = self.kept(sid, project_id)
@@ -803,9 +825,9 @@ class SessionManager:
                     member["patch_sha256"] = member["patch_sha256"] or localmode.revision_patch(
                         root, member.pop("base_revision"), rev)
                     member.pop("base_revision", None)
-                result["integration_id"] = integration.record(
-                    self.engine, project_id=project_id, kind="integrate", run_id=run_id, target=name,
-                    target_before=base, merge_commit=result["commit"], members=members)
+                self._record_integration(sids[0] if sids else None, result, project_id=project_id,
+                                         kind="integrate", run_id=run_id, target=name, target_before=base,
+                                         merge_commit=result["commit"], members=members)
             return result
 
     # ------------------------------------------------------------ restart
