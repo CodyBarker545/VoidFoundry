@@ -20,7 +20,7 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 | `[ ]` | Settings |
 | `[ ]` | Provider management, including Codex real streaming verification |
 | `[ ]` | Resource monitoring (disk use of workspaces, running processes) |
-| `[ ]` | Token usage analytics per call, task, project, provider and role |
+| `[ ]` | Token usage analytics per call, task, project, provider and role 2026-12-16: first frontend slice only (sessions per project, provider and model from the existing listing, mock-tested); per call, task and role analytics and the backend `analytics.py` remain open. |
 | `[ ]` | Agent performance evaluation |
 | `[ ]` | Workflow performance evaluation |
 | `[ ]` | Single-agent versus multi-agent benchmarking, starting from D's single-agent baseline; decides whether B.5's deferred team features return |

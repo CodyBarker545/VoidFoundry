@@ -2,6 +2,12 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 · Analytics page, first slice (frontend)
+
+New Analytics page (`frontend/src/Analytics.tsx`, aggregation in `frontend/src/analytics/aggregate.ts`) reads `GET /api/projects/{pid}/sessions` and aggregates client-side: totals, per-provider and per-provider-and-model breakdowns of sessions, turns, tokens and CLI cost, and a session table sortable by date, provider and tokens. The listing carries `turns` and normalized `telemetry` but no `tool_calls` or `denials`, so those columns read "unavailable" (they are used if a later backend adds them). Tokens are input plus output and are unavailable unless both are reported. Metrics a provider does not report show "unavailable", never 0; partial totals say how many sessions reported. The Analytics nav item is enabled with an active project. Text-only rendering, read-only GETs with the X-Void-Foundry header. Task and run usage is not included in this slice.
+
+**Verification (mock).** `npx vitest run tests/analytics.test.tsx` passed 5 tests; `npm test --prefix frontend` passed 66 tests in 8 files; `npm run build --prefix frontend` passed. No live backend or browser walkthrough.
+
 ## December 16, 2026 · Validation page and validation on Changes (frontend)
 
 New Validation page (`frontend/src/Validation.tsx`) lists a project's runs newest first and loads each run's validation lazily on expand, through a shared query helper that caps concurrent run reads at three. It shows attempts with checks, failure classification, correction rounds, and escalation with or without a resolution, plus loading, empty and error states with retry. `ValidationPanel` moved to `frontend/src/validation/` and RunPanel still uses it. The Validation nav item is enabled with an active project. Each change on the Changes page shows passed, failed, escalated or not validated, joined by execution id, and a button opening its run. Missing data reads "not validated", never an error. Read-only GETs with the X-Void-Foundry header; text-only rendering.
