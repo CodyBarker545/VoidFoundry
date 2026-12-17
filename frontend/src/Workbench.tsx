@@ -1,6 +1,7 @@
 import { EscalationPanel } from "./escalation/EscalationPanel";
 import { IntegrationLink } from "./integrations/Integrations";
 import { ApprovalError, ChangeApproval, type MergeResult, OPERATOR_PREFIX, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
+import { ContextMeter } from "./workbench/ContextMeter";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import "./workbench.css";
@@ -15,7 +16,7 @@ type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
 type Model = { id: string | null; modes: string[] };
 type Provider = { id: string; name: string; efforts: string[]; models: Model[] };
 type Directory = { sessions: AgentSession[]; providers: Provider[]; enabled: boolean };
-type Entry = { sequence: number; kind: string; data: Record<string, unknown> };
+type Entry = { sequence: number; kind: string; data: Record<string, unknown>; at?: string };
 type Decision = "allow" | "allow_session" | "deny";
 type TextItem = { kind: "message" | "reasoning"; key: number; text: string };
 type ToolItem = { kind: "tool"; key: number; label: string; summary: string; status: string; output: string; exit?: number };
@@ -535,6 +536,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           <h3>{selected.provider}{selected.model ? " · " + selected.model : ""}</h3>
           <p className="wb-meta">{MODE_NAMES[selected.mode]} · {selected.effort ? selected.effort + " effort · " : ""}
             {selected.outcome || selected.state} · {selected.turns} turns {selected.branch && " · " + selected.branch}</p>
+          <ContextMeter events={entries} />
           <div className="wb-actions">
             {selected.state === "active" && <>
               <button disabled={!selected.interruptible || pending.has("interrupt:" + id)} onClick={() =>
