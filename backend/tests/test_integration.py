@@ -511,3 +511,24 @@ def test_drop_branch_is_a_compare_and_swap(repo):
     assert lm.branch_tip(repo, "vf/run-1") == new
     assert lm.drop_branch(repo, "vf/run-1", new) is True
     assert lm.branch_tip(repo, "vf/run-1") is None
+
+
+@pytest.mark.parametrize("error", [PermissionError(32, "in use"), GitError("worktree busy")])
+def test_a_failed_worktree_cleanup_after_a_merge_is_a_warning_not_an_error(error, kept, review_rig, monkeypatch):
+    r = kept()
+    approve(r)
+
+    def busy(self, ref):
+        raise error
+
+    monkeypatch.setattr(lm.LocalWorker, "discard", busy)
+    out = merge(r)
+    assert out.status_code == 200, out.text
+    result = out.json()
+    assert result["merged"] and result["integration_id"]
+    with Session(review_rig.engine) as s:
+        assert s.get(db.AgentSession, r["sid"]).outcome == "merged"
+        codes = [e.data for e in s.scalars(select(db.SessionEvent).where(
+            db.SessionEvent.session_id == r["sid"], db.SessionEvent.kind == "session.warning"))]
+    [cleanup] = [d for d in codes if d.get("code") == "worktree_cleanup_failed"]
+    assert cleanup["path"] and type(error).__name__ in cleanup["error"]

@@ -815,7 +815,14 @@ class SessionManager:
                     # merged and the approval is now stale) instead of deleting unreviewed work.
                     self._record(sid, event("session.warning", code="branch_moved_after_approval"))
                     return result
-                self.local.discard(ref)  # cleanup on merge: worktree and (merged) branch
+                try:
+                    self.local.discard(ref)  # cleanup on merge: worktree and (merged) branch
+                except (OSError, GitError) as exc:
+                    # The merge is done and recorded; a worktree another process still holds is
+                    # only left behind, so it is a warning, never a failed merge.
+                    log.warning("worktree cleanup failed after a merge: session=%s (%s)", sid, type(exc).__name__)
+                    self._record(sid, event("session.warning", code="worktree_cleanup_failed", path=str(ref.path),
+                                            error=f"{type(exc).__name__}: {exc}"))
                 self._update(sid, outcome="merged")
             return result
 

@@ -348,7 +348,7 @@ class LocalWorker:
     def discard(self, ref):
         """Delete the worktree and the session branch."""
         root, path = self._root(ref), Path(ref.path)
-        if not path.resolve().is_relative_to(WORKTREES.resolve()):
+        if not _contained(path.resolve(), WORKTREES.resolve()):
             raise PermissionError("not a session worktree")
         with self.lock:
             # Junctions (asset links, or any an agent made) are unlinked first, so nothing below

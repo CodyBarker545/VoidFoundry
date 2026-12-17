@@ -873,3 +873,25 @@ def test_containment_helper_strips_long_path_prefix_and_refuses_outside(tmp_path
     assert lm._contained(Path("\\\\?\\D:\\w\\worktrees\\p\\s"), root)
     assert lm._contained(Path("\\\\?\\UNC\\srv\\share\\a"), Path("\\\\srv\\share"))
     assert not lm._contained(Path("D:/w/other/p/s"), root)
+
+
+def _prefix_all_paths(monkeypatch):
+    real = Path.resolve
+
+    def resolve(self, strict=False):
+        return Path("\\\\?\\" + str(real(self, strict=strict)))
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the long-path prefix is a Windows form")
+def test_discard_survives_long_path_prefix_and_refuses_paths_outside(lo, monkeypatch):
+    lm.WORKTREES.mkdir(parents=True, exist_ok=True)
+    ref = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    _prefix_all_paths(monkeypatch)
+    lo.local.discard(ref)
+    assert not Path(ref.path).exists()
+    outside = lo.repo.parent / "elsewhere"
+    outside.mkdir()
+    with pytest.raises(PermissionError, match="not a session worktree"):
+        lo.local.discard(SimpleNamespace(project_id=lo.pid, path=str(outside), branch=None))
+    assert outside.exists()
