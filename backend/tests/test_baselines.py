@@ -41,7 +41,7 @@ def test_capture_baseline_is_guarded_and_keeps_only_measurements(rig, monkeypatc
         assert created.status_code == 201
         baseline = created.json()
         assert calls == [(rig.root, baseline["revision"], profile)]
-        assert baseline["checks"] == [dict(name=TESTS.name, passed=True, seconds=1.5, total=11)]
+        assert baseline["checks"] == [dict(name=TESTS.name, passed=True, seconds=1.5, total=11, failed=[])]
         assert client.get(url).json() == {"baselines": [baseline]}
 
 
@@ -69,7 +69,7 @@ def test_acceptance_only_unblocks_matching_current_measurement(rig):
             session.add_all([execution, agent])
             session.flush()
             regression = baselines.Regression(baseline_id=measured.id, findings=[
-                baselines.Finding(check="tests", kind="slower", baseline=1.0, actual=4.0)])
+                baselines.Finding(check="tests", kind="new_failure", baseline=1, actual=0, test="test_b")])
             record = db.ValidationRun(execution_id=execution.id, session_id=agent.id, attempt=1, revision=revision,
                                       base_revision=revision, profile=profile, passed=True, checks=[], failures=[],
                                       integrity=[], gate=[], patch_lines=1, seconds=4,
@@ -106,3 +106,54 @@ def test_regression_stored_before_the_note_existed_loads_with_null_note():
            "accepted_at": "2026-01-01T00:00:00Z"}
     assert baselines.Regression.model_validate(old).accepted_note is None
     assert baselines.Regression.model_validate({"baseline_id": "b", "findings": []}).accepted_note is None
+
+
+def _baseline(**check):
+    return baselines.Baseline(id="baseline", revision="a" * 40, profile="profile", created_at=datetime.now(UTC),
+                              checks=[dict(name="tests", total=None, seconds=1.0, **check)])
+
+
+def _now(passed=False, failed=None, total=None):
+    return [baselines.Measurement(name="tests", passed=passed, total=total, seconds=1.0, failed=failed)]
+
+
+def _found(result):
+    return [(f.check, f.kind, f.test) for f in result.findings]
+
+
+def test_new_failing_test_is_a_finding_even_when_the_check_already_failed():
+    old = _baseline(passed=False, failed=["test_a"])
+    result = baselines.compare(old, _now(failed=["test_a", "test_b"]))
+    assert _found(result) == [("tests", "new_failure", "test_b")]
+    assert (result.findings[0].baseline, result.findings[0].actual) == (1, 0)
+    assert not baselines.compare(old, _now(failed=["test_a"])).findings
+    assert not baselines.compare(old, _now(passed=True, failed=[], total=3)).findings
+
+
+def test_per_test_findings_replace_the_check_level_one_and_are_ordered():
+    old = _baseline(passed=True, failed=[])
+    assert _found(baselines.compare(old, _now(failed=["test_z", "test_b"]))) == [
+        ("tests", "new_failure", "test_b"), ("tests", "new_failure", "test_z")]
+
+
+def test_failure_without_parsed_tests_or_old_baseline_keeps_check_level_finding():
+    assert _found(baselines.compare(_baseline(passed=True, failed=[]), _now(failed=None))) == [
+        ("tests", "new_failure", None)]
+    assert _found(baselines.compare(_baseline(passed=True), _now(failed=["test_a"]))) == [
+        ("tests", "new_failure", None)]
+    assert not baselines.compare(_baseline(passed=False), _now(failed=["test_a"])).findings
+    old = baselines.Baseline.model_validate(
+        dict(id="b", revision="a" * 40, profile="p", created_at=datetime.now(UTC),
+             checks=[dict(name="tests", passed=True, total=None, seconds=1.0)]))
+    assert old.checks[0].failed is None
+
+
+def test_measurements_record_sorted_capped_failed_ids():
+    def run(failed, total=None):
+        check = validation.CheckRun(name="tests", kind="test", exit_code=1, seconds=1.0,
+                                    parsed=validation.Parsed(failed=tuple(failed), total=total))
+        return baselines.measurements(validation.Report(revision="a" * 40, base_revision=None, profile="p", failures=(),
+                                                        seconds=1.0, checks=(check,)))[0].failed
+    assert run(["b", "a"]) == ["a", "b"]
+    assert run([]) is None and run([], total=2) == []
+    assert run([f"t{i:04d}" for i in range(600)]) == [f"t{i:04d}" for i in range(500)]
