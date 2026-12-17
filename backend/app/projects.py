@@ -150,7 +150,7 @@ class Assets(Strict):
 RuleId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")]
 DEFAULT_CROSS_PROVIDER_LINES = 500
 DEFAULT_CROSS_PROVIDER_PATHS = (
-    ".github/**", "**/migrations/**", "**/auth/**", "**/permissions/**", "**/auth.*",
+    "**/.github/**", ".github/**", "**/migrations/**", "**/auth/**", "**/permissions/**", "**/auth.*",
     "**/permission*.*", "**/AGENTS.md", "**/CLAUDE.md", "**/*.lock", "**/*-lock.json",
     "**/pnpm-lock.yaml", "**/packages.lock.json", "**/pyproject.toml", "**/package.json",
     "**/Dockerfile*", "**/Makefile", "**/*.csproj", "**/CMakeLists.txt", "**/.gitlab-ci.yml",
@@ -162,13 +162,17 @@ class ReviewPolicy(Strict):
     """Independent review of a validated task branch (Milestone D, review.py), operator-owned.
     `require_cross_provider` lists globs (protected paths): a patch touching one needs a reviewer
     from another provider, and so does a patch over `cross_provider_lines` changed lines.
-    Defaults apply unless the operator supplies an opt-out reason.
+    The defaults always apply while `mode` is "on" (operator globs are added, a lower line threshold
+    is kept). Only `mode: "off"` with an `opt_out_reason` replaces them. "off" without a reason is
+    not honoured: the policy stays on with the defaults and `warning` says so.
     Without another provider available, such a review fails closed (the branch is held)."""
     mode: Literal["on", "off"] = "on"
     require_cross_provider: tuple[str, ...] = Field(default=(), max_length=32)
     cross_provider_lines: int = Field(default=0, ge=0, le=100_000)
     opt_out_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
     timeout: int = Field(default=600, ge=30, le=3600)
+    # Set only by effective(), for the operator (GET /tasks policy.review_policy.warning).
+    warning: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # Extra project rules the reviewer may cite, by id (operator text, never model output).
     rules: dict[RuleId, Annotated[str, StringConstraints(min_length=1, max_length=500)]] = Field(
         default_factory=dict, max_length=16)
@@ -177,8 +181,6 @@ class ReviewPolicy(Strict):
     def patterns(self):
         from .secretscan import find_secret
 
-        if self.mode == "off" and not self.opt_out_reason:
-            raise ValueError("turning off review requires opt_out_reason")
         if self.opt_out_reason and find_secret(self.opt_out_reason):
             raise ValueError("opt_out_reason contains a credential value")
         for glob in self.require_cross_provider:
@@ -186,11 +188,14 @@ class ReviewPolicy(Strict):
         return self
 
     def effective(self) -> "ReviewPolicy":
-        if self.opt_out_reason:
-            return self
+        if self.mode == "off" and self.opt_out_reason:
+            return self.model_copy(update=dict(warning=None))
+        warning = (None if self.mode == "on" else
+                   "review mode 'off' ignored: opt_out_reason is missing, so review stays on with the platform defaults")
         globs = tuple(dict.fromkeys((*DEFAULT_CROSS_PROVIDER_PATHS, *self.require_cross_provider)))
         lines = min(DEFAULT_CROSS_PROVIDER_LINES, self.cross_provider_lines or DEFAULT_CROSS_PROVIDER_LINES)
-        return self.model_copy(update=dict(require_cross_provider=globs, cross_provider_lines=lines))
+        return self.model_copy(update=dict(mode="on", require_cross_provider=globs,
+                                           cross_provider_lines=lines, warning=warning))
 
 
 class ValidationSetup(Strict):

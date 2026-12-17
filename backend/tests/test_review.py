@@ -286,7 +286,7 @@ def test_platform_cross_provider_defaults_and_opt_out():
     assert rv.needs_cross_provider(tighter, ["AGENTS.md"], 1)
     with pytest.raises(ValueError):
         projects.ReviewPolicy(mode="off", opt_out_reason="  ")
-    waived = projects.ReviewPolicy(opt_out_reason="Second provider unavailable for this synthetic project").effective()
+    waived = projects.ReviewPolicy(mode="off", opt_out_reason="Second provider unavailable for this synthetic project").effective()
     assert not rv.needs_cross_provider(waived, ["AGENTS.md"], 1000)
 
 

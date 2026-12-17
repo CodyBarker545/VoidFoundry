@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 - T-BE-2 review defaults: tolerant loading, opt-out only when off, nested .github
+
+`ReviewPolicy` no longer raises for `mode: "off"` without `opt_out_reason`, so an old catalog entry cannot stop startup. `effective()` keeps review on with the platform defaults and sets `warning`, shown in `GET /tasks` `policy.review_policy.warning` (no catalog warning mechanism exists). The reason replaces the defaults only when `mode` is `off`; `on` plus a reason keeps them, with operator globs added and a lower line threshold respected. Default protected paths now include `**/.github/**`. An existing assertion that `on` plus a reason waives review now uses `mode="off"`. Tests: `backend/tests/test_review_policy.py`.
+
 ## December 16, 2026 - T-BE-1 activation: only the next level, once per project
 
 `POST /activation` now accepts exactly the highest recorded level plus one (1 when none); anything else is 409 `not_next_level` naming the expected level. The not-ready and blocked-item refusals are unchanged. `previous_level` is removed (no frontend or other test used it; the one test was updated). Alembic `o610_activation_unique` replaces the plain index with a unique index on (project_id, level); the upgrade keeps the earliest row per pair (created_at, then id), deletes the rest and logs the count, and the downgrade restores the plain index. A concurrent duplicate hits the unique index, the IntegrityError becomes 409 `not_next_level`, and one row remains. No locks or retries. `backend/tests/test_readiness.py` covers the sequence, the simulated race and a migration round trip with seeded duplicates.
