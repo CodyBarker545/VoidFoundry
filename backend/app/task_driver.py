@@ -55,7 +55,7 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
                 or contract.task_key != row.task_key or contract.plan_id != row.plan_id
                 or contract.plan_version != row.plan_version
                 or contract.profile_version != profile.version or contract.role not in spec.execution.roles
-                or (provider, model) != executor.provider_for(spec, contract.role, approved)):
+                or (provider, model) not in executor.assignments(spec, contract.role, approved)):
             raise Failed("approval")
         upstream = executor.upstream(s, row.plan_id, row.plan_version, contract)
     prompt = prompt_for(contract, profile, upstream)

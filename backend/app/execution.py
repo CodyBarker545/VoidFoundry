@@ -57,6 +57,7 @@ ERRORS = {
     "workspace": "The disposable workspace could not be prepared.",
     "conflict": "Upstream patches did not apply cleanly to the base revision.",
     "approval": "An approval was missing or no longer valid when the task was dispatched.",
+    "provider": "Best of two needs both Claude and Codex available, and one was not.",
     "attempts": "The attempt limit for this task at this plan version was reached.",
     "assets": "The project's asset folders could not be provided to the task's worktree.",
 }
@@ -143,11 +144,20 @@ class ExecutionOutput(Strict):
 # Runtime fields added in Milestone C. At their defaults they are left out of the hash, so
 # approvals bound before they existed stay valid; any non-default value changes the hash.
 RUNTIME_DEFAULTS = dict(mode_ceiling="plan", max_turns=20, max_tool_calls=400, session_timeout=1800,
-                        mode="local", allow_full_access=False, task_mode="ask", agent_bindings={})
+                        mode="local", allow_full_access=False, task_mode="ask", agent_bindings={},
+                        best_of_two=False)
 
 # Version 2 binds the effective review policy (Sprint 1 defaults and T-BE-2).
 # Earlier approvals for projects with validation are intentionally stale.
 POLICY_HASH_VERSION = 2
+
+
+PAIR = ("claude", "codex")  # best of two: one attempt on each, in this order unless the role prefers otherwise
+
+
+def pair_width(spec) -> int:
+    """Attempts one dispatch of a task starts: two under the best-of-two opt-in, else one."""
+    return 2 if spec.execution.best_of_two else 1
 
 
 def policy_hash(spec) -> str:
@@ -201,6 +211,16 @@ def current_bindings(spec, profiles, body: PlanBody, approvals=()) -> dict:
             result[t.key]["assignment"] = chosen
     result["plan"] = dict(shared, profile_version=None)
     return result
+
+
+def pair_assignments(spec, role, available, approved=None) -> list[dict]:
+    """The assignments of one best-of-two dispatch: the role's own pick first (so its approved or
+    preferred model stands), then the other of claude/codex on that provider's default model."""
+    first = select_assignment(spec, role, available, approved)
+    other = next((p for p in PAIR if p != first["provider"] and p in allowed_providers(spec, available)), None)
+    if first["source"] == "binding" or other is None:
+        return [first]
+    return [first, dict(provider=other, model=None, source="best_of_two", editable=False)]
 
 
 def allowed_providers(spec, available) -> list[str]:
@@ -520,6 +540,51 @@ def reexecution_refusal(base_changed: bool, problems: list[RunProblem]) -> str:
     return ("Some tasks cannot run again: " + "; ".join(problem.detail for problem in problems))[:500]
 
 
+def resolve_rows(s, rows) -> tuple[dict, set]:
+    """Collapse each task's attempts to the one that stands for it. Without best of two that is the
+    latest attempt. A best-of-two dispatch leaves two attempts (linked by a `pair` event): the
+    survivor stands alone when the other failed or was discarded, the decided winner stands once
+    candidate-decision recorded one, and while both are kept and undecided the task is awaiting."""
+    by_key: dict[str, list] = {}
+    for row in rows:
+        by_key.setdefault(row.task_key, []).append(row)
+    latest, awaiting = {}, set()
+    for key, group in by_key.items():
+        last = group[-1]
+        latest[key] = last
+        links = {}
+        if len(group) > 1:
+            for event in s.scalars(select(db.TaskEvent).where(
+                    db.TaskEvent.execution_id.in_([g.id for g in group[-2:]]), db.TaskEvent.kind == "pair")):
+                links[event.execution_id] = (event.data or {}).get("sibling")
+        sibling = next((g for g in group[:-1] if links.get(last.id) == g.id), None)
+        if sibling is None:
+            continue
+        pair = (sibling, last)
+        decided = s.scalar(select(db.CandidateDecision).where(db.CandidateDecision.winner_execution_id.in_(
+            [p.id for p in pair])).limit(1))
+        if decided is not None:
+            latest[key] = next(p for p in pair if p.id == decided.winner_execution_id)
+            continue
+        active = [p for p in pair if p.state in ACTIVE]
+        if active:
+            latest[key] = active[0]
+            continue
+        alive = [p for p in pair if p.state == "completed" and not discarded(s, p)]
+        kept = [p for p in alive if (p.output or {}).get("status") in ("proposed", "blocked")]
+        if len(kept) == 2:
+            awaiting.add(key)
+            latest[key] = pair[0]
+        elif alive:
+            latest[key] = kept[0] if kept else alive[0]
+    return latest, awaiting
+
+
+def discarded(s, ex) -> bool:
+    sid = (ex.output or {}).get("session_id")
+    return bool(sid) and s.scalar(select(db.AgentSession.outcome).filter_by(id=sid)) == "discarded"
+
+
 class Executor:
     def __init__(self, engine, app, *, sessions):
         self.engine, self.app = engine, app
@@ -593,9 +658,13 @@ class Executor:
         return self.app.state.active.get(project_id)
 
     def latest(self, s, plan_id, version):
+        return self.resolve(s, plan_id, version)[0]
+
+    def resolve(self, s, plan_id, version):
+        """(the effective execution per task, the tasks awaiting an operator decision)."""
         rows = s.scalars(select(db.TaskExecution).filter_by(plan_id=plan_id, plan_version=version)
                          .order_by(db.TaskExecution.attempt)).all()
-        return {r.task_key: r for r in rows}
+        return resolve_rows(s, rows)
 
     def team(self, spec):
         return {role: self.app.state.profiles[role] for role in spec.team}
@@ -620,7 +689,8 @@ class Executor:
             reason = approval_stale_reason("plan", prints["plan"], approvals, bindings["plan"])
             problems.append(RunProblem(f"{message}: {reason}" if reason else message, "approval"))
         tasks = {t.key: t for t in body.tasks}
-        latest = self.latest(s, plan.id, plan.current_version)
+        latest, awaiting = self.resolve(s, plan.id, plan.current_version)
+        limit = spec.execution.max_attempts * pair_width(spec)
         for key in keys:
             task = tasks.get(key)
             if task is None:
@@ -642,13 +712,15 @@ class Executor:
             done = latest.get(key)
             if done and done.state in ACTIVE:
                 problems.append(RunProblem(f"{key}: already running"))
+            if key in awaiting:
+                problems.append(RunProblem(f"{key}: waiting for your decision between its two candidates"))
             attempts = s.scalar(select(func.count()).select_from(db.TaskExecution).filter_by(
                 plan_id=plan.id, plan_version=plan.current_version, task_key=key)) or 0
-            if attempts >= spec.execution.max_attempts:
+            if attempts >= limit:
                 problems.append(RunProblem(f"{key}: attempt limit reached for this plan version", "attempt_limit", key))
             for dep in task.dependencies:
                 d = latest.get(dep)
-                ok = d and d.state == "completed" and d.contract["base_revision"] == base
+                ok = d and d.state == "completed" and d.contract["base_revision"] == base and dep not in awaiting
                 if dep not in keys and not ok:
                     problems.append(RunProblem(f"{key}: dependency {dep} is neither selected nor completed"))
         return base, problems
@@ -697,6 +769,9 @@ class Executor:
         attempts = {row.task_key: row for row in s.scalars(select(db.TaskExecution).filter_by(run_id=source.id)
                     .order_by(db.TaskExecution.attempt))}
         latest = self.latest(s, plan.id, source.plan_version)
+        for key in attempts:  # a best-of-two task is represented by the attempt that stands for it
+            if latest[key].run_id == source.id and latest[key].task_key == key:
+                attempts[key] = latest[key]
         for key, row in attempts.items():
             if latest[key].id != row.id:
                 raise reexecution.ReexecutionError("stale_run", "A later attempt already exists for the source run")
@@ -795,7 +870,8 @@ class Executor:
             tasks = {t.key: t for t in body.tasks}
             selected = run.selection["tasks"]
             base = run.selection["base_revision"]
-            latest = self.latest(s, plan.id, run.plan_version)
+            latest, awaiting = self.resolve(s, plan.id, run.plan_version)
+            width = pair_width(spec)
             order = [k for k in TopologicalSorter({k: tasks[k].dependencies for k in tasks}).static_order()
                      if k in selected]
             active = s.scalars(select(db.TaskExecution).where(
@@ -807,6 +883,9 @@ class Executor:
             for key in order:
                 ex = latest.get(key)
                 mine = ex is not None and ex.run_id == run.id
+                if key in awaiting and mine:
+                    pending.append(key)  # both candidates are kept: the task is not complete until decided
+                    continue
                 if (ex and ex.state == "completed" and ex.contract["base_revision"] == base
                         and (mine or not run.selection.get("source_run_id"))):
                     output = ex.output or {}
@@ -832,7 +911,8 @@ class Executor:
                            for d in tasks[key].dependencies):
                         pending.append(key)
                         continue
-                if any(d is None or d.state != "completed" or d.contract["base_revision"] != base for d in deps):
+                if any(d is None or d.state != "completed" or d.contract["base_revision"] != base
+                       or d.task_key in awaiting for d in deps):
                     if any(d is not None and d.run_id == run.id and d.state in TERMINAL_BAD for d in deps) or \
                             any(d in failed for d in tasks[key].dependencies):
                         failed.append(key)  # blocked by a failed upstream task
@@ -844,10 +924,12 @@ class Executor:
                 if holder is not None:
                     run.detail = f"{key} waits for {holder}: overlapping write scope"
                     continue  # does not take a slot from an independent task
-                if running < spec.execution.concurrency:
+                if running + width <= spec.execution.concurrency:
                     dispatch.append(key)
                     claimed.append((key, tasks[key].write_scope))
-                    running += 1
+                    running += width
+            if awaiting and not dispatch and not active:
+                run.detail = "Waiting for your decision on: " + ", ".join(sorted(awaiting))
             if not pending:
                 run.state = "failed" if failed else "completed"
                 if failed:
@@ -895,47 +977,71 @@ class Executor:
                     bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
                     state = valid_approvals(body, approvals, bindings)
                     prints = fingerprints(body)
-                    attempt = (s.scalar(select(func.max(db.TaskExecution.attempt)).filter_by(
+                    first = (s.scalar(select(func.max(db.TaskExecution.attempt)).filter_by(
                         plan_id=plan.id, plan_version=run.plan_version, task_key=key)) or 0) + 1
                     contract = build_contract(spec, self.app.state.profiles, plan, run.plan_version, task,
                                               run.selection["base_revision"], prints[key])
-                    chosen = select_assignment(spec, task.role, self.available(), bindings[key].get("assignment"))
-                    provider = (chosen["provider"], chosen["model"])
+                    # Best of two: both attempts share this one contract and take consecutive attempt
+                    # numbers (the table keys on them); max_attempts counts such pairs, not rows.
+                    chosen = (pair_assignments if spec.execution.best_of_two else self._single)(
+                        spec, task.role, self.available(), bindings[key].get("assignment"))
+                    width = pair_width(spec)
                     # Write-scope lease (C18): parallel tasks never edit the same files, even on
-                    # separate branches, so their branches merge cleanly.
+                    # separate branches, so their branches merge cleanly. Checked once, before
+                    # either attempt exists, so the two attempts do not block each other.
                     holder = self.scope_holder(s, run.project_id, contract.write_task)
                     if holder is not None:
                         raise ScopeBusy(holder)
                     waiting = f"{key} waits for "
                     if run.detail and run.detail.startswith(waiting):
                         run.detail = None
-                    ex = db.TaskExecution(run_id=run.id, project_id=run.project_id, plan_id=plan.id,
-                                          plan_version=run.plan_version, task_key=key, attempt=attempt,
-                                          state="queued", contract=contract.model_dump(mode="json"),
-                                          contract_sha=digest(contract.model_dump(mode="json")),
-                                          provider=provider[0], model=provider[1])
-                    s.add(ex)
+                    dumped = contract.model_dump(mode="json")
+                    rows = []
+                    for offset, pick in enumerate(chosen):
+                        rows.append(db.TaskExecution(
+                            run_id=run.id, project_id=run.project_id, plan_id=plan.id,
+                            plan_version=run.plan_version, task_key=key, attempt=first + offset,
+                            state="queued", contract=dumped, contract_sha=digest(dumped),
+                            provider=pick["provider"], model=pick["model"]))
+                    s.add_all(rows)
                     s.flush()
-                    self._event(s, ex.id, "queued", f"Attempt {attempt} queued")
+                    for ex, pick in zip(rows, chosen):
+                        self._event(s, ex.id, "queued", f"Attempt {ex.attempt} queued")
+                    if len(rows) == 2:
+                        for ex, other in ((rows[0], rows[1]), (rows[1], rows[0])):
+                            self._event(s, ex.id, "pair", f"Best of two with attempt {other.attempt} ({other.provider})",
+                                        dict(sibling=other.id, provider=other.provider))
                     problem = None
                     pinned = run.selection.get("contract_hashes", {}).get(key)
+                    sha = rows[0].contract_sha
                     if (state.get(key) != "approved" or state.get("plan") != "approved"
-                            or (pinned is not None and pinned != ex.contract_sha)
+                            or (pinned is not None and pinned != sha)
                             or bindings["plan"]["base_revision"] != contract.base_revision
                             or plan.current_version != run.plan_version or run.state != "active"):
                         problem = "approval"
-                    elif attempt > spec.execution.max_attempts:
+                    elif first + len(rows) - 1 > spec.execution.max_attempts * width:
                         problem = "attempts"
+                    elif len(rows) != width:
+                        problem = "provider"
                     else:
-                        for resource in (*contract.resources, f"task:{plan.id}:{key}"):
-                            s.add(db.Lease(project_id=run.project_id, resource=resource, execution_id=ex.id))
+                        for index, ex in enumerate(rows):
+                            # The second attempt takes suffixed lease names: the unique active lease
+                            # index admits one holder per name, and this task holds both attempts.
+                            suffix = "" if index == 0 else f"~{index + 1}"
+                            for resource in (*contract.resources, f"task:{plan.id}:{key}"):
+                                s.add(db.Lease(project_id=run.project_id, resource=resource + suffix,
+                                               execution_id=ex.id))
                         s.flush()  # unique active lease index: conflicts raise here
                         # Spend an approved model call only once the task can really start.
-                        if self.sessions is None and provider[0] != "mock" and not self.app.state.budget.take():
-                            problem = "budget"
-                            s.execute(update(db.Lease).where(db.Lease.execution_id == ex.id).values(released=True))
+                        for ex in rows:
+                            if self.sessions is None and ex.provider != "mock" and not self.app.state.budget.take():
+                                problem = "budget"
+                                for held in rows:
+                                    s.execute(update(db.Lease).where(db.Lease.execution_id == held.id)
+                                              .values(released=True))
+                                break
+                    started = []
                     if problem:
-                        ex.state, ex.error, ex.finished_at = "failed", problem, db.now()
                         reason = ""
                         if problem == "approval":
                             for target in ("plan", key):
@@ -943,15 +1049,17 @@ class Executor:
                                     reason = approval_stale_reason(target, prints[target], approvals, bindings[target])
                                     if reason:
                                         break
-                        self._event(s, ex.id, "failed", reason or ERRORS[problem])
-                        execution_id = None
+                        for ex in rows:
+                            ex.state, ex.error, ex.finished_at = "failed", problem, db.now()
+                            self._event(s, ex.id, "failed", reason or ERRORS[problem])
                     else:
-                        ex.state, ex.started_at, ex.heartbeat_at = "running", db.now(), db.now()
-                        self._event(s, ex.id, "lease", "Acquired " + ", ".join(contract.resources))
-                        self._event(s, ex.id, "assignment",
-                                    f"{provider[0]} / {provider[1] or 'default'} ({chosen['source']})",
-                                    dict(provider=provider[0], model=provider[1], source=chosen["source"]))
-                        execution_id = ex.id
+                        for ex, pick in zip(rows, chosen):
+                            ex.state, ex.started_at, ex.heartbeat_at = "running", db.now(), db.now()
+                            self._event(s, ex.id, "lease", "Acquired " + ", ".join(contract.resources))
+                            self._event(s, ex.id, "assignment",
+                                        f"{pick['provider']} / {pick['model'] or 'default'} ({pick['source']})",
+                                        dict(provider=pick["provider"], model=pick["model"], source=pick["source"]))
+                            started.append(ex.id)
             except IntegrityError:
                 return  # resources busy; the scheduler retries on its next tick
             except ScopeBusy as busy:
@@ -959,21 +1067,31 @@ class Executor:
                     run = s.get(db.PlanRun, run_id)
                     run.detail = f"{key} waits for {busy.args[0]}: overlapping write scope"
                 return
-        if execution_id:
+        for execution_id in started:
             cancel = threading.Event()
             with self.lock:
                 self.cancels[execution_id] = cancel
             threading.Thread(target=self.work, args=(execution_id, cancel), daemon=True,
                              name=f"vf-exec-{execution_id[:8]}").start()
-        else:
+        if not started:
             self.wake.set()
 
     def available(self):
         return self.sessions.adapters if self.sessions is not None else self.app.state.providers
 
+    @staticmethod
+    def _single(spec, role, available, approved=None) -> list[dict]:
+        return [select_assignment(spec, role, available, approved)]
+
     def provider_for(self, spec, role, approved=None):
         chosen = select_assignment(spec, role, self.available(), approved)
         return chosen["provider"], chosen["model"]
+
+    def assignments(self, spec, role, approved=None) -> list[tuple]:
+        """Every (provider, model) a dispatch of this role may legitimately use right now."""
+        picks = pair_assignments(spec, role, self.available(), approved) if spec.execution.best_of_two \
+            else self._single(spec, role, self.available(), approved)
+        return [(p["provider"], p["model"]) for p in picks]
 
     # -- the worker
     def work(self, execution_id, cancel):

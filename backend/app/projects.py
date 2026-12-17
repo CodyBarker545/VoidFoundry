@@ -98,9 +98,19 @@ class ExecutionPolicy(Strict):
     # Permission mode of task sessions (C2, C7). The contract answers every approval request
     # in either mode; Auto lets in-worktree edits run without one. Never above the ceiling.
     task_mode: Literal["ask", "auto"] = "ask"
+    # Opt-in best of two (Milestone D): every dispatched task runs once on Claude and once on
+    # Codex under one contract, and the operator picks (candidate-decision). Off by default.
+    best_of_two: bool = False
 
     @model_validator(mode="after")
     def consistent(self):
+        if self.best_of_two:
+            if self.mode != "local":
+                raise ValueError("best of two is only available in local mode")
+            if self.concurrency < 2:
+                raise ValueError("best of two runs two attempts at once and needs concurrency of at least 2")
+            if self.agent_bindings:
+                raise ValueError("best of two cannot be combined with runtime agent bindings")
         if self.allow_full_access and self.mode != "local":
             raise ValueError("full access is only available in local mode")
         if self.task_mode == "auto" and self.mode_ceiling != "auto":
@@ -263,6 +273,8 @@ class ProjectSpec(BaseModel):
         if (self.permissions.local_models_only and self.permissions.agent_execution
                 and set(self.execution.roles) - self.execution.agent_bindings.keys()):
             raise ValueError("local-only execution needs a runtime agent binding for every enabled role")
+        if self.execution.best_of_two and not {"claude", "codex"} <= set(self.permissions.providers):
+            raise ValueError("best of two needs both claude and codex in the permitted providers")
         return self
 
 

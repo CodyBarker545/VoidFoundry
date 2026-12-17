@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from . import database as db
 from .chat import guard
-from .execution import ACTIVE, ERRORS
+from .execution import ACTIVE, ERRORS, resolve_rows
 from .planning import Key, Strict
 from .reexecution import ReexecutionError, ReexecutionPreview
 from .telemetry import normalize
@@ -190,15 +190,19 @@ def router(engine):
             run = own_run(s, project_id, run_id)
             rows = s.scalars(select(db.TaskExecution).filter_by(run_id=run.id)
                              .order_by(db.TaskExecution.created_at)).all()
-            latest = {r.task_key: r for r in rows}  # later attempts replace earlier ones
+            latest, awaiting = resolve_rows(s, sorted(rows, key=lambda r: r.attempt))  # the attempt that stands for each task
             sessions = {a.execution_id: a for a in s.scalars(select(db.AgentSession).where(
                 db.AgentSession.execution_id.in_([r.id for r in rows])))} if rows else {}
-            patches = patches_for(s, [r.id for r in latest.values()])
+            patches = patches_for(s, [r.id for r in rows])
             entries = []
             for key in run.selection["tasks"]:
                 ex = latest.get(key)
                 agent = sessions.get(ex.id) if ex else None
+                both = [r for r in rows if r.task_key == key]
                 entries.append(dict(task_key=key, execution=execution_view(ex, patches.get(ex.id)) if ex else None,
+                                    awaiting_decision=key in awaiting,
+                                    # best of two: every attempt of the task, with its provider
+                                    attempts=[execution_view(r, patches.get(r.id)) for r in both] if len(both) > 1 else [],
                                     session=session_view(s, agent) if agent else None,
                                     validation=validation_view(s, ex.id) if ex else None))
             return dict(run_view(run), entries=entries, concurrency=spec.execution.concurrency,
