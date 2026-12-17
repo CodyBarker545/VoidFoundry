@@ -4,7 +4,7 @@ import { ApprovalError, approvalCall } from "../workbench/approval";
 
 export type Regression = {
   baseline_id: string;
-  findings: { check: string; kind: "new_failure" | "lost_tests" | "slower"; baseline: number; actual: number }[];
+  findings: { check: string; kind: "new_failure" | "lost_tests" | "slower"; baseline: number; actual: number; test?: string | null }[];
   accepted_by: "local-operator" | null;
   accepted_at: string | null;
   accepted_note: string | null;
@@ -42,7 +42,7 @@ export function Regressions({ regression, endpoint, onAccepted }: {
     <h5>Regressions</h5>
     <p>Baseline <code>{current.baseline_id}</code></p>
     <ul>{current.findings.map((f, i) => <li key={i}>
-      {f.check}: {f.kind === "new_failure" ? "new failure"
+      {f.test ? `${f.check} › ${f.test} — ` : `${f.check}: `}{f.kind === "new_failure" ? (f.test ? "newly failing" : "new failure")
         : f.kind === "lost_tests" ? `test count ${f.baseline} → ${f.actual}`
         : `duration ${f.baseline}s → ${f.actual}s`}
     </li>)}</ul>

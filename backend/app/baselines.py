@@ -21,6 +21,7 @@ class Measurement(Strict):
     passed: bool
     total: int | None
     seconds: float
+    failed: list[str] | None = None  # failing test ids (sorted, capped); None: no parsed per-test data
 
 
 class Finding(Strict):
@@ -28,6 +29,7 @@ class Finding(Strict):
     kind: Literal["new_failure", "lost_tests", "slower"]
     baseline: float
     actual: float
+    test: str | None = None
 
 
 class Regression(Strict):
@@ -61,8 +63,18 @@ class Baselines(Strict):
     baselines: list[Baseline]
 
 
+MAX_FAILED = 500
+
+
+def failed_tests(parsed: validation.Parsed) -> list[str] | None:
+    if not parsed.failed and parsed.total is None:
+        return None
+    return sorted(set(parsed.failed))[:MAX_FAILED]
+
+
 def measurements(report: validation.Report) -> list[Measurement]:
-    return [Measurement(name=c.name, passed=c.ok, total=c.parsed.total, seconds=c.seconds) for c in report.checks]
+    return [Measurement(name=c.name, passed=c.ok, total=c.parsed.total, seconds=c.seconds,
+                        failed=failed_tests(c.parsed)) for c in report.checks]
 
 
 def compare(baseline: Baseline, actual: list[Measurement]) -> Regression:
@@ -70,12 +82,18 @@ def compare(baseline: Baseline, actual: list[Measurement]) -> Regression:
     findings = []
     for check in actual:
         old = before[check.name]
-        if old.passed and not check.passed:
+        per_test = []
+        if old.failed is not None and check.failed is not None:
+            per_test = [Finding(check=check.name, kind="new_failure", baseline=1, actual=0, test=test)
+                        for test in sorted(set(check.failed) - set(old.failed))]
+            findings.extend(per_test)
+        if old.passed and not check.passed and not per_test:
             findings.append(Finding(check=check.name, kind="new_failure", baseline=1, actual=0))
         if old.total is not None and (check.total is None or check.total < old.total):
             findings.append(Finding(check=check.name, kind="lost_tests", baseline=old.total, actual=check.total or 0))
         if check.seconds > max(old.seconds * 1.5, old.seconds + 2):
             findings.append(Finding(check=check.name, kind="slower", baseline=old.seconds, actual=check.seconds))
+    findings.sort(key=lambda finding: finding.check)  # stable: tests stay sorted within a check
     return Regression(baseline_id=baseline.id, findings=findings)
 
 

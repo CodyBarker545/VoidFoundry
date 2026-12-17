@@ -124,6 +124,7 @@ function Mesh() {
 export default function App() {
   const [requested, set] = useState(""),
     [open, toggle] = useState("");
+  const [taskRun, setTaskRun] = useState("");
   const health = useData<{ status: string; database: string }>("health", 15000);
   const workspace = useData<{ agents: Agent[]; projects: Project[]; chat_available?: boolean }>(
     "workspace",
@@ -163,7 +164,7 @@ export default function App() {
                 <button
                   disabled={planned}
                   aria-current={page === label ? "page" : undefined}
-                  onClick={() => set(label)}
+                  onClick={() => { setTaskRun(""); set(label); }}
                 >
                   <Icon />
                   {label}
@@ -191,6 +192,7 @@ export default function App() {
               onChange={(event) => {
                 localStorage.setItem("vf.project", event.target.value);
                 selectProject(event.target.value);
+                setTaskRun("");
               }}
             >
               {projects.map((p) => (
@@ -229,12 +231,15 @@ export default function App() {
           ) : (
             <>
               {page === "Main Chat" && active && <Chat key={active.id} project={active} />}
-              {page === "Tasks" && active && <TasksPage key={active.id} projectId={active.id} />}
+              {page === "Tasks" && active && <TasksPage key={active.id} projectId={active.id} initialRunId={taskRun} />}
               {page === "Validation" && active && <ValidationPage key={active.id} projectId={active.id} />}
               {page === "Analytics" && active && <AnalyticsPage key={active.id} projectId={active.id} />}
               {page === "Knowledge" && active && <KnowledgePage key={active.id} projectId={active.id} />}
               {page === "Settings" && <SettingsPage key={active?.id ?? ""} projectId={active?.id} />}
-              {page === "Changes" && active && <ChangesPage key={active.id} projectId={active.id} />}
+              {page === "Changes" && active && <ChangesPage key={active.id} projectId={active.id} onReviewRun={id => {
+                setTaskRun(id);
+                set("Tasks");
+              }} />}
               {page === "Projects" && active && <ReadinessPanel key={`readiness-${active.id}`} project={active} />}
               {page === "Projects" && active && workspace.data?.chat_available &&
                 <Projects key={active.id} project={active} select={id => {

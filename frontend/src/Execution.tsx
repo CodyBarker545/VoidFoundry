@@ -40,6 +40,12 @@ export type LiveSession = { id: string; state: string; outcome: string | null; l
 type RunEntry = { task_key: string; execution: Execution | null; session: LiveSession | null;
   validation?: (Validation & { review?: ReviewVerdict | null }) | null };
 export type RunDetail = Run & { entries: RunEntry[]; concurrency: number; mode: string };
+
+function reviewableBranch(session: LiveSession | null | undefined, local: boolean) {
+  return session?.branch && local && !session.live && (session.outcome === "proposed" || session.outcome === "blocked")
+    ? session.branch : null;
+}
+
 type SessionEvent = { sequence: number; kind: string; data: Record<string, unknown>; at: string };
 type FileChange = { path: string; change: string; lines_added: number; lines_removed: number };
 type Change = { id: string; sha256: string; status: string; base_revision: string; files: FileChange[];
@@ -274,7 +280,7 @@ function RunPanelContent({ projectId, runId, onChange, onOpen }: {
     <ul className="exec-list">{data.entries.map(({ task_key, execution: e, session: a, validation: v }, index) => {
       const prefix = `${panelId}-${index}`;
       const validationId = v ? `${prefix}-validation` : undefined;
-      const branchReview = a?.branch && local && !a.live && (a.outcome === "proposed" || a.outcome === "blocked") ? a.branch : null;
+      const branchReview = reviewableBranch(a, local);
       const gateFindings = e?.output?.status === "blocked" ? findingsOf(e).length : 0;
       const reviewId = branchReview || gateFindings ? `${prefix}-review` : validationId;
       const finished = e && isFinishedExecution(e);
@@ -395,10 +401,10 @@ export function PlanActivity({ projectId, conversationId, version, approved, ena
   </div>;
 }
 
-export function TasksPage({ projectId }: { projectId: string }) {
+export function TasksPage({ projectId, initialRunId = "" }: { projectId: string; initialRunId?: string }) {
   const tasks = useTasks(projectId);
   const [open, setOpen] = useState("");
-  const [openRun, setOpenRun] = useState("");
+  const [openRun, setOpenRun] = useState(initialRunId);
   const detail = useQuery({ ...taskDetailQuery(`/api/projects/${projectId}`, open), enabled: !!open,
     refetchInterval: q => (q.state.data && ACTIVE.includes(q.state.data.state) ? 1000 : false) });
   if (tasks.isError) return <p role="alert">Tasks unavailable.</p>;
@@ -417,7 +423,7 @@ export function TasksPage({ projectId }: { projectId: string }) {
     </section>
     <section className="panel">
       <h3>Runs</h3>
-      {!data?.runs.length && <small>No runs yet. Start one from an approved plan in Main Chat.</small>}
+      {!openRun && !data?.runs.length && <small>No runs yet. Start one from an approved plan in Main Chat.</small>}
       <ul className="exec-list">{data?.runs.map(r => <li key={r.id}>
         <span className={"state " + r.state}>{r.state}</span> plan v{r.plan_version} · {r.tasks.join(", ")} · base <code>{short(r.base_revision)}</code>
         {r.detail && <> · {r.detail}</>}
@@ -425,6 +431,10 @@ export function TasksPage({ projectId }: { projectId: string }) {
           onClick={() => setOpenRun(openRun === r.id ? "" : r.id)}>Run {r.id}</button>
         {openRun === r.id && <RunPanel projectId={projectId} runId={r.id} onChange={() => void tasks.refetch()} />}
       </li>)}</ul>
+      {openRun && data && !data.runs.some(r => r.id === openRun) && <>
+        <button type="button" onClick={() => setOpenRun("")}>Close run {openRun}</button>
+        <RunPanel projectId={projectId} runId={openRun} onChange={() => void tasks.refetch()} />
+      </>}
     </section>
     <section className="panel">
       <h3>Task executions</h3>
@@ -471,7 +481,16 @@ function usePatchDiff(base: string) {
   return { openPatch, toggleDiff, diff };
 }
 
-export function ChangesPage({ projectId }: { projectId: string }) {
+function ReviewRunButton({ projectId, execution, onOpen }: {
+  projectId: string; execution: Execution; onOpen: (runId: string) => void;
+}) {
+  const run = useQuery(runDetailQuery(projectId, execution.run_id));
+  const session = run.data?.entries?.find(entry => entry.execution?.id === execution.id)?.session;
+  if (!reviewableBranch(session, run.data?.mode === "local")) return null;
+  return <button type="button" className="ghost" onClick={() => onOpen(execution.run_id)}>Review and merge on Tasks</button>;
+}
+
+export function ChangesPage({ projectId, onReviewRun }: { projectId: string; onReviewRun?: (runId: string) => void }) {
   const base = `/api/projects/${projectId}/changes`;
   const list = useQuery({ queryKey: [base], retry: false,
     queryFn: () => call<{ changes: Change[]; apply_note: string }>(base) });
@@ -486,6 +505,8 @@ export function ChangesPage({ projectId }: { projectId: string }) {
         <span className="tag">{c.status}</span>
         <button className="ghost" onClick={() => toggleDiff(c.id)}>{openPatch === c.id ? "Hide diff" : "View diff"}</button>
         <button disabled title="Applying changes is disabled until Milestone D">Apply</button>
+        {onReviewRun && c.execution.run_id && (c.status === "proposed" || c.status === "blocked") &&
+          <ReviewRunButton projectId={projectId} execution={c.execution} onOpen={onReviewRun} />}
       </div>
       <ChangeValidation projectId={projectId} runId={c.execution.run_id} executionId={c.execution.id} />
       {c.execution.output?.session_id && <IntegrationsList compact base={`/api/projects/${projectId}`} sessionId={c.execution.output.session_id} />}
