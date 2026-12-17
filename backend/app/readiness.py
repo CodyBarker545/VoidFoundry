@@ -16,7 +16,8 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import database as db
@@ -368,6 +369,16 @@ def assess(engine, project_id: str, spec: ProjectSpec) -> Readiness:
 
 
 # ------------------------------------------------------------------ routes
+def next_level(s: Session, project_id: str) -> int:
+    """The only level that may be recorded next: the highest recorded plus one (1 when none)."""
+    return (s.scalar(select(func.max(db.Activation.level)).filter_by(project_id=project_id)) or 0) + 1
+
+
+def not_next(expected: int) -> HTTPException:
+    return HTTPException(409, dict(code="not_next_level", detail=f"Only level {expected} can be recorded next",
+                                   expected_level=expected))
+
+
 def router(engine):
     from .chat import guard
     from .execution import OPERATOR
@@ -390,22 +401,26 @@ def router(engine):
 
     @api.post("/activation", status_code=201)
     def record(project_id: str, data: Record, spec: ProjectSpec = Depends(project)) -> Activation:
-        """Human decision only. Refused while an item is missing or blocked, and for level N
-        until level N-1 has been recorded. Changes no switch."""
+        """Human decision only. Refused while an item is missing or blocked, and for any level but
+        the highest recorded plus one, each level once per project. Changes no switch."""
         report = assess(engine, project_id, spec)
         stopped = [i.id for i in report.items if i.status in STOPS]
         if stopped:
             raise HTTPException(409, dict(code="not_ready", detail="Items are missing or blocked: " + ", ".join(stopped),
                                           items=stopped))
-        with Session(engine) as s, s.begin():
-            if data.level > 1 and not s.scalar(select(db.Activation.id).filter_by(
-                    project_id=project_id, level=data.level - 1).limit(1)):
-                raise HTTPException(409, dict(code="previous_level",
-                                              detail=f"Level {data.level - 1} must be recorded before level {data.level}"))
-            row = db.Activation(project_id=project_id, level=data.level, settings_hash=report.settings_hash,
-                                approved_by=OPERATOR, note=(data.note or "").strip() or None)
-            s.add(row)
-            s.flush()
-            return activation_view(row)
+        try:
+            with Session(engine) as s, s.begin():
+                expected = next_level(s, project_id)
+                if data.level != expected:
+                    raise not_next(expected)
+                row = db.Activation(project_id=project_id, level=data.level, settings_hash=report.settings_hash,
+                                    approved_by=OPERATOR, note=(data.note or "").strip() or None)
+                s.add(row)
+                s.flush()
+                return activation_view(row)
+        except IntegrityError:
+            # A concurrent request recorded the same level between the check and the insert.
+            with Session(engine) as s:
+                raise not_next(next_level(s, project_id))
 
     return api

@@ -409,7 +409,7 @@ class Activation(Base):
     settings_hash = col(String, nullable=False)
     approved_by = col(String, nullable=False)
     note = col(Text)
-    __table_args__ = (Index("ix_activations_project_level", "project_id", "level"),)
+    __table_args__ = (Index("uq_activations_project_level", "project_id", "level", unique=True),)
 
 
 class AgentSession(Base):

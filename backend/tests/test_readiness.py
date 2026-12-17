@@ -1,4 +1,8 @@
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app import database as db, projects, readiness
@@ -29,7 +33,7 @@ def test_readiness_and_human_activation(rig):
         assert client.get(url + "/readiness", headers={"X-Void-Foundry": "bad"}).status_code == 403
         assert client.post(url + "/activation", json={"level": 1}, headers={"Origin": "https://example.test"}).status_code == 403
         assert client.post(url + "/activation", json={"level": 5}).status_code == 422
-        assert client.post(url + "/activation", json={"level": 2}).json()["detail"]["code"] == "previous_level"
+        assert client.post(url + "/activation", json={"level": 2}).json()["detail"]["code"] == "not_next_level"
 
         spec = client.app.state.active[pid]
         client.app.state.active[pid] = spec.model_copy(update=dict(permissions=projects.Permissions()))
@@ -96,3 +100,83 @@ def test_readiness_needs_a_committed_repository(tmp_path, initialized):
     if initialized:
         git(["init", "-q", "--template="], cwd=tmp_path)
     assert readiness.check_repository(tmp_path).status == "blocked"
+
+
+def ready(rig, client):
+    git(["branch", "-M", "main"], cwd=rig.root)
+    pid, = client.app.state.active
+    with Session(rig.engine) as session, session.begin():
+        session.add(db.Integration(project_id=pid, kind="merge", target="main", target_before="a",
+                                   merge_commit="b", members=[], state="merged"))
+    return pid, f"/api/projects/{pid}/activation"
+
+
+def levels(rig, pid):
+    with Session(rig.engine) as session:
+        return sorted(r.level for r in session.query(db.Activation).filter_by(project_id=pid))
+
+
+def refused(response, expected):
+    body = response.json()["detail"]
+    assert response.status_code == 409 and body["code"] == "not_next_level" and body["expected_level"] == expected
+    assert str(expected) in body["detail"]
+
+
+def test_activation_accepts_only_the_next_level_once(rig):
+    with rig.client(Fake()) as client:
+        pid, url = ready(rig, client)
+        refused(client.post(url, json={"level": 3}), 1)
+        assert client.post(url, json={"level": 1}).status_code == 201
+        refused(client.post(url, json={"level": 1}), 2)
+        refused(client.post(url, json={"level": 3}), 2)
+        assert client.post(url, json={"level": 2}).status_code == 201
+        refused(client.post(url, json={"level": 1}), 3)
+        refused(client.post(url, json={"level": 2}), 3)
+        assert levels(rig, pid) == [1, 2]
+
+
+def test_concurrent_duplicate_activation_leaves_one_row(rig, monkeypatch):
+    original = readiness.next_level
+
+    def racing(session, project_id):
+        level = original(session, project_id)
+        if level == 1:
+            with Session(rig.engine) as other, other.begin():
+                other.add(db.Activation(project_id=project_id, level=1, settings_hash="x", approved_by="rival"))
+        return level
+
+    with rig.client(Fake()) as client:
+        pid, url = ready(rig, client)
+        monkeypatch.setattr(readiness, "next_level", racing)
+        refused(client.post(url, json={"level": 1}), 2)
+        assert levels(rig, pid) == [1]
+        with pytest.raises(IntegrityError), Session(rig.engine) as session, session.begin():
+            session.add(db.Activation(project_id=pid, level=1, settings_hash="y", approved_by="z"))
+
+
+def test_activation_unique_migration_keeps_earliest_row(empty_engine):
+    engine = empty_engine
+    config = Config(str(db.ROOT / "alembic.ini"))
+    config.attributes["engine"] = engine
+    command.upgrade(config, "n600")
+    stamp = "2026-01-0{}T00:00:00"
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO projects (id, created_at, updated_at, name, path, is_default) "
+                             "VALUES ('p', '2026-01-01', '2026-01-01', 'p', 'p', 0)")
+        for row_id, level, day in (("late", 1, 3), ("early", 1, 1), ("mid", 1, 2), ("two", 2, 2)):
+            conn.exec_driver_sql(
+                "INSERT INTO activations (id, created_at, updated_at, project_id, level, settings_hash, approved_by) "
+                f"VALUES ('{row_id}', '{stamp.format(day)}', '{stamp.format(day)}', 'p', {level}, 'h', 'a')")
+    command.upgrade(config, "head")
+    with engine.connect() as conn:
+        assert [r[0] for r in conn.exec_driver_sql("SELECT id FROM activations ORDER BY id")] == ["early", "two"]
+    indexes = {i["name"]: i for i in inspect(engine).get_indexes("activations")}
+    assert indexes["uq_activations_project_level"]["unique"] and "ix_activations_project_level" not in indexes
+    with pytest.raises(IntegrityError), engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO activations (id, created_at, updated_at, project_id, level, settings_hash, approved_by) "
+            "VALUES ('dup', '2026-01-09', '2026-01-09', 'p', 1, 'h', 'a')")
+    command.downgrade(config, "n600")
+    indexes = {i["name"]: i for i in inspect(engine).get_indexes("activations")}
+    assert "uq_activations_project_level" not in indexes and not indexes["ix_activations_project_level"]["unique"]
+    command.downgrade(config, "base")

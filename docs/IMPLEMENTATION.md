@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 - T-BE-1 activation: only the next level, once per project
+
+`POST /activation` now accepts exactly the highest recorded level plus one (1 when none); anything else is 409 `not_next_level` naming the expected level. The not-ready and blocked-item refusals are unchanged. `previous_level` is removed (no frontend or other test used it; the one test was updated). Alembic `o610_activation_unique` replaces the plain index with a unique index on (project_id, level); the upgrade keeps the earliest row per pair (created_at, then id), deletes the rest and logs the count, and the downgrade restores the plain index. A concurrent duplicate hits the unique index, the IntegrityError becomes 409 `not_next_level`, and one row remains. No locks or retries. `backend/tests/test_readiness.py` covers the sequence, the simulated race and a migration round trip with seeded duplicates.
+
 ## December 16, 2026 - T-G-1 line-ending-only differences are not uncommitted
 
 `local.dirty` and `readiness.uncommitted` no longer report a tracked file that differs from the index only by line endings (LF committed, CRLF checked out, Foundry ignoring the user's `core.autocrlf`). Both share `repo_state.drop_eol_only`: unstaged-modified entries from `git status` are re-checked with `git diff --ignore-cr-at-eol --numstat`, which lists only real hunks, mode and binary changes. Staged, deleted, renamed and untracked entries are unchanged, and a failed comparison keeps the checkout reported dirty. `gitsafe` defaults are untouched. `backend/tests/test_repo_state.py` covers eight cases (four failed before the change).

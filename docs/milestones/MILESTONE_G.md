@@ -29,7 +29,7 @@ For level 1: C local mode (C20–C25) verified on a synthetic project. Read [SEC
 | `[~]` | Validation commands recorded (build, tests, Godot headless checks) for D | 2026-12-16: The backend reports whether an effective profile is configured and names its checks. |
 | `[~]` | Execution switches: `agent_execution`, roles, concurrency, `execution.mode`, optional `allow_full_access`; recorded with who and when | 2026-12-16: The backend reports catalog settings and records a guarded operator decision at the observed settings hash. The shipped execution settings stay disabled. |
 | `[~]` | First supervised task: one small task run, reviewed and merged, then the project is marked active | 2026-12-16: The backend reports active after a merged or validated integration recorded after level 1. |
-| `[~]` | Level switches (2–4) as separate, recorded decisions | 2026-12-16: The guarded API records ordered levels. Level-specific requirements beyond the checklist and predecessor record remain open. |
+| `[~]` | Level switches (2–4) as separate, recorded decisions | 2026-12-16: The guarded API records each level once, only as the next level after the highest recorded (409 `not_next_level` otherwise; unique index via Alembic `o610`, race tested). Level-specific requirements beyond the checklist and predecessor record remain open. |
 | `[ ]` | Isolated mode for a project (level 4): C's escape tests re-run with the project's dependencies and toolchain |
 
 ## Technical requirements
