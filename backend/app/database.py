@@ -554,6 +554,20 @@ class Approval(Base):
     scope = col(String, nullable=False)
 
 
+class AuditLog(Base):
+    __tablename__ = "audit_log"
+    updated_at = None
+    seq = col(Integer, nullable=False, unique=True)
+    project_id = col(String)
+    actor = col(String, nullable=False)
+    action = col(String, nullable=False)
+    subject_type = col(String, nullable=False)
+    subject_id = col(String, nullable=False)
+    data = col(JSON, nullable=False)
+    prev_hash = col(String(64), nullable=False)
+    hash = col(String(64), nullable=False, unique=True)
+
+
 def database(path=None):
     """VF_DATABASE lets an operator point a disposable demonstration at its own file."""
     path = path or Path(os.environ.get("VF_DATABASE") or ROOT / "var/foundry.db")

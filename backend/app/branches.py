@@ -12,21 +12,26 @@ the patch hash and the merge target; no route accepts provider output. For proje
 confirm-on-blocked behaviour.
 """
 from graphlib import TopologicalSorter
+import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import Field
+from pydantic import Field, JsonValue
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .telemetry import normalize
-from . import database as db
+from . import audit, database as db
 from .chat import guard
+from .execution import OPERATOR
 from .gitsafe import GitError, git
 from .local import NotRestored
 from .planning import Strict
 from .plans import PlanBody
 from .sessions import SessionError
+
+
+log = logging.getLogger(__name__)
 
 
 class MergeRequest(Strict):
@@ -55,6 +60,18 @@ class ApproveChange(Strict):
 
 def router(engine):
     api = APIRouter(prefix="/api/projects/{project_id}", dependencies=[Depends(guard)])
+
+    def record_after_commit(*, action: str, project_id: str, subject_type: str, subject_id: str,
+                            data: dict[str, JsonValue]) -> dict[str, bool]:
+        """Return a response flag if the audit append fails after the action has committed."""
+        try:
+            audit.record(engine, action=action, actor=OPERATOR, project_id=project_id,
+                         subject_type=subject_type, subject_id=subject_id, data=data)
+        except Exception as exc:
+            log.error("audit record failed after commit: action=%s project_id=%s subject_id=%s (%s)",
+                      action, project_id, subject_id, type(exc).__name__)
+            return {"audit_record_failed": True}
+        return {}
 
     def project(request: Request, project_id: str):
         spec = request.app.state.active.get(project_id)
@@ -193,27 +210,36 @@ def router(engine):
                            spec=Depends(project)):
         """Human only: the operator's decision on a held branch's escalation."""
         try:
-            request.app.state.sessions.resolve_escalation(escalation_id, project_id, data.decision, data.note)
+            result = request.app.state.sessions.resolve_escalation(escalation_id, project_id, data.decision, data.note)
         except SessionError as exc:
             if exc.code == "missing":
                 raise HTTPException(404) from None
             fail(exc)
         except (GitError, OSError) as exc:
             fail(exc)
+        audit_status = record_after_commit(action="escalation.resolve", project_id=project_id,
+                                           subject_type="escalation", subject_id=escalation_id,
+                                           data=dict(decision=result["resolution"], outcome=result["branch"]))
         with Session(engine) as s:
-            return dict(escalation=escalation_out(request, s.get(db.Escalation, escalation_id)))
+            return dict(escalation=escalation_out(request, s.get(db.Escalation, escalation_id)), **audit_status)
 
     @api.post("/sessions/{session_id}/approval")
     def approve(request: Request, project_id: str, session_id: str, data: ApproveChange, spec=Depends(project)):
         """Human change approval bound to the patch hash the operator saw."""
-        try:
-            target = data.target or current_target(spec)
-            state = request.app.state.sessions.approve_change(
-                session_id, project_id, spec, request.app.state.profiles, target, data.patch_sha256)
-        except (SessionError, GitError, ValueError) as exc:
-            fail(exc)
+        manager = request.app.state.sessions
+        with manager.merge_lock:
+            try:
+                target = data.target or current_target(spec)
+                state = manager.approve_change(
+                    session_id, project_id, spec, request.app.state.profiles, target, data.patch_sha256)
+            except (SessionError, GitError, ValueError) as exc:
+                fail(exc)
+            audit_status = record_after_commit(action="change.approve", project_id=project_id,
+                                               subject_type="session", subject_id=session_id,
+                                               data=dict(patch_sha256=data.patch_sha256,
+                                                         revision=state["approved"]["revision"], outcome="approved"))
         return dict(session_id=session_id, state=state["state"], patch_sha256=state["current"]["patch_sha256"],
-                    target=state["current"]["target"])
+                    target=state["current"]["target"], **audit_status)
 
     @api.post("/sessions/{session_id}/approval/revoke")
     def revoke(request: Request, project_id: str, session_id: str, spec=Depends(project)):
@@ -221,7 +247,12 @@ def router(engine):
             count = request.app.state.sessions.revoke_change(session_id, project_id)
         except (SessionError, GitError) as exc:
             fail(exc)
-        return dict(session_id=session_id, revoked=count)
+        response = dict(session_id=session_id, revoked=count)
+        if count:
+            response.update(record_after_commit(action="change.revoke", project_id=project_id,
+                                                subject_type="session", subject_id=session_id,
+                                                data=dict(revoked=count)))
+        return response
 
     @api.post("/sessions/{session_id}/merge")
     def merge(request: Request, project_id: str, session_id: str, data: MergeRequest, spec=Depends(project)):
@@ -232,8 +263,17 @@ def router(engine):
                                                       profiles=request.app.state.profiles)
         except (SessionError, GitError, ValueError, PermissionError) as exc:
             fail(exc)
-        # Milestone D: post-integration validation of the merge commit, in the background.
-        request.app.state.integrations.validate_later(result.get("integration_id"), request.app.state.active[project_id])
+        try:
+            if result["merged"]:
+                result.update(record_after_commit(
+                    action="branch.merge", project_id=project_id, subject_type="session", subject_id=session_id,
+                    data=dict(outcome="already_merged" if result.get("already") else "merged",
+                              commit=result["commit"], revision=result.get("revision"),
+                              integration_id=result.get("integration_id"))))
+        finally:
+            # The Git merge is already done, so its validation still runs if the audit write fails.
+            request.app.state.integrations.validate_later(result.get("integration_id"),
+                                                          request.app.state.active[project_id])
         return result
 
     @api.post("/sessions/{session_id}/discard")
@@ -242,7 +282,10 @@ def router(engine):
             request.app.state.sessions.discard_branch(session_id, project_id)
         except (SessionError, GitError, OSError) as exc:
             fail(exc)
-        return dict(session_id=session_id, outcome="discarded")
+        audit_status = record_after_commit(action="branch.discard", project_id=project_id,
+                                           subject_type="session", subject_id=session_id,
+                                           data=dict(outcome="discarded"))
+        return dict(session_id=session_id, outcome="discarded", **audit_status)
 
     @api.post("/runs/{run_id}/integrate")
     def integrate(request: Request, project_id: str, run_id: str, data: IntegrateRequest, spec=Depends(project)):

@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-17 tamper-evident audit log
+
+`audit_log` (migration `r640`) is an append-only, SHA-256 hash-chained record of operator actions: change approval and revocation, merge, discard, escalation resolve, candidate decision, plan approve and approve-all, and regression acceptance (note length only). `audit.py` appends under SQLite's writer slot then a process lock, screens data for secrets, and exposes `GET /api/audit` (filters, newest first, limit 500, `before_seq` paging) and `GET /api/audit/verify` (first bad seq and reason). SQLite triggers reject UPDATE and DELETE; this guards against accidents, not against someone with the database file (`id` is outside the hash and tail truncation needs an external anchor to detect). Candidate decisions, plan approvals and regression accepts record in the action's transaction; branch actions record after the manager commits, and a failed audit write there keeps the successful response and adds `audit_record_failed: true` (merge validation still schedules; no-op revokes are not audited). Built by Codex, independently reviewed, fix round applied; checked by the orchestrator: audit plus database, change_approval, integration, candidates, baselines, chat, orchestration and local 184 passed, one head r640. Known nit: `Session.flush(objects)` at audit.py:106 raises a SQLAlchemy deprecation warning.
+
 ## December 17, 2026 - T-FE-7 UI for the live-demo findings
 
 `Reexecute.tsx` shows a 409's `problems` under the refusal text (at most 20, then "and N more"); `Regressions.tsx` names the test for per-test findings and keeps the check-level wording otherwise; the Changes page (`Execution.tsx`) offers "Review and merge on Tasks" for kept branches, switching pages through `App.tsx`'s page state and opening that run. Built by Codex; checked by the orchestrator: full frontend suite 195 passed, build passed.

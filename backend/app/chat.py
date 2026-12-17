@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
-from . import context as ctx
+from . import audit, context as ctx
 from .configuration import references, carry_traces
 from . import database as db
 from . import orchestration as orch
@@ -607,6 +607,9 @@ def router(engine):
                     binding = dict(binding, assignment=chosen)
             s.add(db.PlanApproval(plan_id=plan.id, version=plan.current_version, target=data.target,
                                   fingerprint=prints[data.target], binding=binding, decided_by=OPERATOR))
+            audit.record(s, action="plan.approve", actor=OPERATOR, project_id=project_id,
+                         subject_type="plan", subject_id=plan.id,
+                         data=dict(version=plan.current_version, target=data.target, fingerprint=prints[data.target]))
             s.commit()
             return plan_view(s, cid, request, spec)
 
@@ -644,6 +647,9 @@ def router(engine):
                 if state.get(target) != "approved" or binding != bindings[target]:
                     s.add(db.PlanApproval(plan_id=plan.id, version=plan.current_version, target=target,
                                           fingerprint=fingerprint, binding=binding, decided_by=OPERATOR))
+            audit.record(s, action="plan.approve_all", actor=OPERATOR, project_id=project_id,
+                         subject_type="plan", subject_id=plan.id,
+                         data=dict(version=plan.current_version, fingerprint=prints["plan"]))
             s.commit()
         run_id, problems = None, []
         if data.run:
