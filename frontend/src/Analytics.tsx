@@ -31,6 +31,61 @@ function Breakdown({ label, rows, name }: { label: string; rows: Summary[]; name
   </table>;
 }
 
+type UsageRow = { key: string; calls: number; uncached_input: number | null; cache_write: number | null;
+  cache_read: number | null; output: number | null; reasoning_output: number | null; cli_cost_usd: number | null;
+  unavailable: string[] };
+type UsageReport = { group_by: string; rows: UsageRow[]; totals: UsageRow };
+const GROUPS = ["provider", "model", "role", "task", "kind", "day"] as const;
+const COLUMNS: [keyof UsageRow, string][] = [["uncached_input", "Uncached input"], ["cache_write", "Cache write"],
+  ["cache_read", "Cache read"], ["output", "Output"], ["reasoning_output", "Reasoning output"], ["cli_cost_usd", "CLI cost (USD)"]];
+
+async function loadUsage(projectId: string, groupBy: string): Promise<UsageReport> {
+  const response = await fetch(`/api/projects/${projectId}/analytics/usage?group_by=${groupBy}`, { headers: { "X-Void-Foundry": "local" } });
+  if (!response.ok) throw new Error("unavailable");
+  const body = await response.json();
+  if (!Array.isArray(body?.rows) || !body?.totals) throw new Error("unavailable");
+  return body;
+}
+
+const NOT_REPORTED = "not reported";
+const cell = (row: UsageRow, key: keyof UsageRow) => {
+  const v = row[key];
+  return typeof v !== "number" ? NOT_REPORTED : key === "cli_cost_usd" ? dollars(v) : String(v);
+};
+
+/* Per call, task, provider and role usage from the analytics endpoint. Loaded when opened. */
+function TokenUsage({ projectId }: { projectId: string }) {
+  const [groupBy, setGroupBy] = useState<string>("provider");
+  const query = useQuery({ queryKey: ["analytics-usage", projectId, groupBy], queryFn: () => loadUsage(projectId, groupBy), retry: false });
+  const report = query.data;
+  const all = report ? [...report.rows, report.totals] : [];
+  const missing = [...new Set(all.flatMap(r => r.unavailable))];
+  return <>
+    <label>Group by <select aria-label="Group by" value={groupBy} onChange={e => setGroupBy(e.target.value)}>
+      {GROUPS.map(g => <option key={g} value={g}>{g}</option>)}</select></label>
+    {query.isError ? <p role="alert">Token usage unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>
+      : !report ? <p role="status">Loading token usage…</p>
+      : !report.rows.length ? <p>No recorded model calls yet.</p>
+      : <>
+        <table aria-label="Token usage">
+          <thead><tr><th>{groupBy}</th><th>Calls</th>{COLUMNS.map(([, name]) => <th key={name}>{name}</th>)}</tr></thead>
+          <tbody>{report.rows.map(r => <tr key={r.key}><th scope="row">{r.key}</th><td>{r.calls}</td>
+            {COLUMNS.map(([key]) => <td key={key}>{cell(r, key)}</td>)}</tr>)}</tbody>
+          <tfoot><tr><th scope="row">Total</th><td>{report.totals.calls}</td>
+            {COLUMNS.map(([key]) => <td key={key}>{cell(report.totals, key)}</td>)}</tr></tfoot>
+        </table>
+        {missing.length > 0 && <small>Not every call reported: {missing.join(", ")}. Sums include only reported numbers; nothing is estimated.</small>}
+      </>}
+  </>;
+}
+
+function TokenUsageSection({ projectId }: { projectId: string }) {
+  const [open, setOpen] = useState(false);
+  return <section className="panel"><h3>Token usage</h3>
+    {open ? <TokenUsage projectId={projectId} />
+      : <button className="ghost" onClick={() => setOpen(true)}>Show token usage</button>}</section>;
+}
+
 const SORTS: [SortKey, string][] = [["date", "Date"], ["provider", "Provider"], ["tokens", "Tokens"]];
 
 export function AnalyticsPage({ projectId }: { projectId: string }) {
@@ -70,5 +125,6 @@ export function AnalyticsPage({ projectId }: { projectId: string }) {
           <td>{single(sessionTokens(s))}</td><td>{single(s.telemetry?.cli_cost_usd, dollars)}</td></tr>)}</tbody>
       </table>
     </section>
+    <TokenUsageSection projectId={projectId} />
   </>;
 }
