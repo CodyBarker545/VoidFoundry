@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from . import database as db
 from . import validation_loop
-from .execution import Cancelled, Failed, TaskContract, current_bindings, policy_hash
+from .execution import CONTRACT_POLICY_CHANGED, Cancelled, Failed, TaskContract, current_bindings, policy_hash
 from .plans import PlanBody, digest
 from .secretscan import find_secret
 from .sessions import SessionError, SessionManager
@@ -40,6 +40,8 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
         row = s.get(db.TaskExecution, execution_id)
         contract = TaskContract.model_validate(row.contract)
         spec = executor.spec(row.project_id)
+        if contract.policy_hash != policy_hash(spec):
+            raise Failed("approval", CONTRACT_POLICY_CHANGED)
         provider, model = row.provider, row.model
         profile = executor.app.state.profiles[contract.role]
         # The operator's choice comes from the plan's current approvals, the same source the
@@ -51,7 +53,7 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
         approved = bindings.get(contract.task_key, {}).get("assignment")
         if (row.contract_sha != digest(row.contract) or contract.project_id != row.project_id
                 or contract.task_key != row.task_key or contract.plan_id != row.plan_id
-                or contract.plan_version != row.plan_version or contract.policy_hash != policy_hash(spec)
+                or contract.plan_version != row.plan_version
                 or contract.profile_version != profile.version or contract.role not in spec.execution.roles
                 or (provider, model) != executor.provider_for(spec, contract.role, approved)):
             raise Failed("approval")
@@ -124,13 +126,14 @@ def perform(executor, manager: SessionManager, execution_id: str, cancel: thread
 
 def run(executor, manager: SessionManager, execution_id: str, cancel: threading.Event):
     state, error, output = "failed", None, None
+    detail = ""
     try:
         output = perform(executor, manager, execution_id, cancel)
         state = "completed"
     except Cancelled:
         state, error = "cancelled", "cancelled"
     except Failed as exc:
-        error = exc.code
+        error, detail = exc.code, exc.detail
     except SessionError as exc:
         error = exc.code if exc.code in ("worker", "budget", "secret", "provider", "assets") else "session"
     except Exception:
@@ -139,7 +142,7 @@ def run(executor, manager: SessionManager, execution_id: str, cancel: threading.
         try:
             with Session(executor.engine) as s:
                 usage = s.scalar(select(db.AgentSession.usage).filter_by(execution_id=execution_id))
-            executor.finish(execution_id, state, error, output, usage)
+            executor.finish(execution_id, state, error, output, usage, detail=detail)
         finally:
             with executor.lock:
                 executor.cancels.pop(execution_id, None)

@@ -41,7 +41,7 @@ from . import exitgate
 from .adapters.acp import AcpAdapter
 from .adapters.base import EFFORTS, Adapter, SessionContext
 from .events import event
-from .execution import OPERATOR, TaskContract, policy_hash
+from .execution import CONTRACT_POLICY_CHANGED, OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
 from . import local as localmode
 from . import baselines, integration, review
@@ -231,14 +231,16 @@ class SessionManager:
             if contract is None or contract.project_id != project_id:
                 raise SessionError("contract", "task sessions need the task's contract")
             if contract.policy_hash != policy_hash(spec):
-                raise SessionError("contract", "execution policy changed since the contract was bound")
+                raise SessionError("contract", CONTRACT_POLICY_CHANGED)
             factory, allowed_models = self._adapter_for(spec, provider, model, mode, contract.role)
             base = contract.base_revision
         elif driver == "review":
             # A reviewer reads one task branch in its own worktree: Plan mode, local mode, bound
             # to the task's contract; the provider may differ from the implementer's (review.py).
-            if contract is None or contract.project_id != project_id or contract.policy_hash != policy_hash(spec):
+            if contract is None or contract.project_id != project_id:
                 raise SessionError("contract", "review sessions need the task's current contract")
+            if contract.policy_hash != policy_hash(spec):
+                raise SessionError("contract", CONTRACT_POLICY_CHANGED)
             if mode != "plan" or not local or len(upstream_branches) != 1 or upstream:
                 raise SessionError("driver", "review sessions are read-only Plan-mode sessions on one local branch")
             factory, allowed_models = self._adapter_for(spec, provider, model, mode, None)

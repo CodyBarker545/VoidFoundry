@@ -2,6 +2,12 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 - T-BE-3 execution policy hash upgrade
+
+For projects with validation configured, policy hash version 2 binds the effective review policy, including the Sprint 1 defaults and T-BE-2 changes. The upgrade intentionally invalidates existing plan and task approvals and bound task contracts. The readiness settings hash also changes, so existing activation records show hashes from the older settings. Re-approve the plan and tasks under the current policy. If the UI calls for a new activation record, record it when the UI offers the next eligible level.
+
+Run creation, scheduling and selective re-execution report an execution policy change when the stored hash identifies it. Task execution and review-session contract checks report the same cause using the existing error codes. Verification for `backend/tests/test_policy_hash.py` was by source review. The orchestrator runs pytest on the lane tree.
+
 ## December 16, 2026 - T-BE-2 review defaults: tolerant loading, opt-out only when off, nested .github
 
 `ReviewPolicy` no longer raises for `mode: "off"` without `opt_out_reason`, so an old catalog entry cannot stop startup. `effective()` keeps review on with the platform defaults and sets `warning`, shown in `GET /tasks` `policy.review_policy.warning` (no catalog warning mechanism exists). The reason replaces the defaults only when `mode` is `off`; `on` plus a reason keeps them, with operator globs added and a lower line threshold respected. Default protected paths now include `**/.github/**`. An existing assertion that `on` plus a reason waives review now uses `mode="off"`. Tests: `backend/tests/test_review_policy.py`.

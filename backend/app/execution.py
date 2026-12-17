@@ -16,6 +16,7 @@ import logging
 import shutil
 import threading
 import time
+from collections.abc import Sequence
 from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
@@ -44,6 +45,7 @@ ACTIVE = ("queued", "running")
 TERMINAL_BAD = ("failed", "cancelled", "blocked")
 WORKSPACE_ROOT = WORKSPACES / "workspaces"
 OPERATOR = "local-operator"
+CONTRACT_POLICY_CHANGED = "execution policy changed since the contract was bound"
 ERRORS = {
     **orch.ERRORS,
     "worker": "The isolated worker is unavailable.",
@@ -125,6 +127,10 @@ class ExecutionOutput(Strict):
 RUNTIME_DEFAULTS = dict(mode_ceiling="plan", max_turns=20, max_tool_calls=400, session_timeout=1800,
                         mode="local", allow_full_access=False, task_mode="ask", agent_bindings={})
 
+# Version 2 binds the effective review policy (Sprint 1 defaults and T-BE-2).
+# Earlier approvals for projects with validation are intentionally stale.
+POLICY_HASH_VERSION = 2
+
 
 def policy_hash(spec) -> str:
     execution = spec.execution.model_dump(mode="json")
@@ -135,6 +141,7 @@ def policy_hash(spec) -> str:
     # A validation profile binds approvals only when one is set, so existing approvals stay valid;
     # changing the checks or the correction limit invalidates them (Milestone D).
     if getattr(spec, "validation", None) is not None:
+        bound["v"] = POLICY_HASH_VERSION
         bound["validation"] = spec.validation.model_dump(mode="json")
         bound["validation"]["review"] = spec.validation.review_policy().model_dump(mode="json")
         bound["validation"]["review_all"] = spec.validation.review is not None
@@ -215,6 +222,17 @@ def valid_approvals(body: PlanBody, approvals, bindings) -> dict[str, str]:
         else:
             state[target] = "pending"
     return state
+
+
+def approval_stale_reason(target: str, fingerprint: str, approvals: Sequence[db.PlanApproval], binding: dict) -> str:
+    """Explain a stale approval using the latest decision for the same content."""
+    rows = [(a.created_at, i, a) for i, a in enumerate(approvals)
+            if a.target == target and a.fingerprint == fingerprint]
+    if rows:
+        old_hash = (max(rows, key=lambda r: r[:2])[2].binding or {}).get("policy_hash")
+        if old_hash is not None and old_hash != binding["policy_hash"]:
+            return "execution policy changed since the approval was recorded"
+    return ""
 
 
 def build_contract(spec, profiles, plan, version, task, base, fingerprint) -> TaskContract:
@@ -450,9 +468,10 @@ class ScopeBusy(Exception):
 
 
 class Failed(Exception):
-    def __init__(self, code):
-        super().__init__(code)
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(detail or code)
         self.code = code
+        self.detail = detail
 
 
 class Executor:
@@ -549,8 +568,11 @@ class Executor:
         if base is None:
             return None, ["Project has no committed base revision"]
         state = valid_approvals(body, approvals, bindings)
+        prints = fingerprints(body)
         if state["plan"] != "approved":
-            problems.append(f"Plan v{plan.current_version} is {state['plan']}, not approved")
+            message = f"Plan v{plan.current_version} is {state['plan']}, not approved"
+            reason = approval_stale_reason("plan", prints["plan"], approvals, bindings["plan"])
+            problems.append(f"{message}: {reason}" if reason else message)
         tasks = {t.key: t for t in body.tasks}
         latest = self.latest(s, plan.id, plan.current_version)
         for key in keys:
@@ -568,7 +590,9 @@ class Executor:
             if not task.write_scope:
                 problems.append(f"{key}: task has no approved write scope")
             if state[key] != "approved":
-                problems.append(f"{key}: approval is {state[key]}")
+                message = f"{key}: approval is {state[key]}"
+                reason = approval_stale_reason(key, prints[key], approvals, bindings[key])
+                problems.append(f"{message}: {reason}" if reason else message)
             done = latest.get(key)
             if done and done.state in ACTIVE:
                 problems.append(f"{key}: already running")
@@ -651,6 +675,9 @@ class Executor:
                     current = build_contract(spec, self.app.state.profiles, plan, source.plan_version,
                                              task, base, prints[task.key]).model_dump(mode="json")
                     if digest(current) != pinned[task.key]:
+                        old_hash = attempts[task.key].contract.get("policy_hash")
+                        if old_hash is not None and old_hash != current["policy_hash"]:
+                            raise reexecution.ReexecutionError("stale_run", CONTRACT_POLICY_CHANGED)
                         raise reexecution.ReexecutionError("stale_run", "The original task contract is no longer current")
             retained = {key: execution_id for key, execution_id in source.selection.get("retained_executions", {}).items()
                         if key not in keys}
@@ -752,7 +779,10 @@ class Executor:
             bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
             state = valid_approvals(body, approvals, bindings)
             if bindings["plan"]["base_revision"] != base or state["plan"] != "approved":
-                run.state, run.detail = "failed", "Plan approval or base revision changed during the run"
+                reason = (approval_stale_reason("plan", fingerprints(body)["plan"], approvals, bindings["plan"])
+                          if state["plan"] == "stale" else "")
+                run.state = "failed"
+                run.detail = reason or "Plan approval or base revision changed during the run"
                 return
         for key in dispatch:
             self.dispatch(run_id, key)
@@ -782,10 +812,11 @@ class Executor:
                     approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
                     bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
                     state = valid_approvals(body, approvals, bindings)
+                    prints = fingerprints(body)
                     attempt = (s.scalar(select(func.max(db.TaskExecution.attempt)).filter_by(
                         plan_id=plan.id, plan_version=run.plan_version, task_key=key)) or 0) + 1
                     contract = build_contract(spec, self.app.state.profiles, plan, run.plan_version, task,
-                                              run.selection["base_revision"], fingerprints(body)[key])
+                                              run.selection["base_revision"], prints[key])
                     chosen = select_assignment(spec, task.role, self.available(), bindings[key].get("assignment"))
                     provider = (chosen["provider"], chosen["model"])
                     # Write-scope lease (C18): parallel tasks never edit the same files, even on
@@ -823,7 +854,14 @@ class Executor:
                             s.execute(update(db.Lease).where(db.Lease.execution_id == ex.id).values(released=True))
                     if problem:
                         ex.state, ex.error, ex.finished_at = "failed", problem, db.now()
-                        self._event(s, ex.id, "failed", ERRORS[problem])
+                        reason = ""
+                        if problem == "approval":
+                            for target in ("plan", key):
+                                if state[target] == "stale":
+                                    reason = approval_stale_reason(target, prints[target], approvals, bindings[target])
+                                    if reason:
+                                        break
+                        self._event(s, ex.id, "failed", reason or ERRORS[problem])
                         execution_id = None
                     else:
                         ex.state, ex.started_at, ex.heartbeat_at = "running", db.now(), db.now()
@@ -999,12 +1037,13 @@ class Executor:
                                branch=patch.manifest.get("branch") if patch else None))
         return result
 
-    def finish(self, execution_id, state, error, output, usage):
+    def finish(self, execution_id, state, error, output, usage, *, detail: str = ""):
         with Session(self.engine) as s, s.begin():
             ex = s.get(db.TaskExecution, execution_id)
             ex.state, ex.error, ex.output, ex.usage, ex.finished_at = state, error, output, usage, db.now()
             s.execute(update(db.Lease).where(db.Lease.execution_id == execution_id).values(released=True))
-            self._event(s, execution_id, state, ERRORS.get(error, "") if error else (output or {}).get("summary"))
+            summary = ERRORS.get(error, "") if error else (output or {}).get("summary")
+            self._event(s, execution_id, state, detail or summary)
             patch = s.scalar(select(db.Patch).filter_by(execution_id=execution_id))
             conversation_id = s.scalar(select(db.Plan.conversation_id).filter_by(id=ex.plan_id))
             role = ex.contract["role"]
@@ -1025,7 +1064,8 @@ class Executor:
                            "in a disposable workspace. It has not been applied to the project."
                            if patch else "No file changes were needed."))
             else:
-                text = f"**{name}** task `{ex.task_key}` (attempt {ex.attempt}) ended **{state}**: {ERRORS.get(error, error)}"
+                reason = detail or ERRORS.get(error, error)
+                text = f"**{name}** task `{ex.task_key}` (attempt {ex.attempt}) ended **{state}**: {reason}"
             self.notify(s, conversation_id, text, dict(route="execution", execution_id=ex.id,
                                                        task_key=ex.task_key, state=state))
 
