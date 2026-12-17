@@ -44,6 +44,10 @@ class ResolveEscalation(Strict):
     note: str | None = Field(default=None, max_length=2000)
 
 
+class ManualReviewRequest(Strict):
+    revision: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class ApproveChange(Strict):
     patch_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     target: str | None = Field(default=None, max_length=100)
@@ -94,16 +98,60 @@ def router(engine):
     def review_view(s, session_id):
         runs = s.scalars(select(db.ReviewRun).filter_by(session_id=session_id)
                          .order_by(db.ReviewRun.attempt)).all()
-        if not runs:
+        manual = s.scalars(select(db.ManualReview).filter_by(session_id=session_id)
+                           .order_by(db.ManualReview.created_at)).all()
+        if not runs and not manual:
             return None
         found = {}
         for f in s.scalars(select(db.ReviewFinding).where(db.ReviewFinding.review_id.in_([r.id for r in runs]))
                            .order_by(db.ReviewFinding.created_at)):
             found.setdefault(f.review_id, []).append(dict(severity=f.severity, path=f.path, line=f.line,
                                                           evidence=f.evidence, rule=f.rule))
-        return [dict(attempt=r.attempt, status=r.status, reason=r.reason, provider=r.provider, model=r.model,
-                     same_provider=r.same_provider, revision=r.revision[:12], seconds=r.seconds,
-                     telemetry=normalize(r.provider, r.usage), findings=found.get(r.id, [])) for r in runs]
+        out = [dict(attempt=r.attempt, status=r.status, reason=r.reason, provider=r.provider, model=r.model,
+                    same_provider=r.same_provider, revision=r.revision[:12], seconds=r.seconds,
+                    telemetry=normalize(r.provider, r.usage), findings=found.get(r.id, []),
+                    review_id=r.id, trigger="automatic", validation_attempt=r.attempt) for r in runs]
+        # Manual reviews (T-BE-9) carry no correction-loop attempt number.
+        out += [dict(attempt=None, status=m.state, reason=m.reason, provider=m.provider, model=m.model,
+                     same_provider=m.same_provider, revision=m.revision[:12], seconds=m.seconds or 0,
+                     telemetry=normalize(m.provider, m.usage) if m.provider else None, findings=m.findings,
+                     review_id=m.id, trigger="manual", validation_attempt=m.validation_attempt) for m in manual]
+        return out
+
+    @api.post("/sessions/{session_id}/review", status_code=202)
+    def start_review(request: Request, project_id: str, session_id: str, data: ManualReviewRequest,
+                     spec=Depends(project)):
+        """Human only: review the kept branch's current tip in the background (contract section 8)."""
+        manager = request.app.state.sessions
+        row = manager.row(session_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(404)
+        try:
+            return manager.start_manual_review(session_id, project_id, spec, data.revision)
+        except (SessionError, GitError, OSError, ValueError) as exc:
+            fail(exc)
+
+    @api.get("/sessions/{session_id}/reviews/{review_id}")
+    def review_state(request: Request, project_id: str, session_id: str, review_id: str, spec=Depends(project)):
+        row = request.app.state.sessions.row(session_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(404)
+        with Session(engine) as s:
+            m = s.get(db.ManualReview, review_id)
+            if m is not None and m.session_id == session_id:
+                return dict(review_id=m.id, session_id=session_id, revision=m.revision,
+                            validation_attempt=m.validation_attempt, trigger="manual", state=m.state,
+                            reason=m.reason, findings=m.findings, provider=m.provider,
+                            started_at=m.created_at, finished_at=m.finished_at)
+            r = s.get(db.ReviewRun, review_id)
+            if r is None or r.session_id != session_id:
+                raise HTTPException(404)
+            found = [dict(severity=f.severity, path=f.path, line=f.line, evidence=f.evidence, rule=f.rule)
+                     for f in s.scalars(select(db.ReviewFinding).filter_by(review_id=r.id)
+                                        .order_by(db.ReviewFinding.created_at))]
+            return dict(review_id=r.id, session_id=session_id, revision=r.revision, validation_attempt=r.attempt,
+                        trigger="automatic", state=r.status, reason=r.reason, findings=found, provider=r.provider,
+                        started_at=r.created_at, finished_at=r.updated_at)
 
     @api.get("/sessions/{session_id}/review")
     def review(request: Request, project_id: str, session_id: str, spec=Depends(project)):
