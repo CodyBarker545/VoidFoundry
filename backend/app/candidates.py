@@ -135,6 +135,33 @@ def half_decided(manager: SessionManager, spec: ProjectSpec, execution: db.TaskE
         return False
 
 
+def pending(session: Session, manager: SessionManager, spec: ProjectSpec,
+            left: db.TaskExecution, right: db.TaskExecution) -> dict | None:
+    """What repeats an interrupted decision, or None when it is ambiguous. Exactly one attempt must
+    have lost its branch (the loser); the other must still have one (the winner, at its tip). The
+    loser's revision is the one its latest validation evidence names: a decision needs passing
+    evidence at the tip, so that is the revision the operator decided on."""
+    gone = [row for row in (left, right) if half_decided(manager, spec, row)]
+    if len(gone) != 1:
+        return None
+    loser = gone[0]
+    winner = right if loser is left else left
+    try:
+        sid = (winner.output or {}).get("session_id") or ""
+        row = manager.row(sid)
+        branch = (row.workspace or {}).get("branch") if row else None
+        tip = branch_tip(spec.root, branch) if branch and row.outcome in KEPT else None
+    except (GitError, OSError, ValueError):
+        return None
+    evidence = session.scalar(select(db.ValidationRun).filter_by(
+        execution_id=loser.id, session_id=(loser.output or {}).get("session_id")).order_by(
+        db.ValidationRun.attempt.desc()).limit(1))
+    if not tip or evidence is None:
+        return None
+    return dict(winner_execution_id=winner.id, loser_execution_id=loser.id,
+                expected_winner_revision=tip, expected_loser_revision=evidence.revision)
+
+
 def utc(moment: datetime) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
@@ -169,9 +196,11 @@ def router(engine):
                                   decision=decision)
             except (SessionError, GitError, OSError, ValueError):
                 if found is None and any(half_decided(manager, spec, row) for row in (left, right)):
+                    extra = pending(session, manager, spec, left, right)
                     raise refuse(409, "decision_incomplete",
                                  "A decision deleted one branch but did not finish recording; "
-                                 "repeat the same decision to complete it") from None
+                                 "repeat the same decision to complete it",
+                                 **(dict(pending=extra) if extra else {})) from None
                 raise HTTPException(409, dict(code="candidate_unavailable",
                                               detail="Both candidates must have kept task branches")) from None
 

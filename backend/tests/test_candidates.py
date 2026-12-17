@@ -341,3 +341,29 @@ def test_identical_repeat_after_the_winner_was_merged_returns_the_stored_result(
     p.manager._update(p.mock.sid, outcome="merged")
     again = post(p, p.mock, p.codex)
     assert again.status_code == 200 and again.json() == first.json()
+
+
+def test_incomplete_decision_carries_what_repeats_it(pair, monkeypatch):
+    p = pair
+    real_utc, calls = candidates.utc, []
+
+    def utc_once(moment):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("database went away")
+        return real_utc(moment)
+    monkeypatch.setattr(candidates, "utc", utc_once)
+    assert post(p, p.mock, p.codex).status_code == 500
+    url = f"/api/projects/{p.pid}/tasks/{p.mock.execution}/candidate-comparison"
+    stuck = p.client.get(url, params=dict(other_execution_id=p.codex.execution))
+    detail = stuck.json()["detail"]
+    assert stuck.status_code == 409 and detail["code"] == "decision_incomplete"
+    assert detail["pending"] == dict(winner_execution_id=p.mock.execution, loser_execution_id=p.codex.execution,
+                                     expected_winner_revision=p.mock.revision, expected_loser_revision=p.codex.revision)
+    pending = detail["pending"]
+    again = p.client.post(f"/api/projects/{p.pid}/tasks/{pending['winner_execution_id']}/candidate-decision", json=dict(
+        other_execution_id=pending["loser_execution_id"], winner_execution_id=pending["winner_execution_id"],
+        expected_winner_revision=pending["expected_winner_revision"],
+        expected_loser_revision=pending["expected_loser_revision"]))
+    assert again.status_code == 200, again.text
+    assert state(p, p.codex) == ("discarded", "", 1)

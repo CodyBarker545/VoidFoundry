@@ -128,6 +128,8 @@ class SessionManager:
         self.lock = threading.Lock()
         # Serializes approve, revoke and the approval check plus merge or integration (D).
         self.merge_lock = threading.RLock()
+        # Manual review workers by review id (daemon threads owned by the manager, T-BE-9).
+        self.manual_workers: dict[str, threading.Thread] = {}
 
     def worker_for(self, spec) -> Worker:
         """execution.mode picks the worker. Without a local worker everything uses `worker`."""
@@ -603,6 +605,108 @@ class SessionManager:
             raise SessionError("state", "no branch is waiting for review in this session")
         return row, WorkspaceRef.model_validate(row.workspace)
 
+    # ------------------------------------------------------------ manual review (T-BE-9, contract section 8)
+    def start_manual_review(self, sid: str, project_id: str, spec, revision: str) -> dict:
+        """Operator-requested review of the kept branch's current tip. Every precondition is checked
+        and the "running" record created under `merge_lock` (the lock that already serializes the
+        other branch actions, so a merge or discard cannot slip between the tip check and the
+        record, and two requests cannot both start). The worker runs outside the lock."""
+        from .projects import ReviewPolicy
+
+        with self.merge_lock:
+            spec = self.projects.get(project_id, spec)
+            row, ref = self.kept(sid, project_id)
+            if not row.execution_id:
+                raise SessionError("state", "only a task branch can be reviewed")
+            try:
+                tip = localmode.branch_tip(spec.root, ref.branch)
+            except (GitError, ValueError):
+                tip = None
+            if tip != revision:
+                raise SessionError("branch_changed", "the branch changed since it was shown; reload it")
+            with Session(self.engine) as s:
+                attempt = None
+                if spec.validation is not None:
+                    attempt = s.scalar(select(db.ValidationRun.attempt).filter_by(
+                        session_id=sid, revision=revision, passed=True).order_by(db.ValidationRun.attempt.desc()).limit(1))
+                    if attempt is None:
+                        raise SessionError("validation_missing", "this revision has no passing validation")
+                if s.scalar(select(db.ManualReview.id).filter_by(session_id=sid, state="running").limit(1)):
+                    raise SessionError("review_active", "a review of this branch is already running")
+                done = ("passed", "findings")
+                if (s.scalar(select(db.ManualReview.id).where(
+                        db.ManualReview.session_id == sid, db.ManualReview.revision == revision,
+                        db.ManualReview.state.in_(done)).limit(1))
+                        or s.scalar(select(db.ReviewRun.id).where(
+                            db.ReviewRun.session_id == sid, db.ReviewRun.revision == revision,
+                            db.ReviewRun.status.in_(done)).limit(1))):
+                    raise SessionError("already_reviewed", "this revision already has a completed review")
+                execution = s.get(db.TaskExecution, row.execution_id)
+                contract = TaskContract.model_validate(execution.contract)
+            policy = spec.validation.review_policy() if spec.validation is not None else ReviewPolicy().effective()
+            choice = review.select(spec, row.provider, row.model, set(self.adapters))
+            if choice.same_provider:
+                try:
+                    _, files, lines = review.branch_diff(spec.root, row.base_revision, revision)
+                except (GitError, OSError, ValueError):
+                    raise SessionError("branch_changed", "the branch diff could not be computed") from None
+                if review.needs_cross_provider(policy, files, lines):
+                    raise SessionError("no_other_provider",
+                                       "this change needs a reviewer from another provider and none is available")
+            with Session(self.engine) as s, s.begin():
+                record = db.ManualReview(project_id=project_id, session_id=sid, revision=revision, state="running",
+                                         validation_attempt=attempt, provider=choice.provider, model=choice.model,
+                                         same_provider=choice.same_provider, findings=[])
+                s.add(record)
+                s.flush()
+                review_id = record.id
+            worker = threading.Thread(
+                target=self._manual_review, daemon=True, name=f"vf-review-{review_id[:8]}",
+                args=(review_id, spec, contract, policy, ref.branch, revision, row.base_revision,
+                      row.provider, row.model, sid))
+            self.manual_workers[review_id] = worker
+            try:
+                worker.start()
+            except Exception:
+                log.exception("manual review %s could not be started", review_id)
+                self.manual_workers.pop(review_id, None)
+                self._finish_manual_review(review_id, dict(state="failed", reason="the review could not be started"))
+                raise SessionError("review_start_failed", "the review could not be started") from None
+        return dict(review_id=review_id, session_id=sid, revision=revision, validation_attempt=attempt,
+                    trigger="manual", state="running")
+
+    def _manual_review(self, review_id, spec, contract, policy, branch, revision, base, implementer,
+                       implementer_model, sid) -> None:
+        """Background worker. Whatever happens, the record ends in a terminal state."""
+        try:
+            outcome = review.run(self, spec, contract, policy=policy, task_sid=sid, branch=branch,
+                                 revision=revision, base=base, implementer=implementer,
+                                 implementer_model=implementer_model, cancel=threading.Event())
+            values = dict(state=outcome.status, reason=outcome.reason, provider=outcome.provider,
+                          model=outcome.model, same_provider=outcome.same_provider,
+                          review_session_id=outcome.session_id, seconds=outcome.seconds,
+                          findings=[f.model_dump(mode="json") for f in outcome.findings],
+                          usage=review.usage_of(self, outcome))
+        except Exception:
+            log.exception("manual review %s stopped unexpectedly", review_id)
+            values = dict(state="failed", reason="the review stopped unexpectedly")
+        try:
+            self._finish_manual_review(review_id, values)
+        except Exception:
+            log.exception("manual review %s could not be recorded", review_id)
+            try:
+                self._finish_manual_review(review_id, dict(state="failed", reason="the review result could not be recorded"))
+            except Exception:
+                log.exception("manual review %s left running", review_id)
+        finally:
+            self.manual_workers.pop(review_id, None)
+
+    def _finish_manual_review(self, review_id: str, values: dict) -> None:
+        with Session(self.engine) as s, s.begin():
+            s.execute(update(db.ManualReview).where(db.ManualReview.id == review_id,
+                                                    db.ManualReview.state == "running")
+                      .values(finished_at=db.now(), **values))
+
     # ------------------------------------------------------------ change approval (D)
     def profile_version(self, sid: str, profiles) -> str | None:
         """Current version of the task's specialist profile; None for workbench sessions."""
@@ -680,11 +784,21 @@ class SessionManager:
             raise error from None
         if review.needs_cross_provider(policy, files, lines):
             with Session(self.engine) as s:
-                outcome = s.scalar(select(db.ReviewRun).filter_by(session_id=sid, revision=binding["revision"])
-                                   .order_by(db.ReviewRun.created_at.desc()).limit(1))
-                if outcome is None or outcome.status == "failed" or outcome.same_provider:
+                # The most recent completed review of this exact revision decides, automatic or
+                # manual ("running" never counts). It must have passed or found only non-blocking
+                # issues, run on another provider than the implementer, and have no blocking finding.
+                done = [(r.created_at, r.status, r.same_provider,
+                         bool(s.scalar(select(db.ReviewFinding.id).filter_by(review_id=r.id, severity="blocking").limit(1))))
+                        for r in s.scalars(select(db.ReviewRun).filter_by(session_id=sid, revision=binding["revision"]))]
+                done += [(m.finished_at or m.created_at, m.state, bool(m.same_provider),
+                          any(f.get("severity") == "blocking" for f in m.findings or ()))
+                         for m in s.scalars(select(db.ManualReview).where(
+                             db.ManualReview.session_id == sid, db.ManualReview.revision == binding["revision"],
+                             db.ManualReview.state.in_(("passed", "findings", "failed"))))]
+                if not done:
                     raise error
-                if s.scalar(select(db.ReviewFinding.id).filter_by(review_id=outcome.id, severity="blocking").limit(1)):
+                _, status, same_provider, blocking = max(done, key=lambda item: item[0])
+                if status == "failed" or same_provider or blocking:
                     raise error
 
     def _require_validation_evidence(self, sid, spec, binding):
@@ -933,6 +1047,9 @@ class SessionManager:
         with Session(self.engine) as s, s.begin():
             s.execute(update(db.AgentSession).where(db.AgentSession.state.in_(LIVE_STATES))
                       .values(state="interrupted", error="interrupted", ended_at=db.now()))
+            # A manual review has no worker after a restart: it can never finish, so it fails.
+            s.execute(update(db.ManualReview).where(db.ManualReview.state == "running")
+                      .values(state="failed", reason="interrupted", finished_at=db.now()))
             known = set(project_ids) | set(s.scalars(select(db.AgentSession.project_id).distinct()))
             kept = {}
             for pid, sid in s.execute(select(db.AgentSession.project_id, db.AgentSession.id).where(

@@ -334,6 +334,28 @@ class ReviewRun(Base):
     __table_args__ = (UniqueConstraint("execution_id", "attempt"),)
 
 
+class ManualReview(Base):
+    """One operator-requested review of a kept task branch (contract section 8). Separate from
+    ReviewRun so it never takes or renumbers a correction-loop (execution_id, attempt) slot.
+    Created in state "running" when requested; findings are the schema-checked review findings."""
+    __tablename__ = "manual_reviews"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)          # the task session
+    review_session_id = col(ForeignKey("agent_sessions.id"))                   # the reviewer's own session
+    revision = col(String, nullable=False)
+    validation_attempt = col(Integer)           # the passing validation attempt of this revision
+    state = col(String, nullable=False, default="running")   # running, passed, findings, failed
+    reason = col(String)
+    provider = col(String)
+    model = col(String)
+    same_provider = col(Boolean)
+    findings = col(JSON, nullable=False, default=list)
+    usage = col(JSON)
+    seconds = col(Integer)
+    finished_at = col(DateTime)
+    __table_args__ = (Index("ix_manual_reviews_session", "session_id", "revision"),)
+
+
 class ReviewFinding(Base):
     """One structured finding of a review run (replaces the legacy review_findings for D)."""
     __tablename__ = "review_run_findings"
