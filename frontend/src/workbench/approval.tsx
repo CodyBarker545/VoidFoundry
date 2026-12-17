@@ -104,6 +104,7 @@ function ManualReview({ url, revision, busy, refresh }: {
         else {
           setResult(review);
           setReviewId(null);
+          void refresh();
         }
       } catch (e) {
         if (controller.signal.aborted) return;
@@ -114,7 +115,7 @@ function ManualReview({ url, revision, busy, refresh }: {
     }
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [url, reviewId]);
+  }, [url, reviewId, refresh]);
 
   async function requestReview() {
     const signal = lifetime.current?.signal;

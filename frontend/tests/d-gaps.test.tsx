@@ -17,7 +17,7 @@ function mount(view: React.ReactNode) {
   return render(<QueryClientProvider client={new QueryClient()}>{view}</QueryClientProvider>);
 }
 
-function mock(handler: (path: string, method: string, body: unknown) => Response) {
+function mock(handler: (path: string, method: string, body: unknown) => Response | Promise<Response>) {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
     expect(new Headers(init?.headers).get("X-Void-Foundry")).toBe("local");
     return handler(path, init?.method ?? "GET", init?.body ? JSON.parse(String(init.body)) : undefined);
@@ -231,6 +231,86 @@ test("shows a candidate decision conflict detail", async () => {
   expect((await screen.findByRole("alert")).textContent).toBe("Accept the regression first.");
 });
 
+const incompleteMessage = "The candidate decision is incomplete.";
+function incompleteDecision(winner?: typeof candidateA, loser?: typeof candidateA) {
+  const pending = winner && loser ? {
+    winner_execution_id: winner.execution_id, loser_execution_id: loser.execution_id,
+    expected_winner_revision: winner.revision, expected_loser_revision: loser.revision,
+  } : undefined;
+  return Response.json({
+    detail: { code: "decision_incomplete", detail: incompleteMessage, pending },
+  }, { status: 409 });
+}
+
+test.each([
+  { winner: candidateA, loser: candidateB },
+  { winner: candidateB, loser: candidateA },
+])("finishes the pending decision for $winner.execution_id on click and reloads the comparison", async ({ winner, loser }) => {
+  const requests: unknown[] = [];
+  const fetch = mock((path, method, body) => {
+    requests.push({ path, method, body });
+    if (method === "POST") return Response.json({
+      winner, loser: { ...loser, outcome: "discarded" }, decided_by: "local-operator", decided_at: stamp,
+    });
+    return requests.length === 1 ? incompleteDecision(winner, loser) : Response.json({
+      candidates: [candidateA, candidateB],
+      decision: { winner_execution_id: winner.execution_id, decided_at: stamp },
+    });
+  });
+  compareCandidates();
+  const finish = await screen.findByRole("button", {
+    name: `Finish the decision (keep ${winner.execution_id} at ${winner.revision.slice(0, 10)})`,
+  });
+  expect(screen.getByRole("alert").textContent).toBe(incompleteMessage);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fireEvent.click(finish);
+  const decision = (await screen.findByText(stamp)).closest<HTMLElement>('[role="status"]')!;
+  expect(decision.textContent).toContain(`Winner: ${winner.branch}`);
+  expect(decision.textContent).toContain(`Discarded: ${loser.branch}`);
+  expect(screen.queryByRole("button", { name: /Finish the decision/ })).toBeNull();
+  expect(requests).toEqual([
+    { path: candidateUrl, method: "GET", body: undefined },
+    { path: decisionUrl, method: "POST", body: {
+      other_execution_id: "second", winner_execution_id: winner.execution_id,
+      expected_winner_revision: winner.revision, expected_loser_revision: loser.revision,
+    } },
+    { path: candidateUrl, method: "GET", body: undefined },
+  ]);
+});
+
+test.each([
+  { code: "stale_revision", detail: "The kept revision changed.", status: 409 },
+  { code: "decision_record_failed", detail: "Could not record the decision.", status: 500 },
+])("shows a pending decision submission failure for $code without retrying", async ({ code, detail, status }) => {
+  const fetch = mock((path, method) => {
+    if (method === "GET") {
+      expect(path).toBe(candidateUrl);
+      return incompleteDecision(candidateB, candidateA);
+    }
+    expect(path).toBe(decisionUrl);
+    return Response.json({ detail: { code, detail } }, { status });
+  });
+  compareCandidates();
+  const finish = await screen.findByRole<HTMLButtonElement>("button", { name: /Finish the decision/ });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  fireEvent.click(finish);
+  expect((await screen.findByText(detail)).getAttribute("role")).toBe("alert");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(finish.disabled).toBe(false);
+});
+
+test("explains an incomplete decision without offering to finish when pending details are absent", async () => {
+  const fetch = mock((path, method) => {
+    expect({ path, method }).toEqual({ path: candidateUrl, method: "GET" });
+    return incompleteDecision();
+  });
+  compareCandidates();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe(`${incompleteMessage} The decision can be finished from the comparison page once the server reports which branch was kept.`);
+  expect(screen.queryByRole("button", { name: /Finish the decision/ })).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 const sessionUrl = `${base}/sessions/s1`;
 const review: Review = {
   outcome: "proposed", reviews: null, approval: {
@@ -246,10 +326,13 @@ function mountBranch() {
   return render(<BranchActions base={base} sessionId="s1" branch="vf/s1" findings={[]} onDone={vi.fn()} />);
 }
 
-test.each(["passed", "findings", "failed"])("polls the accepted manual review id until %s", async (state) => {
+test.each(["passed", "findings", "failed"])("polls the manual review until %s and refreshes approval once", async (state) => {
   let polls = 0;
+  let approvalReads = 0;
   mock((path, method, body) => {
-    if (path === `${sessionUrl}/review` && method === "GET") return Response.json(review);
+    if (path === `${sessionUrl}/review` && method === "GET") return Response.json(++approvalReads === 1 ? review : {
+      ...review, reviews: [{ review_id: queuedReview.review_id, trigger: "manual", status: state }],
+    });
     if (method === "POST") {
       expect(path).toBe(`${sessionUrl}/review`);
       expect(body).toEqual({ revision });
@@ -274,15 +357,18 @@ test.each(["passed", "findings", "failed"])("polls the accepted manual review id
   expect(request.disabled).toBe(true);
   expect(screen.getByRole("status").textContent).toBe("Manual review running…");
   expect(polls).toBe(1);
+  expect(approvalReads).toBe(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
   const result = within(screen.getByRole("status"));
   expect(result.getByText(new RegExp(`Manual review ${state}`))).toBeTruthy();
   if (state === "failed") expect(result.getByText("Reviewer session ended early.")).toBeTruthy();
   if (state === "findings") expect(result.getByText(/Handle empty input/)).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.getByText(`Manual review: ${state}`)).toBeTruthy();
   expect(request.disabled).toBe(false);
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
   expect(polls).toBe(2);
+  expect(approvalReads).toBe(2);
 });
 
 test("stops polling the manual review id on unmount", async () => {
@@ -303,6 +389,28 @@ test("stops polling the manual review id on unmount", async () => {
   expect(polls()[0][1]?.signal?.aborted).toBe(true);
   await vi.advanceTimersByTimeAsync(3000);
   expect(polls()).toHaveLength(1);
+});
+
+test("does not refresh approval when an in-flight manual review poll finishes after unmount", async () => {
+  let finishPoll!: (response: Response) => void;
+  const pendingPoll = new Promise<Response>(resolve => { finishPoll = resolve; });
+  const fetch = mock((path, method) => {
+    if (method === "POST") return Response.json(queuedReview, { status: 202 });
+    if (path === reviewUrl) return pendingPoll;
+    return Response.json(review);
+  });
+  const { unmount } = mountBranch();
+  const request = await screen.findByRole("button", { name: "Request review" });
+  await act(async () => { fireEvent.click(request); });
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual([`${sessionUrl}/review`, `${sessionUrl}/review`, reviewUrl]);
+  unmount();
+  await act(async () => {
+    finishPoll(Response.json({
+      ...queuedReview, state: "passed", reason: null, findings: [], provider: "claude",
+      started_at: stamp, finished_at: stamp,
+    }));
+  });
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
 
 test.each([

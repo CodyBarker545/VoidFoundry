@@ -1,7 +1,6 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import type { Execution } from "../Execution";
-import { jsonCall } from "../integrations/http";
 import { ApprovalError, approvalCall } from "../workbench/approval";
 
 type Candidate = {
@@ -23,6 +22,15 @@ type DecisionResult = {
 };
 type Comparison = { candidates: [Candidate, Candidate]; decision: Decision | null };
 type ChangedSides = { changed?: ("winner" | "loser")[] };
+type PendingDecision = {
+  winner_execution_id: string;
+  loser_execution_id: string;
+  expected_winner_revision: string;
+  expected_loser_revision: string;
+};
+type PendingDetails = { pending?: PendingDecision };
+type DecisionRequest = Omit<PendingDecision, "loser_execution_id"> & { other_execution_id: string };
+type DecisionSubmission = { request: DecisionRequest; branches?: Record<"winner" | "loser", string> };
 
 export function CandidateComparison({ projectId, execution, executions }: {
   projectId: string; execution: Execution; executions: Execution[];
@@ -33,39 +41,46 @@ export function CandidateComparison({ projectId, execution, executions }: {
   const choices = executions.filter(e => e.id !== execution.id && e.task_key === execution.task_key
     && e.base_revision === execution.base_revision && e.provider !== execution.provider);
   const preview = useMutation({
-    mutationFn: (id: string) => jsonCall<Comparison>(
-      `${url}/candidate-comparison?` + new URLSearchParams({ other_execution_id: id }), {}),
+    mutationFn: (id: string) => approvalCall<Comparison>(
+      `${url}/candidate-comparison?` + new URLSearchParams({ other_execution_id: id })),
   });
   const pick = useMutation({
-    mutationFn: ({ otherId, winner, loser }: { otherId: string; winner: Candidate; loser: Candidate }) =>
-      approvalCall<DecisionResult>(`${url}/candidate-decision`, {
-        other_execution_id: otherId,
-        winner_execution_id: winner.execution_id,
-        expected_winner_revision: winner.revision,
-        expected_loser_revision: loser.revision,
-      }),
-    onError: (error, { otherId, winner, loser }) => {
-      if (error instanceof ApprovalError && error.status === 409 && error.code === "stale_revision") {
+    mutationFn: ({ request }: DecisionSubmission) => approvalCall<DecisionResult>(`${url}/candidate-decision`, request),
+    retry: false,
+    onSuccess: (_, { request, branches }) => {
+      if (!branches) {
+        setOther(request.other_execution_id);
+        preview.mutate(request.other_execution_id);
+      }
+    },
+    onError: (error, { request, branches }) => {
+      if (branches && error instanceof ApprovalError && error.status === 409 && error.code === "stale_revision") {
         const body = error.body as ChangedSides & { detail?: ChangedSides };
         const changed = body.changed ?? body.detail?.changed ?? [];
-        const branches = changed.map(side => `${side} (${side === "winner" ? winner.branch : loser.branch})`);
-        const notice = branches.length
-          ? `Changed revisions: ${branches.join(", ")}. Review the updated comparison before confirming.`
+        const changedBranches = changed.map(side => `${side} (${branches[side]})`);
+        const notice = changedBranches.length
+          ? `Changed revisions: ${changedBranches.join(", ")}. Review the updated comparison before confirming.`
           : "A candidate revision changed. Review the updated comparison before confirming.";
         setChangedNotice(`${error.message} ${notice}`);
-        preview.mutate(otherId);
+        preview.mutate(request.other_execution_id);
       }
     },
   });
   if (!choices.length) return null;
   const comparison = preview.variables === other ? preview.data : undefined;
   const candidates = comparison?.candidates;
-  const decision = pick.data ? {
-    winner_execution_id: pick.data.winner.execution_id, decided_at: pick.data.decided_at,
+  const previewError = preview.error;
+  const incomplete = previewError instanceof ApprovalError && previewError.status === 409
+    && previewError.code === "decision_incomplete";
+  const pending = incomplete ? (previewError.body as { detail?: PendingDetails }).detail?.pending : undefined;
+  const picked = pick.variables?.branches ? pick.data : undefined;
+  const decision = picked ? {
+    winner_execution_id: picked.winner.execution_id, decided_at: picked.decided_at,
   } : comparison?.decision;
-  const winnerBranch = pick.data?.winner.branch ?? candidates?.find(c => c.execution_id === decision?.winner_execution_id)?.branch;
-  const loserBranch = pick.data?.loser.branch ?? candidates?.find(c => c.execution_id !== decision?.winner_execution_id)?.branch;
-  const stale = pick.error instanceof ApprovalError && pick.error.status === 409 && pick.error.code === "stale_revision";
+  const winnerBranch = picked?.winner.branch ?? candidates?.find(c => c.execution_id === decision?.winner_execution_id)?.branch;
+  const loserBranch = picked?.loser.branch ?? candidates?.find(c => c.execution_id !== decision?.winner_execution_id)?.branch;
+  const stale = pick.variables?.branches && pick.error instanceof ApprovalError
+    && pick.error.status === 409 && pick.error.code === "stale_revision";
   const changedFiles = (candidate: Candidate) => {
     const patch = executions.find(e => e.id === candidate.execution_id)?.patch;
     return patch?.sha256 === candidate.patch_sha256 ? patch.files : "Unavailable";
@@ -84,7 +99,18 @@ export function CandidateComparison({ projectId, execution, executions }: {
     <button type="button" disabled={!choices.some(e => e.id === other) || preview.isPending || pick.isPending || !!decision}
       onClick={() => { pick.reset(); preview.mutate(other); }}>Compare candidates</button>
     {preview.isPending && <p role="status">Loading candidate comparison…</p>}
-    {preview.error && <p role="alert">{preview.error.message}</p>}
+    {previewError && <p role={pending && pick.error ? undefined : "alert"}>{previewError.message}
+      {incomplete && !pending && " The decision can be finished from the comparison page once the server reports which branch was kept."}
+    </p>}
+    {pending && <button type="button" disabled={pick.isPending} onClick={() => {
+      setChangedNotice("");
+      pick.mutate({ request: {
+        other_execution_id: pending.winner_execution_id === execution.id ? pending.loser_execution_id : pending.winner_execution_id,
+        winner_execution_id: pending.winner_execution_id,
+        expected_winner_revision: pending.expected_winner_revision,
+        expected_loser_revision: pending.expected_loser_revision,
+      } });
+    }}>Finish the decision (keep {pending.winner_execution_id} at {pending.expected_winner_revision.slice(0, 10)})</button>}
     {pick.error && !stale && <p role="alert">{pick.error.message}</p>}
     {changedNotice && <p role="status">{changedNotice}</p>}
     {pick.isPending && <p role="status">Recording candidate decision…</p>}
@@ -110,7 +136,13 @@ export function CandidateComparison({ projectId, execution, executions }: {
               onClick={() => {
                 if (window.confirm(`Keep ${winner.branch}? This will delete branch ${loser.branch}.`)) {
                   setChangedNotice("");
-                  pick.mutate({ otherId: other, winner, loser });
+                  pick.mutate({
+                    request: {
+                      other_execution_id: other, winner_execution_id: winner.execution_id,
+                      expected_winner_revision: winner.revision, expected_loser_revision: loser.revision,
+                    },
+                    branches: { winner: winner.branch, loser: loser.branch },
+                  });
                 }
               }}>Keep this one</button>
           </td>;
