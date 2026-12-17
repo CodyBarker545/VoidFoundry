@@ -1,7 +1,29 @@
-﻿import { useCallback, useEffect, useRef, useState } from "react";
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { HttpError, jsonCall } from "../integrations/http";
 
 export type ReviewFinding = { severity: string; path: string | null; line: number | null; rule: string | null; evidence: string | null };
-export type Review = { escalation?: import("../escalation/EscalationPanel").Escalation | null; outcome: string | null; findings?: ReviewFinding[]; reviews: { attempt: number; status: string; reason: string | null; provider: string; model: string | null; same_provider: boolean; revision: string | null; seconds: number | null; telemetry: unknown; findings: ReviewFinding[] }[] | null; approval: { required: boolean; state: string; stale: boolean | string[]; patch_sha256: string; revision: string; target: string; approved: boolean } | null };
+type ReviewIdentity = {
+  review_id: string; session_id: string; revision: string;
+  validation_attempt: number | null; trigger: "manual" | "automatic";
+};
+type QueuedReview = ReviewIdentity & { trigger: "manual"; state: "running" };
+type ReviewResult = ReviewIdentity & {
+  state: "running" | "passed" | "findings" | "failed";
+  reason: string | null; findings: ReviewFinding[]; provider: string | null;
+  started_at: string; finished_at: string | null;
+};
+type ReviewAttempt = {
+  attempt?: number; review_id?: string; trigger?: ReviewIdentity["trigger"]; validation_attempt?: number | null;
+  status: string; reason: string | null; provider: string | null; model: string | null;
+  same_provider: boolean; revision: string | null; seconds: number | null; telemetry: unknown; findings: ReviewFinding[];
+};
+export type Review = {
+  escalation?: import("../escalation/EscalationPanel").Escalation | null;
+  outcome: string | null; findings?: ReviewFinding[]; reviews: ReviewAttempt[] | null;
+  approval: { required: boolean; state: string; stale: boolean | string[]; patch_sha256: string;
+    revision: string; target: string; approved: boolean } | null;
+};
+type ApprovalView = Review & { manualReview?: { url: string; refresh: () => Promise<void> } };
 export type Conflict = { code: string; detail: unknown };
 const messages: Record<string, string> = { approval_missing: "Approval is required before merging.", approval_stale: "Approval is stale. Review the updated change and approve it again.", approval_revoked: "Approval was revoked. Approve the change again.", changed: "The change has changed. Refresh the review.", target: "The target branch is invalid or has changed.", state: "The session is not ready for this action.", findings: "Confirm the review findings first.", empty: "There are no changes to integrate.", dirty_target: "The target branch has uncommitted changes.", exists: "The integration branch already exists.", git: "Git refused the operation.", integration_record_failed: "Operator action needed. The change was written to the repository, but no integration record was saved, so post-merge validation and Revert are unavailable here. Inspect the target branch in the repository." };
 export const OPERATOR_PREFIX = "Operator action needed.";
@@ -20,7 +42,7 @@ export function conflictMessage(body: unknown): string {
   return (messages[code] || (typeof detail === "string" ? detail : fallback)) + ((code === "approval_stale" || code === "integration_record_failed") && suffix ? " " + suffix : "");
 }
 export class ApprovalError extends Error {
-  constructor(readonly status: number, readonly code: string, body: unknown) {
+  constructor(readonly status: number, readonly code: string, readonly body: unknown) {
     super(conflictMessage(body));
   }
 }
@@ -48,19 +70,100 @@ function approvalLabel(approval: Review["approval"]) {
   return approval.approved || approval.state === "approved" ? "Approved" : "Required and missing";
 }
 
+function ReviewFindings({ findings }: { findings: ReviewFinding[] }) {
+  return <ul>{findings.map((f, i) => <li key={i}>
+    {f.severity} · {f.path}{f.line != null && `:${f.line}`} · {f.rule} · {f.evidence}
+  </li>)}</ul>;
+}
+
+function ManualReview({ url, revision, busy, refresh }: {
+  url: string; revision: string; busy: boolean; refresh: () => Promise<void>;
+}) {
+  const [submitting, setSubmitting] = useState(false);
+  const [reviewId, setReviewId] = useState<string | null>(null);
+  const [result, setResult] = useState<ReviewResult | null>(null);
+  const [error, setError] = useState("");
+  const lifetime = useRef<AbortController | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!reviewId) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const endpoint = `${url}/reviews/${encodeURIComponent(reviewId)}`;
+    async function poll() {
+      try {
+        const review = await jsonCall<ReviewResult>(endpoint, {}, "GET", undefined, controller.signal);
+        if (controller.signal.aborted) return;
+        setError("");
+        if (review.state === "running") timer = setTimeout(poll, 1000);
+        else {
+          setResult(review);
+          setReviewId(null);
+        }
+      } catch (e) {
+        if (controller.signal.aborted) return;
+        setError((e as Error).message);
+        if (e instanceof HttpError && (e.status === 403 || e.status === 404)) setReviewId(null);
+        else timer = setTimeout(poll, 1000);
+      }
+    }
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [url, reviewId]);
+
+  async function requestReview() {
+    const signal = lifetime.current?.signal;
+    setSubmitting(true);
+    setError("");
+    try {
+      const queued = await jsonCall<QueuedReview>(`${url}/review`, {}, "POST", { revision }, signal);
+      if (!signal?.aborted) {
+        setResult(null);
+        setReviewId(queued.review_id);
+      }
+    } catch (e) {
+      if (signal?.aborted) return;
+      setError((e as Error).message);
+      if (e instanceof HttpError && e.status === 409 && e.code === "branch_changed") await refresh();
+    } finally {
+      if (!signal?.aborted) setSubmitting(false);
+    }
+  }
+
+  return <>
+    <p>Branch tip: <code>{revision}</code></p>
+    <button type="button" disabled={busy || submitting || reviewId !== null}
+      onClick={() => void requestReview()}>Request review</button>
+    {submitting && <p role="status">Requesting review…</p>}
+    {reviewId && <p role="status">Manual review running…</p>}
+    {error && <p role="alert">{error}</p>}
+    {result && <div role="status">
+      <p>Manual review {result.state} for <code>{result.revision}</code>{result.provider && <> · {result.provider}</>}.</p>
+      {result.reason && <p>{result.reason}</p>}
+      {result.findings.length > 0 && <ReviewFindings findings={result.findings} />}
+    </div>}
+  </>;
+}
+
 export function ChangeApproval({ review, onApprove, onRevoke, busy, detail }: {
-  review: Review; onApprove: () => void; onRevoke: () => void; busy: boolean; detail?: string;
+  review: ApprovalView; onApprove: () => void; onRevoke: () => void; busy: boolean; detail?: string;
 }) {
   const a = review.approval;
   return <section aria-label="Change approval">
     <h4>Reviews</h4>
-    {(review.reviews ?? []).map((r, i) => <section key={i}>
-      <p>Attempt {r.attempt}: {r.status} · {r.provider} · {r.model || "Default model"} {r.same_provider && <strong>Same provider</strong>}</p>
+    {(review.reviews ?? []).map((r, i) => <section key={r.review_id ?? i}>
+      <p>{r.trigger === "manual" ? "Manual review" : `Attempt ${r.attempt}`}: {r.status}
+        {r.provider && <> · {r.provider} · {r.model || "Default model"}</>} {r.same_provider && <strong>Same provider</strong>}</p>
       {r.reason && <p>{r.reason}</p>}
-      <ul>{(r.findings ?? []).map((f, j) => <li key={j}>
-        {f.severity} · {f.path}{f.line != null && `:${f.line}`} · {f.rule} · {f.evidence}
-      </li>)}</ul>
+      <ReviewFindings findings={r.findings ?? []} />
     </section>)}
+    {review.manualReview && a?.revision && <ManualReview key={review.manualReview.url}
+      {...review.manualReview} revision={a.revision} busy={busy} />}
     <p>Approval: {approvalLabel(a)}</p>
     {Array.isArray(a?.stale) && a.stale.length > 0 && <p>Changed fields: {a.stale.join(", ")}</p>}
     {detail && <p role="alert">{detail}</p>}
@@ -72,7 +175,7 @@ export function ChangeApproval({ review, onApprove, onRevoke, busy, detail }: {
   </section>;
 }
 
-export function useChangeApproval(url: string, refreshVersion = 0) {
+export function useChangeApproval(url: string, refreshVersion?: number) {
   const [snapshot, setSnapshot] = useState<{ url: string; review: Review } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -98,6 +201,11 @@ export function useChangeApproval(url: string, refreshVersion = 0) {
     setBusy(false);
     return () => { generation.current++; };
   }, [url]);
+  const view = useMemo<ApprovalView | null>(() => {
+    // Task branch actions use the unversioned call. Workbench diffs pass their refresh version.
+    const keptTask = refreshVersion === undefined && (review?.outcome === "proposed" || review?.outcome === "blocked");
+    return keptTask && review ? { ...review, manualReview: { url, refresh } } : review;
+  }, [refreshVersion, review, url, refresh]);
   useEffect(() => { void refresh(); }, [refresh, refreshVersion]);
 
   async function action<T>(path: string, data: unknown) {
@@ -118,5 +226,5 @@ export function useChangeApproval(url: string, refreshVersion = 0) {
     if (review?.approval) return action<{ target: string; state: string; patch_sha256: string }>(
       "/approval", { patch_sha256: review.approval.patch_sha256, target });
   }
-  return { review, error, busy, refresh, approve, revoke: () => action("/approval/revoke", {}) };
+  return { review: view, error, busy, refresh, approve, revoke: () => action("/approval/revoke", {}) };
 }
