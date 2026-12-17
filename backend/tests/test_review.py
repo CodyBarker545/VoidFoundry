@@ -1,5 +1,6 @@
 """Milestone D independent review (review.py) wired into task runs. Local mode with real Git
-worktrees, a real pytest validation profile and a synthetic repository; the implementer and
+worktrees, a synthetic repository and real pytest for validation and correction tests.
+Reviewer-only cases supply passing check results. The implementer and
 the reviewers are scripted mock adapters (a second one registered under the `codex` name in
 this test only), so no model runs (VF_MODEL_CALL_BUDGET=0)."""
 import json
@@ -128,6 +129,18 @@ def findings_of(engine, review_id):
         return s.scalars(select(db.ReviewFinding).filter_by(review_id=review_id)).all()
 
 
+@pytest.fixture
+def passing_checks(monkeypatch):
+    """Only replace validation checkouts and child pytest for known passing edits."""
+    def execute(root, revision, profile, *, runner):
+        assert profile.checks == (TESTS,)
+        # test_taunt plus test_add and test_zero, on both base and task revisions.
+        return (v.CheckRun(name=TESTS.name, kind=TESTS.kind, exit_code=0, seconds=0,
+                           parsed=v.Parsed(total=3)),)
+
+    monkeypatch.setattr(v, "execute", execute)
+
+
 # ---------------------------------------------------------------- end to end
 
 def test_review_passes_on_another_provider_in_its_own_read_only_worktree(review_rig):
@@ -183,12 +196,14 @@ def test_a_repeated_blocking_finding_escalates_and_holds_the_branch(review_rig):
     assert len(rows(review_rig.engine, db.ReviewRun)) == 2
 
 
+@pytest.mark.usefixtures("passing_checks")
 def test_blocking_findings_are_not_sent_back_without_rounds(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)]], [[reply(finding())]], rounds=0)
     assert r["out"]["validation"]["escalation"]["trigger"] == "rounds_exhausted"
     assert not rows(review_rig.engine, db.CorrectionRequest)
 
 
+@pytest.mark.usefixtures("passing_checks")
 @pytest.mark.parametrize("script, reason", [
     ([{"say": "Looks good to me, approved."}], "malformed reviewer output"),
     ([reply(finding(rule="MADE-UP"))], "malformed reviewer output"),
@@ -213,6 +228,7 @@ def test_review_problems_fail_closed(review_rig, script, reason):
     assert r["client"].post(url, json={}).json()["detail"]["code"] == "findings"
 
 
+@pytest.mark.usefixtures("passing_checks")
 def test_a_reviewer_edit_attempt_fails_the_review_even_when_plan_mode_refuses_it(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)]], [[edit("src/calc.py", BROKEN), reply()]])
     out = r["out"]
@@ -227,6 +243,7 @@ def test_a_reviewer_edit_attempt_fails_the_review_even_when_plan_mode_refuses_it
     assert git(["show", f"{out['branch']}:src/calc.py"], cwd=review_rig.root) == ADDED
 
 
+@pytest.mark.usefixtures("passing_checks")
 def test_same_provider_fallback_is_recorded(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)]], [[reply()]], providers=("mock",))
     assert r["out"]["validation"]["review"] == dict(status="passed", reviews=1, provider="mock",
@@ -236,6 +253,7 @@ def test_same_provider_fallback_is_recorded(review_rig):
     assert review_rig.seen.reviews[0]["provider"] == "mock"
 
 
+@pytest.mark.usefixtures("passing_checks")
 def test_protected_paths_need_a_cross_provider_review(review_rig):
     policy = projects.ReviewPolicy(require_cross_provider=("src/**",))
     r = review_rig.run([[edit("src/calc.py", ADDED)]], [[reply()]], providers=("mock",), review=policy)
@@ -257,10 +275,32 @@ def test_failing_validation_is_not_reviewed(review_rig):
     assert run.attempt == 2  # only the attempt that passed validation
 
 
+@pytest.mark.usefixtures("passing_checks")
+def test_default_large_patch_is_held_without_another_provider(review_rig):
+    large = ADDED + "\n# synthetic change\n" * 510
+    result = review_rig.run([[edit("src/calc.py", large)]], providers=("mock",), review=None)
+    out = result["out"]
+    assert out["status"] == "blocked"
+    assert "another provider" in out["validation"]["escalation"]["reason"]
+    assert not review_rig.seen.reviews
+
+
 # ---------------------------------------------------------------- units
 
-def test_effective_review_policy_enters_the_policy_hash(review_rig):
-    plain = review_rig.make_spec(review=None)
+def policy_spec(root, *, review=projects.ReviewPolicy(), reviewer_pref=True):
+    """Policy inputs only. No repository, database or sessions."""
+    preferences = {"gameplay_engineer": projects.Preference(provider="mock")}
+    if reviewer_pref:
+        preferences["code_reviewer"] = projects.Preference(provider="codex")
+    return projects.ProjectSpec(
+        name="Synthetic", root=root, marker=None, profiles=("gameplay_engineer",),
+        permissions=projects.Permissions(providers=("mock", "codex")), preferences=preferences,
+        validation=projects.ValidationSetup(profile=v.ValidationProfile(checks=(TESTS,)),
+                                            correction=CorrectionPolicy(max_rounds=2), review=review))
+
+
+def test_effective_review_policy_enters_the_policy_hash(tmp_path):
+    plain = policy_spec(tmp_path, review=None)
     assert "review" not in plain.validation.model_dump(mode="json")
     legacy = ex.digest(dict(permissions=plain.permissions.model_dump(mode="json"),
                             execution={k: val for k, val in plain.execution.model_dump(mode="json").items()
@@ -268,8 +308,8 @@ def test_effective_review_policy_enters_the_policy_hash(review_rig):
                             validation=dict(profile=plain.validation.profile.model_dump(mode="json"),
                                             correction=plain.validation.correction.model_dump(mode="json"))))
     assert ex.policy_hash(plain) != legacy
-    on = review_rig.make_spec()
-    off = review_rig.make_spec(review=projects.ReviewPolicy(mode="off", opt_out_reason="Synthetic test"))
+    on = policy_spec(tmp_path)
+    off = policy_spec(tmp_path, review=projects.ReviewPolicy(mode="off", opt_out_reason="Synthetic test"))
     assert len({ex.policy_hash(plain), ex.policy_hash(on), ex.policy_hash(off)}) == 3
 
 
@@ -288,15 +328,6 @@ def test_platform_cross_provider_defaults_and_opt_out():
         projects.ReviewPolicy(mode="off", opt_out_reason="  ")
     waived = projects.ReviewPolicy(mode="off", opt_out_reason="Second provider unavailable for this synthetic project").effective()
     assert not rv.needs_cross_provider(waived, ["AGENTS.md"], 1000)
-
-
-def test_default_large_patch_is_held_without_another_provider(review_rig):
-    large = ADDED + "\n# synthetic change\n" * 510
-    result = review_rig.run([[edit("src/calc.py", large)]], providers=("mock",), review=None)
-    out = result["out"]
-    assert out["status"] == "blocked"
-    assert "another provider" in out["validation"]["escalation"]["reason"]
-    assert not review_rig.seen.reviews
 
 
 @pytest.mark.parametrize("text", [
@@ -354,11 +385,11 @@ def test_reviewer_evidence_is_fenced_as_untrusted_data_in_the_correction_request
     assert lines.index("Must not:") < opened
 
 
-def test_reviewer_selection(review_rig):
-    both = review_rig.make_spec()
+def test_reviewer_selection(tmp_path):
+    both = policy_spec(tmp_path)
     assert rv.select(both, "mock", None, {"mock", "codex"}) == rv.Choice(provider="codex", same_provider=False)
     assert rv.select(both, "mock", "m1", {"mock"}) == rv.Choice(provider="mock", model="m1", same_provider=True)
-    no_pref = review_rig.make_spec(reviewer_pref=False)
+    no_pref = policy_spec(tmp_path, reviewer_pref=False)
     assert rv.select(no_pref, "mock", None, {"mock", "codex"}).provider == "codex"
     assert rv.select(no_pref, "codex", None, {"mock", "codex"}).provider == "mock"
     policy = projects.ReviewPolicy(require_cross_provider=("src/net/**",), cross_provider_lines=100)
