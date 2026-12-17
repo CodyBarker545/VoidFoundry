@@ -16,6 +16,23 @@ type Policy = Record<string, unknown> & { review_policy?: ReviewPolicy | null };
 type Provider = { name: string; version: string | null; auth: string; available: boolean; capabilities?: string[] };
 type Workspace = { projects?: { id: string; name: string }[]; agents?: unknown[] };
 
+type ResourceItem = { kind: string; project_id: string | null; session_id: string | null; path_label: string;
+  bytes: number; files: number; modified_at: string | null; state: "active" | "kept" | "orphaned" | "unknown" };
+type Resources = {
+  workspaces: { root: string; total_bytes: number; items: ResourceItem[]; truncated: boolean };
+  disk: { free_bytes: number | null; total_bytes: number | null };
+  processes: { kind: string; session_id: string | null; pid: number | null; started_at: string | null; alive: boolean }[];
+  measured_at: string; seconds: number;
+};
+
+function size(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return "unknown";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes, unit = 0;
+  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return `${unit ? value.toFixed(1) : value} ${units[unit]}`;
+}
+
 async function read<T>(url: string): Promise<T> {
   const response = await fetch(url, { headers: { "X-Void-Foundry": "local" } });
   if (!response.ok) throw new Error("unavailable");
@@ -41,6 +58,7 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
     queryKey: ["settings-policy", projectId], enabled: Boolean(projectId), ...options,
     queryFn: async () => (await read<{ policy?: Policy }>(`/api/projects/${projectId}/tasks`)).policy ?? {},
   });
+  const resources = useQuery({ queryKey: ["settings-resources"], queryFn: () => read<Resources>("/api/resources"), ...options });
   const known = new Set(KNOWN.map(([key]) => key));
   const rows: [string, string, unknown][] = [];
   if (policy.data) {
@@ -87,6 +105,33 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
           ]} /> : <p>{review === null ? "No review policy applies." : "Effective review policy unavailable."}</p>}
         </>}
     </section>
+    <section aria-label="Resources">
+      <h3>Resources</h3>
+      <button type="button" onClick={() => void resources.refetch()} disabled={resources.isFetching}>Refresh</button>
+      {resources.isError ? <p role="alert">Resource information unavailable.</p>
+        : !resources.data ? <p role="status">Loading resources…</p>
+        : <ResourcesView data={resources.data} />}
+    </section>
   </div>;
+}
+
+function ResourcesView({ data }: { data: Resources }) {
+  const orphaned = data.workspaces.items.filter(i => i.state === "orphaned");
+  const orphanedBytes = orphaned.reduce((sum, i) => sum + i.bytes, 0);
+  return <>
+    <p>Disk: {size(data.disk.free_bytes)} free of {size(data.disk.total_bytes)}</p>
+    <p>Workspaces: {size(data.workspaces.total_bytes)} in {data.workspaces.items.length} folders
+      {data.workspaces.truncated ? " (partial: limits reached)" : ""}</p>
+    <p>Orphaned: {size(orphanedBytes)} in {orphaned.length} folders. Cleanup is manual for now; nothing here deletes anything.</p>
+    <table aria-label="Workspace folders"><thead><tr><th>Folder</th><th>State</th><th>Size</th><th>Files</th><th>Modified</th></tr></thead>
+      <tbody>{data.workspaces.items.map(i => <tr key={i.path_label}><th scope="row">{i.path_label}</th>
+        <td>{i.state}</td><td>{size(i.bytes)}</td><td>{i.files}</td><td>{i.modified_at ?? "unknown"}</td></tr>)}</tbody></table>
+    <h4>Tracked processes</h4>
+    {data.processes.length === 0 ? <p>No tracked processes.</p>
+      : <ul aria-label="Tracked processes">{data.processes.map((p, n) => <li key={n}>
+        {p.kind}{p.session_id ? ` ${p.session_id}` : ""}{p.pid !== null ? ` (pid ${p.pid})` : ""}: {p.alive ? "running" : "stopped"}
+      </li>)}</ul>}
+    <p>measured in {data.seconds} s</p>
+  </>;
 }
 export default SettingsPage;
