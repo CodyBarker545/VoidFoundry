@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import App from "../src/App";
 import { SettingsPage } from "../src/Settings";
@@ -56,7 +56,11 @@ test("hides secret-like fields and has no edit controls", async () => {
   expect(container.textContent).not.toContain("sk-live-123");
   expect(container.textContent).not.toContain("abc");
   expect(container.textContent).toContain("plain: visible");
-  expect(container.querySelectorAll("input, select, textarea, button, form").length).toBe(0);
+  expect(container.querySelectorAll("input, select, textarea, form").length).toBe(0);
+  // The only button is the Resources section's Refresh (a read; it changes nothing on the server).
+  const buttons = Array.from(container.querySelectorAll("button"));
+  expect(buttons.map(b => b.textContent)).toEqual(["Refresh"]);
+  expect(within(screen.getByRole("region", { name: "Resources" })).getByRole("button", { name: "Refresh" })).toBe(buttons[0]);
   expect(screen.getByText(/changes them in the catalog files/)).toBeTruthy();
 });
 

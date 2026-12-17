@@ -19,7 +19,7 @@ from .sessions import SessionManager
 from .worker import WslWorker
 from .worker_agents import load_registry
 from .local import LocalWorker
-from . import baselines, branches, candidates, integration, readiness, validation_requirements
+from . import baselines, branches, candidates, integration, readiness, resources, validation_requirements
 from .profiles import profiles
 from . import intelligence, onboarding
 from .registry import seed_profiles
@@ -119,6 +119,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
     api.include_router(baselines.router(engine))
     api.include_router(candidates.router(engine))
     api.include_router(__import__("backend.app.analytics", fromlist=("router",)).router(engine))
+    api.include_router(resources.router(engine))
     api.include_router(__import__("backend.app.workbench", fromlist=("router",)).router(engine))
 
     @api.get("/api/health")

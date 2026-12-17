@@ -829,3 +829,9 @@ These gates are now expanded in [milestones/](milestones/). B.5 was added before
 - [ ] Measure fresh validation baselines and timeouts. Resolve unknown rules with the owner.
 - [ ] Prove worker filesystem and network isolation, cancellation, crash recovery, integrity checks and cross-project denials on disposable data.
 - [ ] Demonstrate exact approval invalidation and conflict-safe patch application, then obtain separate activation approval. No automatic merge.
+
+## 2026-12-17: T-BE-13 resource monitoring (read-only)
+
+- `backend/app/resources.py`: `GET /api/resources` (local-only guard). Walks the local worktrees folder (project/session folders) and the executor workspace folder, bounded to 200 items, 50,000 files and 2 s per item and 10 s overall (`truncated` when hit); symlinks and junctions are counted, never entered; paths are labels relative to their root. Folders match `agent_sessions` by id (worktrees) or `task_executions.workspace` (own executor folder) and are active, kept, orphaned or unknown. Processes come only from the session manager (live sessions, manual review workers), post-integration validation threads and the scheduler thread.
+- Settings page: Resources section (disk, folders, orphaned total with a manual-cleanup note, tracked processes, Refresh, measured seconds). No delete controls.
+- Tests: `backend/tests/test_resources.py`, `frontend/tests/resources.test.tsx`. `frontend/tests/settings.test.tsx` still asserts the page has no buttons and now fails on the Refresh button; it needs a one-line change outside this ticket's scope.
