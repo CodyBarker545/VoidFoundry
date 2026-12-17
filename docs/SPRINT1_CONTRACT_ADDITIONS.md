@@ -33,7 +33,9 @@ GET /api/projects/{pid}/tasks/{execution_id}/candidate-comparison?other_executio
 
 GET /api/projects/{pid}/sessions adds integer tool_calls and denials to each session. GET /api/projects/{pid}/tasks adds policy.validation_profile (profile name, default "default", or null), policy.correction_rounds (integer or null), and policy.review_policy (null without validation, otherwise {mode:"on"|"off", require_cross_provider:[str], cross_provider_lines:int, opt_out_reason:str|null, timeout:int, rules:{[id]:str}, review_all:bool}). These are effective after defaults. No request or error-code changes.
 
-## 8. Per-change review trigger (Milestone D) - Proposed 2026-12-16, not implemented
+## 8. Per-change review trigger (Milestone D) - Agreed 2026-12-17, not implemented
+
+Decision 2026-12-17 (human): each manual review request has its own review id, is linked to the exact revision and the validation attempt it reviews, and never takes or changes a correction-loop attempt number. The POST returns 202 with the review id; the UI polls that specific review until it reaches passed, findings or failed. This replaces the earlier "attempt = highest + 1" and `review_pending` text below wherever they conflict.
 
 Builds on: review.py:186 run() and :137 select(); validation_loop.py:90 (the only current caller, automatic) and :167 _record_review; branches.py:108 GET sessions/{sid}/review (returns `reviews`); sessions.py:596 kept(); database.py:318 ReviewRun, unique (execution_id, attempt).
 
@@ -41,8 +43,14 @@ POST /api/projects/{pid}/sessions/{session_id}/review (same path as the existing
 Preconditions, checked in order: kept task branch (else existing 409 state); revision equals the current branch tip; the same revision has a passing validation run when the project has a validation profile; no review of this session is running; no completed review of this revision with status passed or findings. A failed review of the revision may be retried. No provider override: select() picks the reviewer as it does for automatic review.
 409 codes {code, detail}: state (not kept), branch_changed (revision is not the tip; detail carries no Git output), validation_missing, review_active, already_reviewed (a passed or findings review exists for this revision), no_other_provider (policy needs cross-provider review for this change and select() would return same_provider). Standard 403, 404, 422 (malformed revision). Requires agent_execution in local mode like the other branch actions (branches.py:55).
 A review that cannot run (reviewer session failure, oversize diff) is not an HTTP error: it records a ReviewRun with status "failed" and a reason, as automatic review does.
+Agreed responses (2026-12-17, these supersede the shapes above):
+- POST .../sessions/{session_id}/review → 202 {review_id:str, session_id:str, revision:str, validation_attempt:int, trigger:"manual", state:"running"}. The review record exists from this moment (state "running"); validation_attempt is the attempt whose passing validation of this revision satisfied the precondition (null only when the project has no validation profile). Storage is the backend's choice (a new table or new ReviewRun columns with an Alembic revision), but a manual review must not occupy or renumber the (execution_id, attempt) slots that validation_loop.py uses.
+- GET /api/projects/{pid}/sessions/{session_id}/reviews/{review_id} → 200 {review_id, session_id, revision, validation_attempt, trigger:"manual"|"automatic", state:"running"|"passed"|"findings"|"failed", reason:str|null, findings:[Finding], provider:str|null, started_at:datetime, finished_at:datetime|null}. 404 for an unknown id or one belonging to another session. The UI polls this until state is not "running"; "failed" is a terminal state shown with its reason, not an HTTP error.
+- GET .../review `reviews` also lists manual reviews, each with review_id, trigger and validation_attempt; `review_pending` is not added. review_active (409) means a review of this session is in state "running".
 
-## 9. Re-run selection preview (Milestone D) - Proposed 2026-12-16, not implemented
+## 9. Re-run selection preview (Milestone D) - Agreed 2026-12-17, not implemented
+
+Decision 2026-12-17 (human): selection_hash stays optional on POST reexecute for compatibility. The UI always sends the hash of the preview the operator saw; on 409 selection_stale it re-fetches the preview, shows the new selection and waits for the operator to confirm again (it never re-submits on its own).
 
 Builds on: tasks.py:225 POST runs/{run_id}/reexecute (no body today); execution.py:613 reexecute_run, which selects at :634-645 and creates the run at :659; reexecution.py:14 affected() (failed seeds, overlap, transitive dependents).
 
@@ -51,7 +59,9 @@ selection_hash = sha256 of canonical JSON of {source_run_id, plan_version, base_
 POST .../reexecute accepts an optional body {"selection_hash": str}. When present and different from the hash recomputed under the dispatch lock, it returns 409 {code:"selection_stale", detail} and creates nothing. Absent body keeps today's behavior (section 4). The 201 response is unchanged.
 409 codes of the preview: run_state, run_active, nothing_to_retry, stale_run (may include problems:[str]), the same as section 4. Standard 403 and 404. No new route collides: only reexecute exists under runs/{run_id} for this purpose.
 
-## 10. Accept-regression note (Milestone D) - Proposed 2026-12-16, not implemented
+## 10. Accept-regression note (Milestone D) - Agreed 2026-12-17, not implemented
+
+Decision 2026-12-17 (human): the note is required and must be nonblank after stripping. Callers checked on main c59214b before agreeing: the only client is frontend/src/validation/ValidationPanel.tsx:41 (plus backend/tests/test_baselines.py:80 and frontend/tests/sprint-validation.test.tsx:108-120, which change with it); no script or other caller exists. The breaking change below therefore ships together with the UI change.
 
 Builds on: baselines.py:136 POST validation-runs/{id}/accept-regressions (no body, :136-150); baselines.py:31 Regression; projects.py:170 and :180-183 (opt_out_reason: stripped, 1 to 500 characters, find_secret check); candidates.py:51 (reads regression.accepted_by).
 
@@ -59,7 +69,13 @@ POST /api/projects/{pid}/validation-runs/{id}/accept-regressions now requires {"
 Storage: inside the existing ValidationRun.regression JSON (database.py:287), so no Alembic revision. Returned everywhere Regression already appears (task validation attempts and the accept response). No request change for integration validation runs, which are not acceptable.
 Breaking for clients: a body-less call now returns 422. The frontend must send the note; the backend may not keep a body-less fallback.
 
-## 11. Best of two: pick and discard (Milestone D) - Proposed 2026-12-16, not implemented
+## 11. Best of two: pick and discard (Milestone D) - Agreed 2026-12-17, not implemented
+
+Decision 2026-12-17 (human), superseding the request and failure rules below where they conflict:
+- The body also requires "expected_winner_revision": str (40 hex, the winner's Candidate.revision the operator saw).
+- Both expected revisions are checked, under the same lock, before anything is deleted or recorded. If either branch tip differs, the call returns 409 {code:"stale_revision", detail, changed:["winner"|"loser", ...]} and leaves both branches, both worktrees, both sessions and candidate_decisions untouched.
+- The loser branch is then deleted by compare-and-swap. Only after that delete succeeds is the loser's session outcome set to "discarded" (as discard_branch does) and the decision row written. If the compare-and-swap fails (the tip moved in between), the result is the same 409 stale_revision with nothing changed.
+- Removing the loser's worktree after a successful delete is cleanup: failure there is recorded as a session.warning worktree_cleanup_failed (as T-FLAKE-4 does after a merge), not an error; the 200 response is returned.
 
 Builds on: candidates.py:17 Candidate, :32 compatible(), :38 candidate(), :61 GET candidate-comparison; local.py:499 _update_refs (atomic update-ref --stdin with verify/delete, the CAS primitive); local.py:329 discard (today `branch -D`, unconditional, so a CAS variant is new); sessions.py:838 discard_branch; sessions.py:596 kept().
 
