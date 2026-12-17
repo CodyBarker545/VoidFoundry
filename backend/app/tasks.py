@@ -4,7 +4,7 @@ Every mutating route is a human decision from the local UI (origin and header ch
 No route accepts provider output, and none applies a patch to a project.
 """
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import Field
+from pydantic import ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -12,7 +12,7 @@ from . import database as db
 from .chat import guard
 from .execution import ACTIVE, ERRORS
 from .planning import Key, Strict
-from .reexecution import ReexecutionError
+from .reexecution import ReexecutionError, ReexecutionPreview
 from .telemetry import normalize
 
 
@@ -20,6 +20,19 @@ class Start(Strict):
     conversation_id: str = Field(min_length=1, max_length=64)
     version: int
     tasks: tuple[Key, ...] = Field(default=(), max_length=24)
+
+
+class Reexecute(Strict):
+    model_config = ConfigDict(str_strip_whitespace=False)
+
+    selection_hash: str = Field(strict=True, pattern=r"^[0-9a-fA-F]{64}$")
+
+
+def reexecution_conflict(exc: ReexecutionError) -> HTTPException:
+    detail = dict(code=exc.code, detail=exc.detail)
+    if exc.problems:
+        detail["problems"] = exc.problems
+    return HTTPException(409, detail)
 
 
 def execution_view(ex, patch=None, events=None):
@@ -222,19 +235,28 @@ def router(engine):
         with Session(engine) as s:
             return run_view(s.get(db.PlanRun, run_id))
 
-    @api.post("/runs/{run_id}/reexecute", status_code=201)
-    def reexecute(request: Request, project_id: str, run_id: str, spec=Depends(project)):
+    def execution_project(spec=Depends(project)):
         if not spec.permissions.agent_execution:
             raise HTTPException(403, "Agent execution is disabled for this project")
+
+    @api.get("/runs/{run_id}/reexecute-preview", dependencies=[Depends(execution_project)])
+    def reexecute_preview(request: Request, project_id: str, run_id: str) -> ReexecutionPreview:
         try:
-            next_id = request.app.state.executor.reexecute_run(project_id, run_id)
+            return request.app.state.executor.preview_reexecution(project_id, run_id)
         except LookupError:
             raise HTTPException(404) from None
         except ReexecutionError as exc:
-            detail = dict(code=exc.code, detail=exc.detail)
-            if exc.problems:
-                detail["problems"] = exc.problems
-            raise HTTPException(409, detail) from None
+            raise reexecution_conflict(exc) from None
+
+    @api.post("/runs/{run_id}/reexecute", status_code=201, dependencies=[Depends(execution_project)])
+    def reexecute(request: Request, project_id: str, run_id: str, data: Reexecute | None = None):
+        try:
+            next_id = request.app.state.executor.reexecute_run(
+                project_id, run_id, data.selection_hash if data is not None else None)
+        except LookupError:
+            raise HTTPException(404) from None
+        except ReexecutionError as exc:
+            raise reexecution_conflict(exc) from None
         with Session(engine) as s:
             return run_view(s.get(db.PlanRun, next_id))
 
