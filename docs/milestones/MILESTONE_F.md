@@ -15,7 +15,7 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 | Status | Requirement |
 |---|---|
 | `[ ]` | Complete remaining pages (Knowledge, Analytics, Settings and any still disabled) 2026-12-16: Knowledge search, read-only Settings and first-slice Analytics are in place (mock-tested); Overview-level and management pages remain open. |
-| `[ ]` | Agent management (registry, revisions, proposals, team versions; read-only for authority fields) |
+| `[ ]` | Agent management (registry, revisions, proposals, team versions; read-only for authority fields) 2026-12-17: read-only first slice built (T-BE-15): `GET /api/agents`, `GET /api/agents/{role}/revisions`, `GET /api/projects/{id}/team/versions` and an Agents page (authority fields locked, revision change summaries without prompt text, team versions with current/proposed/superseded/rejected status). Not done: editing, proposing or activating agent or profile revisions, revision authorship (the tables record none; revisions are operator-seeded), per-project agent overrides. Row stays open pending review. |
 | `[ ]` | Project configuration management (operator workflow; permission changes separately gated) |
 | `[ ]` | Settings 2026-12-16: read-only first slice (workspace, providers, project execution policy, secret-like fields shown as hidden). The tasks policy does not report validation profile, correction rounds or review policy, so those rows appear only if a backend adds them; no editing exists by design. |
 | `[ ]` | Provider management, including Codex real streaming verification |

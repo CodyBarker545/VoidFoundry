@@ -6,6 +6,7 @@ import { ValidationPage } from "./Validation";
 import { AnalyticsPage } from "./Analytics";
 import { SettingsPage } from "./Settings";
 import { KnowledgePage } from "./Knowledge";
+import { AgentsPage, type Agent } from "./agents/AgentsPage";
 import { ChangesPage, TasksPage } from "./Execution";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -22,13 +23,8 @@ import {
   Settings,
   RefreshCw,
   ChevronRight,
-  ChevronDown,
   Terminal,
-  Orbit,
-  CodeXml,
-  ScanSearch,
   Database,
-  Hexagon,
   FlaskConical,
   Asterisk,
   LockKeyhole,
@@ -47,21 +43,6 @@ const nav = [
   ["Analytics", ChartColumn],
   ["Settings", Settings],
 ] as const;
-type Agent = {
-  name: string;
-  role: string;
-  description: string;
-  provider: string;
-  enabled: boolean;
-  access: string;
-  timeout: number;
-  instructions: string;
-  approval: boolean;
-  corrections: number;
-  scope: string;
-  model: string | null;
-  tools: string[];
-};
 type Project = {
   id: string;
   name: string;
@@ -354,49 +335,11 @@ export default function App() {
                 </>
               )}
               {(overview || page === "Agents") && (
-                <>
-                  <h3>Agent registry</h3>
-                  <section>
-                    {workspace.data?.agents.map((a, i) => {
-                      const Icon = [Orbit, CodeXml, ScanSearch][i] || Hexagon;
-                      return (
-                        <div key={a.role} className="row">
-                          <button
-                            aria-expanded={open === a.role}
-                            onClick={() =>
-                              toggle(open === a.role ? "" : a.role)
-                            }
-                          >
-                            <b>
-                              <Icon />
-                            </b>
-                            <div>
-                              <strong>{a.name}</strong>
-                              <small>{a.description}</small>
-                            </div>
-                            <span>{names[a.provider]}</span>
-                            <span>{a.enabled ? a.access : "Disabled"}</span>
-                            {open === a.role ? (
-                              <ChevronDown />
-                            ) : (
-                              <ChevronRight />
-                            )}
-                          </button>
-                          {open === a.role && (
-                            <div className="detail">
-                              {a.instructions}
-                              <br />
-                              Model {a.model ?? "default"} · Timeout {a.timeout}
-                              s · {a.scope} only · {a.corrections} retries ·{" "}
-                              {a.tools.length} tools ·{" "}
-                              {a.approval ? "Approval required" : "No approval"}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </section>
-                </>
+                <AgentsPage
+                  agents={workspace.data?.agents ?? []}
+                  projectId={active?.id}
+                  full={page === "Agents"}
+                />
               )}
             </>
           )}
