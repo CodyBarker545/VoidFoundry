@@ -2,6 +2,18 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-FE-7 UI for the live-demo findings
+
+`Reexecute.tsx` shows a 409's `problems` under the refusal text (at most 20, then "and N more"); `Regressions.tsx` names the test for per-test findings and keeps the check-level wording otherwise; the Changes page (`Execution.tsx`) offers "Review and merge on Tasks" for kept branches, switching pages through `App.tsx`'s page state and opening that run. Built by Codex; checked by the orchestrator: full frontend suite 195 passed, build passed.
+
+## December 17, 2026 - T-BE-11 say why things failed
+
+Known provider `turn.failed` categories (usage or rate limit, sign-in required, context exceeded) map to fixed operator sentences (`providers.py`) in task error text (`execution.py`, `tasks.py` `execution_view`; code stays `session`) and in automatic and manual review reasons (`review.py`, `sessions.py`); unknown reasons keep the old text. `stale_run` detail names the real cause (base changed, approval, attempt limit, or the bounded problem list) with `problems` unchanged, and run summaries name tasks waiting for a decision instead of "All selected tasks completed". Found in the Sprint 3 live demo (Codex usage limit). Built by Codex; checked by the orchestrator: test_failure_reasons plus local, runtime, providers, review, manual_review, reexecute_preview, policy_hash, execution_core and validation_loop: 360 passed.
+
+## December 17, 2026 - T-BE-10 regressions per test
+
+Baselines record each check's failing test ids (`Measurement.failed`, sorted, capped at 500) and `compare()` reports each newly failing test as a `new_failure` with `test` set, so a baseline with known failing tests no longer hides new ones (seen in the live demo with test_shipping). The check-level finding stays when no per-test data explains a failure (crash, build error, old baseline without `failed`); stored JSON stays compatible, no migration. Check: test_baselines, test_candidates, test_integration 63 passed.
+
 ## December 17, 2026 - T-BE-12 token usage analytics endpoint and Token usage section
 
 Added `backend/app/analytics.py` and read-only `GET /api/projects/{pid}/analytics/usage?group_by=provider|model|role|task|kind|day&since&until` (guarded like the other project reads, 404 for an unknown project, 422 for a bad group or date, at most 500 rows by calls then key). Calls come from chat assistant messages, analysis jobs, task sessions (and task executions that have no session), automatic review runs and manual reviews; review sessions are not double counted. Numbers go through `telemetry.normalize`; a metric is None when no call reported it and listed in `unavailable` when any call lacked it; nothing is estimated. `Analytics.tsx` gains a "Token usage" section (group-by selector, rows, totals, "not reported", unavailable note) that loads when opened, so the existing slice and its single-request test are unchanged. Verified: `test_analytics.py` 7 passed; `analytics-usage.test.tsx` and `analytics.test.tsx` 9 passed; frontend build ok. Not verified: real provider data, large histories (rows are aggregated in Python).
