@@ -23,6 +23,7 @@ from . import database as db
 from .gitsafe import MAX_OUTPUT, GitError, git_env, safe_args
 from .policy import checked
 from .projects import ProjectSpec
+from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z
 from .secretscan import find_secret
 
 Status = Literal["ok", "warning", "missing", "blocked"]
@@ -139,17 +140,13 @@ def uncommitted(root: Path) -> list[str] | None:
                     disabled)
     if code != 0:
         return None
-    parts = out.split("\0")
-    files, i = [], 0
-    while i < len(parts):
-        entry = parts[i]
-        i += 1
-        if len(entry) < 4:
-            continue
-        files.append(entry[3:])
-        if any(code in "RC" for code in entry[:2]):  # original path is the next entry
-            i += 1
-    return files
+    entries = parse_status_z(out)
+
+    def diff_names() -> str | None:
+        diff_code, diff_out = run(root, [*DIFF_ARGS], disabled)
+        return diff_out if diff_code == 0 else None
+
+    return drop_eol_only(entries, diff_names)
 
 
 def committed_text(root: Path, name: str) -> str | None:

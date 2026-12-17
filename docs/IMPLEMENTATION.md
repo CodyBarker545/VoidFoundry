@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 - T-G-1 line-ending-only differences are not uncommitted
+
+`local.dirty` and `readiness.uncommitted` no longer report a tracked file that differs from the index only by line endings (LF committed, CRLF checked out, Foundry ignoring the user's `core.autocrlf`). Both share `repo_state.drop_eol_only`: unstaged-modified entries from `git status` are re-checked with `git diff --ignore-cr-at-eol --numstat`, which lists only real hunks, mode and binary changes. Staged, deleted, renamed and untracked entries are unchanged, and a failed comparison keeps the checkout reported dirty. `gitsafe` defaults are untouched. `backend/tests/test_repo_state.py` covers eight cases (four failed before the change).
+
 ## December 16, 2026 - T-RT-1 per-task agent and model at plan approval
 
 The plan view returns `allowed_providers` and a per-task `assignment` (binding, approved, preference or default). Approve and approve-all accept an optional assignment with the contract's 422 and 409 checks. The choice is stored in the approval's binding JSON, so no migration is needed (head stays `n600`); a changed choice makes earlier approvals stale like any binding change. Execution and the plan view share one selection function and the execution emits one `assignment` event. `task_driver.perform()` re-derives the approved choice from the stored approval binding and still rejects a row whose provider or model differs, before any adapter launches.

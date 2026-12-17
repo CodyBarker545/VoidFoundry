@@ -33,6 +33,7 @@ from types import MappingProxyType
 from .gitsafe import GitError, git, git_bytes, head
 from .local_models import LocalModelRoute
 from .policy import WORKSPACES, checked
+from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z
 from .worker import (ENV_KEEP, MAX_LINE, REV, UUID, WorkerStatus, WorkspaceRef, _WslProcess, check_args)
 
 WORKTREES = WORKSPACES / "worktrees"
@@ -80,7 +81,16 @@ def lgit(args, *, cwd, timeout=60, check=True, input=None) -> str:
 
 def dirty(root: Path) -> bool:
     """Uncommitted tracked changes in a checkout. Agents never see them (they start from a commit)."""
-    return bool(git(["status", "--porcelain", "--untracked-files=no"], cwd=root, timeout=30).strip())
+    entries = parse_status_z(git(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=root, timeout=30))
+
+    def diff_names() -> str | None:  # a failed comparison keeps the checkout reported dirty
+        try:
+            return git(DIFF_ARGS, cwd=root, timeout=30)
+        except (GitError, OSError, subprocess.SubprocessError):
+            return None
+
+    remaining = drop_eol_only(entries, diff_names)
+    return remaining is None or bool(remaining)
 
 
 def local_env(*, registered: bool = False, model_route: LocalModelRoute | None = None) -> dict:
