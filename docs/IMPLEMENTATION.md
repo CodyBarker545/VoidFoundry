@@ -861,6 +861,7 @@ These gates are now expanded in [milestones/](milestones/). B.5 was added before
 - Frontend: `frontend/src/agents/AgentsPage.tsx` replaces the inline registry in `App.tsx`. Overview keeps the plain list; the Agents page adds locked authority fields, a revisions panel per role and the selected project's team versions. No edit controls.
 - Limits: no write path; approvals store no identity, so `decided_by` is the constant local operator; revisions have no author column, so `created_by` states they are operator seeds.
 - Tests: `backend/tests/test_agent_admin.py`, `frontend/tests/agents-page.test.tsx`.
+
 ## 2026-12-17: T-BE-14 best of two dispatch (opt-in)
 
 - `projects.py`: `execution.best_of_two` (default false). Validation: local mode, concurrency of at least 2, no runtime agent bindings, and both claude and codex in `permissions.providers`.
