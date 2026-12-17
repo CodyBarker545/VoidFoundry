@@ -44,6 +44,7 @@ from .events import event
 from .execution import CONTRACT_POLICY_CHANGED, OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
 from . import local as localmode
+from .providers import provider_failure_message
 from . import baselines, integration, review
 from .telemetry import accumulate, normalize
 from .scope import writable
@@ -115,6 +116,23 @@ class _Live:
         self.last_message: str | None = None  # the final assistant message of the latest turn
         self.write_attempts = 0  # edit or write tool calls, file changes and file_change requests
         self.lock = threading.Lock()
+
+
+def session_failure_reason(s: Session, sid: str) -> str | None:
+    """Read the latest recorded turn result, even after the session is discarded."""
+    row = s.execute(
+        select(db.SessionEvent.kind, db.SessionEvent.data, db.AgentSession.provider)
+        .select_from(db.SessionEvent)
+        .join(db.AgentSession, db.AgentSession.id == db.SessionEvent.session_id)
+        .where(
+            db.SessionEvent.session_id == sid,
+            db.SessionEvent.kind.in_(("turn.started", "turn.completed", "turn.interrupted", "turn.failed")),
+        )
+        .order_by(db.SessionEvent.sequence.desc()).limit(1)
+    ).first()
+    if row is not None and row.kind == "turn.failed" and row.data.get("error") == "provider":
+        return provider_failure_message(row.provider, row.data.get("reason"))
+    return None
 
 
 class SessionManager:

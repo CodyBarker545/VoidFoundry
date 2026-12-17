@@ -107,6 +107,31 @@ def usage(data):
 AUTH = re.compile(r"(?i)\b(401|unauthori[sz]ed|not logged in|log ?in|/login|authenticat\w*|"
                   r"invalid api key|credential\w*|expired token)\b")
 
+_FAILURE_MESSAGES = (
+    ({"usagelimit", "usagelimitexceeded", "ratelimit", "ratelimitexceeded", "ratelimiterror",
+      "quotaexceeded", "quotalimitexceeded", "insufficientquota", "toomanyrequests"},
+     "{provider} usage limit reached; try again later or assign another provider."),
+    ({"auth", "authenticationerror", "authenticationfailed", "authenticationrequired",
+      "loginrequired", "signinrequired", "notauthenticated", "unauthorized", "unauthorised",
+      "invalidapikey", "invalidtoken", "tokenexpired"},
+     "{provider} needs you to sign in again."),
+    ({"contextlengthexceeded", "contextlimitexceeded", "contextwindowexceeded", "contextwindowfull",
+      "modelcontextwindowexceeded"},
+     "{provider} ran out of context for this task."),
+)
+_PROVIDER_LABELS = {"codex": "Codex", "claude": "Claude", "mock": "Mock"}
+
+
+def provider_failure_message(provider: str, reason: object) -> str | None:
+    """Use only allowlisted reason codes and fixed display labels in operator messages."""
+    if not isinstance(reason, str) or len(reason) > 80:
+        return None
+    code = reason.lower().replace("_", "").replace("-", "")
+    for codes, message in _FAILURE_MESSAGES:
+        if code in codes:
+            return message.format(provider=_PROVIDER_LABELS.get(provider, "The provider"))
+    return None
+
 
 def failure(*texts):
     """Classify a provider failure without retaining its text."""

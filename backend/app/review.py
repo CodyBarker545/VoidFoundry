@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, ValidationError
+from sqlalchemy.orm import Session
 
 from .gitsafe import GitError, git, git_bytes
 from .planning import Strict
@@ -186,7 +187,7 @@ def run(manager, spec, contract, *, policy, task_sid: str, branch: str, revision
         implementer: str, implementer_model: str | None, cancel: threading.Event) -> Outcome:
     """One review of `revision` (the task branch's checkpoint commit). Never raises for reviewer
     problems: they come back as a `failed` outcome, which holds the branch."""
-    from .sessions import SessionError  # sessions imports execution, which imports projects
+    from .sessions import SessionError, session_failure_reason  # sessions imports execution
 
     started = time.monotonic()
     choice = select(spec, implementer, implementer_model, set(manager.adapters))
@@ -220,8 +221,15 @@ def run(manager, spec, contract, *, policy, task_sid: str, branch: str, revision
             outcome = manager.send_task(sid, text, cancel)
         except SessionError as exc:
             return failed(f"the reviewer session stopped ({exc.code})", sid)
-        if outcome != "completed" or cancel.is_set():
-            return failed(f"the reviewer session ended {outcome}" if not cancel.is_set() else "cancelled", sid)
+        if cancel.is_set():
+            return failed("cancelled", sid)
+        if outcome == "failed":
+            with Session(manager.engine) as s:
+                reason = session_failure_reason(s, sid)
+            if reason:
+                return failed(f"the reviewer session failed: {reason}", sid)
+        if outcome != "completed":
+            return failed(f"the reviewer session ended {outcome}", sid)
         try:
             result = manager.review_result(sid)
         except (SessionError, GitError, OSError, ValueError):

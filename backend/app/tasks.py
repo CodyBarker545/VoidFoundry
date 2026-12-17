@@ -36,11 +36,14 @@ def reexecution_conflict(exc: ReexecutionError) -> HTTPException:
 
 
 def execution_view(ex, patch=None, events=None):
+    from .execution import task_session_failure_text
+
     contract = ex.contract
+    error_text = task_session_failure_text(ex) or ERRORS.get(ex.error)
     data = dict(id=ex.id, run_id=ex.run_id, plan_id=ex.plan_id, plan_version=ex.plan_version,
                 task_key=ex.task_key, attempt=ex.attempt, state=ex.state, role=contract["role"],
                 title=contract["title"], provider=ex.provider, model=ex.model,
-                error=ex.error, error_text=ERRORS.get(ex.error) if ex.error else None,
+                error=ex.error, error_text=error_text,
                 usage=ex.usage, telemetry=normalize(ex.provider, ex.usage), output=ex.output, created_at=ex.created_at, started_at=ex.started_at,
                 finished_at=ex.finished_at, base_revision=contract["base_revision"],
                 patch=dict(id=patch.id, sha256=patch.sha256, files=len(patch.manifest["files"]),
