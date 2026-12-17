@@ -14,6 +14,22 @@ type ReviewPolicy = {
 };
 type Policy = Record<string, unknown> & { review_policy?: ReviewPolicy | null };
 type Provider = { name: string; version: string | null; auth: string; available: boolean; capabilities?: string[] };
+type ProviderOverview = {
+  name: string;
+  available: boolean;
+  cli_version: string | null;
+  verified_fixture_version: string | null;
+  verified: boolean;
+  default_model: string | null;
+  projects_allowing: string[];
+  last_failure: { at: string; category: string; message: string | null } | null;
+  recent: { sessions: number; failed: number; usage_limited: number; since: string };
+};
+type ProvidersOverview = {
+  providers: ProviderOverview[];
+  budget: { limit: number | null; used: number; remaining: number | null };
+  measured_at: string;
+};
 type Workspace = { projects?: { id: string; name: string }[]; agents?: unknown[] };
 
 type ResourceItem = { kind: string; project_id: string | null; session_id: string | null; path_label: string;
@@ -53,7 +69,10 @@ function Rows({ rows }: { rows: [string, string, unknown][] }) {
 export function SettingsPage({ projectId }: { projectId?: string }) {
   const options = { retry: false, refetchOnWindowFocus: false };
   const workspace = useQuery({ queryKey: ["settings-workspace"], queryFn: () => read<Workspace>("/api/workspace"), ...options });
-  const providers = useQuery({ queryKey: ["settings-providers"], queryFn: () => read<Provider[]>("/api/providers"), ...options });
+  const providerOverview = useQuery({ queryKey: ["settings-provider-overview"],
+    queryFn: () => read<ProvidersOverview>("/api/providers/overview"), ...options });
+  const providers = useQuery({ queryKey: ["settings-providers"], queryFn: () => read<Provider[]>("/api/providers"),
+    enabled: providerOverview.isError, ...options });
   const policy = useQuery({
     queryKey: ["settings-policy", projectId], enabled: Boolean(projectId), ...options,
     queryFn: async () => (await read<{ policy?: Policy }>(`/api/projects/${projectId}/tasks`)).policy ?? {},
@@ -80,11 +99,13 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
     </section>
     <section aria-label="Providers">
       <h3>Providers</h3>
-      {providers.isError ? <p role="alert">Provider information unavailable.</p>
+      {providerOverview.data ? <ProvidersView data={providerOverview.data} />
+        : providers.isError ? <p role="alert">Provider information unavailable.</p>
         : !providers.data ? <p role="status">Loading providers…</p>
-        : <table><thead><tr><th>Provider</th><th>Version</th><th>Sign-in</th><th>Available</th></tr></thead>
+        : <><p role="status">Provider overview unavailable. Showing basic status.</p>
+          <table><thead><tr><th>Provider</th><th>Version</th><th>Sign-in</th><th>Available</th></tr></thead>
           <tbody>{providers.data.map(p => <tr key={p.name}><th scope="row">{p.name}</th>
-            <td>{p.version ?? "not reported"}</td><td>{p.auth}</td><td>{p.available ? "yes" : "no"}</td></tr>)}</tbody></table>}
+            <td>{p.version ?? "not reported"}</td><td>{p.auth}</td><td>{p.available ? "yes" : "no"}</td></tr>)}</tbody></table></>}
     </section>
     <section aria-label="Execution and validation policy">
       <h3>Execution and validation policy</h3>
@@ -113,6 +134,34 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
         : <ResourcesView data={resources.data} />}
     </section>
   </div>;
+}
+
+function ProvidersView({ data }: { data: ProvidersOverview }) {
+  const { providers, budget } = data;
+  return <>
+    <p>{budget.remaining === null ? "No approved model call limit" : `${budget.remaining} approved model calls left`}
+      {` (${budget.used} used${budget.limit === null ? "" : ` of ${budget.limit}`})`}</p>
+    <div className="cards">{providers.map(provider => <section key={provider.name} aria-label={provider.name}>
+      <h4>{provider.name}</h4>
+      <dl>
+        <div><dt>Status</dt><dd>{provider.available ? "Available" : "Unavailable"}</dd></div>
+        <div><dt>CLI version</dt><dd>{provider.cli_version ?? "Unknown"}{" "}
+          <span title={provider.verified_fixture_version ? `Fixture version ${provider.verified_fixture_version}` : undefined}
+            style={{ border: "1px solid", borderRadius: "1em", padding: "0 0.5em" }}>
+            {provider.verified ? "Verified" : "Unverified"}
+          </span>
+        </dd></div>
+        <div><dt>Default model</dt><dd>{provider.default_model ?? "Provider default"}</dd></div>
+        <div><dt>Projects allowing it</dt><dd>{provider.projects_allowing.join(", ") || "None"}</dd></div>
+        <div><dt>Last failure</dt><dd>{provider.last_failure ? <>
+          <time dateTime={provider.last_failure.at}>{new Date(provider.last_failure.at).toLocaleString()}</time>
+          {" · "}{provider.last_failure.message ?? "Uncategorized provider failure"}
+        </> : "No categorized failure in the last 7 days"}</dd></div>
+        <div><dt>Last 7 days</dt><dd>Sessions {provider.recent.sessions} · Failed turns {provider.recent.failed}
+          {` · Usage-limited turns ${provider.recent.usage_limited}`}</dd></div>
+      </dl>
+    </section>)}</div>
+  </>;
 }
 
 function ResourcesView({ data }: { data: Resources }) {
