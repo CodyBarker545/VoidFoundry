@@ -201,7 +201,7 @@ def router(engine):
                 both = [r for r in rows if r.task_key == key]
                 entries.append(dict(task_key=key, execution=execution_view(ex, patches.get(ex.id)) if ex else None,
                                     awaiting_decision=key in awaiting,
-                                    # best of two: every attempt of the task, with its provider
+                                    # every attempt of a task that has more than one (best of two, or re-runs), with its provider
                                     attempts=[execution_view(r, patches.get(r.id)) for r in both] if len(both) > 1 else [],
                                     session=session_view(s, agent) if agent else None,
                                     validation=validation_view(s, ex.id) if ex else None))

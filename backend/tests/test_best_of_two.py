@@ -47,7 +47,7 @@ def pair_rig(rig, monkeypatch, tmp_path):
         v.CheckRun(name=TESTS.name, kind=TESTS.kind, exit_code=0, seconds=0, parsed=v.Parsed(total=3)),))
     opened = []
 
-    def run(*, claude=None, codex=None, tasks=None, best_of_two=True, **execution):
+    def run(*, claude=None, codex=None, tasks=None, best_of_two=True, only=None, **execution):
         base = rig.make(mode_ceiling="ask", role_write=dict(gameplay_engineer=["source", "tests"],
                                                             qa_engineer=["tests"]))
         spec = build(base, best_of_two=best_of_two, concurrency=execution.pop("concurrency", 2), **execution)
@@ -60,7 +60,7 @@ def pair_rig(rig, monkeypatch, tmp_path):
         fake = Fake(chat=[plan_reply(*(tasks or [scoped("fix", "gameplay_engineer", scope=["src/**", "tests/**"])]))])
         app = main.create(rig.engine, {}, chat_providers={"mock": fake}, local_worker=lm.LocalWorker(),
                           adapters={name: (lambda script=script: MockAdapter([list(t) for t in script]))
-                                    for name, script in scripts.items()})
+                                    for name, script in scripts.items() if only is None or name in only})
         client = TestClient(app, base_url="http://localhost", headers=HEADERS)
         client.__enter__()
         opened.append(client)
@@ -273,3 +273,96 @@ def test_each_failed_pair_uses_one_attempt_and_the_limit_is_counted_in_pairs(pai
     assert {r.state for r in rows} == {"failed"}
     third = p.client.post(f"/api/projects/{p.pid}/runs", json=retry)
     assert third.status_code == 409 and "attempt limit" in str(third.json())
+
+
+# ---------------------------------------------------------------- integration, provider loss, preview
+
+def integrate(p, monkeypatch):
+    """POST integrate with the merge itself replaced by a capture of the session ids it would merge."""
+    seen = []
+    monkeypatch.setattr(p.client.app.state.sessions, "integrate",
+                        lambda project_id, root, name, base, sids, **kw: seen.append(list(sids)) or dict(
+                            integration_id=None, branch=name))
+    monkeypatch.setattr(p.client.app.state.integrations, "validate_later", lambda *a, **k: None)
+    response = p.client.post(f"/api/projects/{p.pid}/runs/{p.run_id}/integrate", json={})
+    return response, seen
+
+
+def test_integrate_refuses_while_a_decision_is_pending(pair_rig, monkeypatch):
+    p = pair_rig.run()
+    settled(p, 2)
+    response, seen = integrate(p, monkeypatch)
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "decision_pending"
+    assert "fix" in response.json()["detail"]["detail"] and seen == []
+
+
+def test_integrate_takes_the_decided_winner_not_the_loser(pair_rig, monkeypatch):
+    p = pair_rig.run()
+    settled(p, 2)
+    left, right = view(p)["attempts"]
+    for winner, loser in ((right, left),):  # the higher attempt wins: the old rule would also pick it
+        assert decide(p, winner, loser).status_code == 200
+    settled(p)
+    response, seen = integrate(p, monkeypatch)
+    assert response.status_code == 200, response.text
+    assert seen == [[right["output"]["session_id"]]]
+
+
+def test_integrate_takes_the_lower_attempt_when_it_won(pair_rig, monkeypatch):
+    p = pair_rig.run()
+    settled(p, 2)
+    left, right = view(p)["attempts"]
+    assert decide(p, left, right).status_code == 200
+    settled(p)
+    response, seen = integrate(p, monkeypatch)
+    assert response.status_code == 200, response.text
+    assert seen == [[left["output"]["session_id"]]]
+
+
+def test_integrate_takes_the_surviving_attempt_when_the_other_failed(pair_rig, monkeypatch):
+    p = pair_rig.run(claude=[[{"fail": "error"}]])  # claude is attempt 2, so the later attempt failed
+    settled(p, 2)
+    response, seen = integrate(p, monkeypatch)
+    assert response.status_code == 200, response.text
+    [good] = [r for r in executions(p.engine) if r.state == "completed"]
+    assert good.provider == "codex" and seen == [[good.output["session_id"]]]
+
+
+def test_integrate_without_the_flag_is_unchanged(pair_rig, monkeypatch):
+    p = pair_rig.run(best_of_two=False)
+    settled(p, 2)
+    [only] = executions(p.engine)
+    response, seen = integrate(p, monkeypatch)
+    assert response.status_code == 200, response.text
+    assert seen == [[only.output["session_id"]]]
+
+
+def test_a_missing_provider_fails_one_row_and_names_it(pair_rig):
+    p = pair_rig.run(only=("codex",))
+    settled(p, 2)
+    [row] = executions(p.engine)
+    assert row.state == "failed" and row.error == "provider" and row.attempt == 1
+    state, detail = run_state(p)
+    assert state == "failed" and "claude" in detail and "best of two" in detail
+    with Session(p.engine) as s:
+        events = [e.summary for e in s.scalars(select(db.TaskEvent).filter_by(execution_id=row.id, kind="failed"))]
+    assert events == ["Best of two needs both providers; unavailable: claude"]
+    # The failed row still counts against max_attempts (one of the two rows of a pair).
+
+
+def test_reexecute_preview_over_a_pair_run(pair_rig):
+    p = pair_rig.run(claude=[[{"fail": "error"}]], codex=[[{"fail": "error"}]])
+    settled(p, 2)
+    assert run_state(p)[0] == "failed"
+    preview = p.client.get(f"/api/projects/{p.pid}/runs/{p.run_id}/reexecute-preview")
+    assert preview.status_code == 200, preview.text
+    assert [task["key"] for task in preview.json()["tasks"]] == ["fix"]
+
+
+def test_concurrency_three_runs_one_pair_and_leaves_a_slot_idle(pair_rig):
+    first = scoped("one", "gameplay_engineer", scope=["src/one/**"])
+    second = scoped("two", "gameplay_engineer", scope=["src/two/**"])
+    p = pair_rig.run(tasks=[first, second], concurrency=3, codex=[[edit("src/one/x.py", "X = 1\n")]],
+                     claude=[[edit("src/one/y.py", "Y = 1\n")]])
+    settled(p)
+    assert sorted({r.task_key for r in executions(p.engine)}) == ["one"] and len(executions(p.engine)) == 2

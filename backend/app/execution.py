@@ -934,6 +934,11 @@ class Executor:
                 run.state = "failed" if failed else "completed"
                 if failed:
                     run.detail = "Did not complete: " + ", ".join(failed)
+                    for key in failed:
+                        row = latest.get(key)
+                        if row is not None and row.error == "provider":
+                            run.detail += (f"; {key}: best of two needs both providers, unavailable: "
+                                           + ", ".join((row.output or {}).get("missing") or PAIR))
                 elif held:
                     run.detail = "Completed; waiting for your decision on: " + ", ".join(held)
                 else:
@@ -1027,6 +1032,10 @@ class Executor:
                         for index, ex in enumerate(rows):
                             # The second attempt takes suffixed lease names: the unique active lease
                             # index admits one holder per name, and this task holds both attempts.
+                            # Known limit: each attempt releases its own leases when it ends, so once
+                            # attempt 1 releases `class:<x>`, another task of the same class with a
+                            # non-overlapping write scope may start while attempt 2 still runs.
+                            # Write scopes stay protected: scope_holder sees every active attempt.
                             suffix = "" if index == 0 else f"~{index + 1}"
                             for resource in (*contract.resources, f"task:{plan.id}:{key}"):
                                 s.add(db.Lease(project_id=run.project_id, resource=resource + suffix,
@@ -1049,8 +1058,13 @@ class Executor:
                                     reason = approval_stale_reason(target, prints[target], approvals, bindings[target])
                                     if reason:
                                         break
+                        if problem == "provider":
+                            missing = [n for n in PAIR if n not in allowed_providers(spec, self.available())]
+                            reason = "Best of two needs both providers; unavailable: " + ", ".join(missing or PAIR)
                         for ex in rows:
                             ex.state, ex.error, ex.finished_at = "failed", problem, db.now()
+                            if problem == "provider":
+                                ex.output = dict(missing=missing)
                             self._event(s, ex.id, "failed", reason or ERRORS[problem])
                     else:
                         for ex, pick in zip(rows, chosen):
