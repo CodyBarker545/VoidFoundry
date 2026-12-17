@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-16 provider management, read-only
+
+`provider_admin.py` adds `GET /api/providers/overview`: per provider availability, CLI version verified against the adapter fixture version, default model, projects allowing it, the newest categorized turn failure in the last 7 days with the fixed operator sentence from T-BE-11 (unknown codes show category `other` and no message, never raw provider text), recent session and failure counts, and the shared model-call budget. Status reuses the existing locked, threaded probes; no model session starts. Settings shows one card per provider; Resources' Refresh stays the page's only button. Built by Codex; checked by the orchestrator: provider_admin plus providers, adapters, failure_reasons, chat and resources 130 passed, frontend suite 202 passed, build passed.
+
 ## December 17, 2026 - T-FE-7 UI for the live-demo findings
 
 `Reexecute.tsx` shows a 409's `problems` under the refusal text (at most 20, then "and N more"); `Regressions.tsx` names the test for per-test findings and keeps the check-level wording otherwise; the Changes page (`Execution.tsx`) offers "Review and merge on Tasks" for kept branches, switching pages through `App.tsx`'s page state and opening that run. Built by Codex; checked by the orchestrator: full frontend suite 195 passed, build passed.
