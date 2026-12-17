@@ -26,7 +26,7 @@ from typing import Literal
 from pydantic import Field, ValidationError, model_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from . import database as db
 from . import exitgate, reexecution
@@ -60,6 +60,23 @@ ERRORS = {
     "attempts": "The attempt limit for this task at this plan version was reached.",
     "assets": "The project's asset folders could not be provided to the task's worktree.",
 }
+
+
+def task_session_failure_text(ex: db.TaskExecution) -> str | None:
+    if ex.error != "session":
+        return None
+    from .sessions import session_failure_reason  # sessions imports execution
+
+    s = object_session(ex)
+    if s is None:
+        return None
+    sid = s.scalar(select(db.AgentSession.id).filter_by(
+        execution_id=ex.id, driver="task", error="session"
+    ).order_by(db.AgentSession.created_at.desc()).limit(1))
+    reason = session_failure_reason(s, sid) if sid else None
+    if reason:
+        return f"The task session failed: {reason} No patch was accepted."
+    return None
 
 
 # ---------------------------------------------------------------- contracts
@@ -484,6 +501,25 @@ class ReexecutionSelection:
     retained_executions: dict[str, str]
 
 
+@dataclass(frozen=True)
+class RunProblem:
+    detail: str
+    kind: Literal["approval", "attempt_limit", "other"] = "other"
+    task_key: str = ""
+
+
+def reexecution_refusal(base_changed: bool, problems: list[RunProblem]) -> str:
+    if base_changed:
+        return "The base revision changed since this run."
+    kinds = {problem.kind for problem in problems}
+    if kinds == {"approval"}:
+        return "Approval for some tasks is no longer current."
+    if kinds == {"attempt_limit"}:
+        keys = ", ".join(problem.task_key for problem in problems)
+        return f"The attempt limit for this plan version is reached for: {keys}."
+    return ("Some tasks cannot run again: " + "; ".join(problem.detail for problem in problems))[:500]
+
+
 class Executor:
     def __init__(self, engine, app, *, sessions):
         self.engine, self.app = engine, app
@@ -565,56 +601,56 @@ class Executor:
         return {role: self.app.state.profiles[role] for role in spec.team}
 
     # -- run creation and validation
-    def check_runnable(self, s, spec, plan, body, keys, approvals):
+    def check_runnable(self, s, spec, plan, body, keys, approvals) -> tuple[str | None, list[RunProblem]]:
         """Deterministic preconditions. Returns (base_revision, problems)."""
         problems = []
         perms = spec.permissions
         if not perms.agent_execution:
-            return None, ["Agent execution is disabled for this project"]
+            return None, [RunProblem("Agent execution is disabled for this project")]
         if self.sessions is not None and spec.execution.mode_ceiling == "plan":
-            return None, ["A writable task session needs an Ask or Auto ceiling"]
+            return None, [RunProblem("A writable task session needs an Ask or Auto ceiling")]
         bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
         base = bindings["plan"]["base_revision"]
         if base is None:
-            return None, ["Project has no committed base revision"]
+            return None, [RunProblem("Project has no committed base revision")]
         state = valid_approvals(body, approvals, bindings)
         prints = fingerprints(body)
         if state["plan"] != "approved":
             message = f"Plan v{plan.current_version} is {state['plan']}, not approved"
             reason = approval_stale_reason("plan", prints["plan"], approvals, bindings["plan"])
-            problems.append(f"{message}: {reason}" if reason else message)
+            problems.append(RunProblem(f"{message}: {reason}" if reason else message, "approval"))
         tasks = {t.key: t for t in body.tasks}
         latest = self.latest(s, plan.id, plan.current_version)
         for key in keys:
             task = tasks.get(key)
             if task is None:
-                problems.append(f"Unknown task {key}")
+                problems.append(RunProblem(f"Unknown task {key}"))
                 continue
             if task.role not in spec.execution.roles:
-                problems.append(f"{key}: role {task.role} is not enabled for execution")
+                problems.append(RunProblem(f"{key}: role {task.role} is not enabled for execution"))
             binding = spec.execution.agent_bindings.get(task.role)
             if binding is not None and (self.sessions is None or not self.sessions.agent_available(spec, binding)):
-                problems.append(f"{key}: the bound runtime agent is unavailable for this task")
+                problems.append(RunProblem(f"{key}: the bound runtime agent is unavailable for this task"))
             if not spec.execution.role_write.get(task.role):
-                problems.append(f"{key}: role {task.role} has no writable path classes")
+                problems.append(RunProblem(f"{key}: role {task.role} has no writable path classes"))
             if not task.write_scope:
-                problems.append(f"{key}: task has no approved write scope")
+                problems.append(RunProblem(f"{key}: task has no approved write scope"))
             if state[key] != "approved":
                 message = f"{key}: approval is {state[key]}"
                 reason = approval_stale_reason(key, prints[key], approvals, bindings[key])
-                problems.append(f"{message}: {reason}" if reason else message)
+                problems.append(RunProblem(f"{message}: {reason}" if reason else message, "approval"))
             done = latest.get(key)
             if done and done.state in ACTIVE:
-                problems.append(f"{key}: already running")
+                problems.append(RunProblem(f"{key}: already running"))
             attempts = s.scalar(select(func.count()).select_from(db.TaskExecution).filter_by(
                 plan_id=plan.id, plan_version=plan.current_version, task_key=key)) or 0
             if attempts >= spec.execution.max_attempts:
-                problems.append(f"{key}: attempt limit reached for this plan version")
+                problems.append(RunProblem(f"{key}: attempt limit reached for this plan version", "attempt_limit", key))
             for dep in task.dependencies:
                 d = latest.get(dep)
                 ok = d and d.state == "completed" and d.contract["base_revision"] == base
                 if dep not in keys and not ok:
-                    problems.append(f"{key}: dependency {dep} is neither selected nor completed")
+                    problems.append(RunProblem(f"{key}: dependency {dep} is neither selected nor completed"))
         return base, problems
 
     def create_run(self, project_id, conversation_id, version, keys):
@@ -635,7 +671,7 @@ class Executor:
                 keys = [t.key for t in body.tasks if not (latest.get(t.key) and latest[t.key].state == "completed")]
             base, problems = self.check_runnable(s, spec, plan, body, keys, approvals)
             if problems:
-                raise ValueError(problems)
+                raise ValueError([problem.detail for problem in problems])
             run = db.PlanRun(project_id=project_id, plan_id=plan.id, plan_version=version, state="active",
                              selection=dict(tasks=list(keys), base_revision=base), requested_by=OPERATOR)
             s.add(run)
@@ -677,8 +713,10 @@ class Executor:
             raise reexecution.ReexecutionError("nothing_to_retry", "The source run has no failed or affected tasks")
         approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
         base, problems = self.check_runnable(s, spec, plan, body, keys, approvals)
-        if problems or base is None or base != source.selection["base_revision"]:
-            raise reexecution.ReexecutionError("stale_run", "The original base or approval is no longer current", problems)
+        base_changed = base is not None and base != source.selection["base_revision"]
+        if problems or base is None or base_changed:
+            raise reexecution.ReexecutionError("stale_run", reexecution_refusal(base_changed, problems),
+                                               [problem.detail for problem in problems])
         pinned = {key: attempts[key].contract_sha for key in keys if key in attempts}
         prints = fingerprints(body)
         for task in body.tasks:
@@ -765,13 +803,18 @@ class Executor:
             running = len(active)
             # Write scopes held by running tasks and by tasks chosen in this pass (C18).
             claimed = [(ex.task_key, ex.contract.get("write_task") or ["**"]) for ex in active]
-            pending, failed = [], []
+            pending, failed, held = [], [], []
             for key in order:
                 ex = latest.get(key)
                 mine = ex is not None and ex.run_id == run.id
                 if (ex and ex.state == "completed" and ex.contract["base_revision"] == base
                         and (mine or not run.selection.get("source_run_id"))):
-                    if mine and run.selection.get("source_run_id") and (ex.output or {}).get("status") == "blocked":
+                    output = ex.output or {}
+                    blocked = output.get("status") == "blocked"
+                    if blocked or (output.get("validation") or {}).get("status") == "escalated":
+                        held.append(key)
+                    # A blocked re-run attempt still stops downstream re-execution.
+                    if mine and run.selection.get("source_run_id") and blocked:
                         failed.append(key)
                     continue
                 if mine and ex.state in ACTIVE:
@@ -807,7 +850,12 @@ class Executor:
                     running += 1
             if not pending:
                 run.state = "failed" if failed else "completed"
-                run.detail = ("Did not complete: " + ", ".join(failed)) if failed else "All selected tasks completed"
+                if failed:
+                    run.detail = "Did not complete: " + ", ".join(failed)
+                elif held:
+                    run.detail = "Completed; waiting for your decision on: " + ", ".join(held)
+                else:
+                    run.detail = "All selected tasks completed"
                 return
             approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
             bindings = current_bindings(spec, self.app.state.profiles, body, approvals)
@@ -1075,6 +1123,7 @@ class Executor:
         with Session(self.engine) as s, s.begin():
             ex = s.get(db.TaskExecution, execution_id)
             ex.state, ex.error, ex.output, ex.usage, ex.finished_at = state, error, output, usage, db.now()
+            detail = detail or task_session_failure_text(ex)
             s.execute(update(db.Lease).where(db.Lease.execution_id == execution_id).values(released=True))
             summary = ERRORS.get(error, "") if error else (output or {}).get("summary")
             self._event(s, execution_id, state, detail or summary)
