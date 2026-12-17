@@ -163,13 +163,13 @@ def test_activation_unique_migration_keeps_earliest_row(empty_engine):
     with engine.begin() as conn:
         conn.exec_driver_sql("INSERT INTO projects (id, created_at, updated_at, name, path, is_default) "
                              "VALUES ('p', '2026-01-01', '2026-01-01', 'p', 'p', 0)")
-        for row_id, level, day in (("late", 1, 3), ("early", 1, 1), ("mid", 1, 2), ("two", 2, 2)):
+        for row_id, level, day in (("a1", 1, 3), ("z1", 1, 1), ("m1", 1, 2), ("b2", 2, 2), ("a2", 2, 2)):
             conn.exec_driver_sql(
                 "INSERT INTO activations (id, created_at, updated_at, project_id, level, settings_hash, approved_by) "
                 f"VALUES ('{row_id}', '{stamp.format(day)}', '{stamp.format(day)}', 'p', {level}, 'h', 'a')")
     command.upgrade(config, "head")
     with engine.connect() as conn:
-        assert [r[0] for r in conn.exec_driver_sql("SELECT id FROM activations ORDER BY id")] == ["early", "two"]
+        assert [r[0] for r in conn.exec_driver_sql("SELECT id FROM activations ORDER BY id")] == ["a2", "z1"]
     indexes = {i["name"]: i for i in inspect(engine).get_indexes("activations")}
     assert indexes["uq_activations_project_level"]["unique"] and "ix_activations_project_level" not in indexes
     with pytest.raises(IntegrityError), engine.begin() as conn:

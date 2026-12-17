@@ -24,7 +24,7 @@ from . import database as db
 from .gitsafe import MAX_OUTPUT, GitError, git_env, safe_args
 from .policy import checked
 from .projects import ProjectSpec
-from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z
+from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z, same_content_after_eol
 from .secretscan import find_secret
 
 Status = Literal["ok", "warning", "missing", "blocked"]
@@ -147,7 +147,7 @@ def uncommitted(root: Path) -> list[str] | None:
         diff_code, diff_out = run(root, [*DIFF_ARGS], disabled)
         return diff_out if diff_code == 0 else None
 
-    return drop_eol_only(entries, diff_names)
+    return drop_eol_only(entries, diff_names, same_content_after_eol(root))
 
 
 def committed_text(root: Path, name: str) -> str | None:

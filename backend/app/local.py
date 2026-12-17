@@ -33,7 +33,7 @@ from types import MappingProxyType
 from .gitsafe import GitError, git, git_bytes, head
 from .local_models import LocalModelRoute
 from .policy import WORKSPACES, checked
-from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z
+from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z, same_content_after_eol
 from .worker import (ENV_KEEP, MAX_LINE, REV, UUID, WorkerStatus, WorkspaceRef, _WslProcess, check_args)
 
 WORKTREES = WORKSPACES / "worktrees"
@@ -89,7 +89,7 @@ def dirty(root: Path) -> bool:
         except (GitError, OSError, subprocess.SubprocessError):
             return None
 
-    remaining = drop_eol_only(entries, diff_names)
+    remaining = drop_eol_only(entries, diff_names, same_content_after_eol(root))
     return remaining is None or bool(remaining)
 
 

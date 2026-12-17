@@ -65,7 +65,15 @@ def test_staged_change_is_reported_even_if_eol_only(repo):
     (repo / "other.txt").write_bytes(b"changed\n")
     sh(repo, "add", "other.txt")
     assert lm.dirty(repo) is True
+    assert "src/calc.py" in readiness.uncommitted(repo)
     assert "other.txt" in readiness.uncommitted(repo)
+
+
+def test_staged_eol_only_change_alone_is_reported(repo):
+    crlf(repo)
+    sh(repo, "add", "src/calc.py")
+    assert lm.dirty(repo) is True
+    assert readiness.uncommitted(repo) == ["src/calc.py"]
 
 
 def test_staged_real_change_is_reported(repo):
@@ -101,3 +109,40 @@ def test_line_ending_changes_are_not_uncommitted_work(repo):
     later = time.time() + 10
     os.utime(path, (later, later))
     assert lm.dirty(repo) is False and readiness.uncommitted(repo) == []
+
+
+def test_final_newline_change_is_reported(repo):
+    path = repo / "other.txt"
+    path.write_bytes(b"a\nb")
+    sh(repo, "add", "other.txt")
+    sh(repo, "commit", "-q", "-m", "no final newline")
+    path.write_bytes(b"a\nb\n")
+    assert lm.dirty(repo) is True and readiness.uncommitted(repo) == ["other.txt"]
+    path.write_bytes(b"a\r\nb")  # CRLF only: clean
+    assert lm.dirty(repo) is False and readiness.uncommitted(repo) == []
+    path.write_bytes(b"a\nb\n")
+    sh(repo, "add", "other.txt")
+    sh(repo, "commit", "-q", "-m", "final newline")
+    path.write_bytes(b"a\nb")  # newline removed
+    assert lm.dirty(repo) is True and readiness.uncommitted(repo) == ["other.txt"]
+
+
+def test_failed_content_read_keeps_the_file_dirty(repo, monkeypatch):
+    crlf(repo)
+    assert lm.dirty(repo) is False
+    from backend.app import repo_state
+
+    def boom(*args, **kwargs):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(repo_state, "git_bytes", boom)
+    assert lm.dirty(repo) is True
+    assert readiness.uncommitted(repo) == ["src/calc.py"]
+
+
+def test_failed_diff_comparison_reports_dirty(repo, monkeypatch):
+    crlf(repo)
+    monkeypatch.setattr(lm, "DIFF_ARGS", ["diff", "--no-such-option"])
+    monkeypatch.setattr(readiness, "DIFF_ARGS", ["diff", "--no-such-option"])
+    assert lm.dirty(repo) is True
+    assert readiness.uncommitted(repo) is None  # unchanged contract: unknown, not clean
