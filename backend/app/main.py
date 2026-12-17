@@ -120,6 +120,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
     api.include_router(candidates.router(engine))
     api.include_router(__import__("backend.app.analytics", fromlist=("router",)).router(engine))
     api.include_router(resources.router(engine))
+    api.include_router(__import__("backend.app.agent_admin", fromlist=("router",)).router(engine))
     api.include_router(__import__("backend.app.workbench", fromlist=("router",)).router(engine))
 
     @api.get("/api/health")
