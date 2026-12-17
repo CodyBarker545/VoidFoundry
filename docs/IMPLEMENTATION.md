@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-4 best of two: pick one candidate, discard the other (contract section 11)
+
+Added `POST /api/projects/{pid}/tasks/{execution_id}/candidate-decision` (`candidates.py`), the `candidate_decisions` table (Alembic `p620`, unique on each execution id) and `decision` on candidate-comparison. Under the session manager's `merge_lock` (the lock merges take) it checks compatibility, validation and review, then both expected revisions; any difference is 409 `stale_revision` with `changed` and nothing touched. The loser branch is then deleted by compare-and-swap (`LocalWorker.delete_branch`, one `update-ref` transaction); only after that succeed the loser outcome `discarded`, the decision row and the worktree removal (a failure there is a `worktree_cleanup_failed` warning). Tests in `backend/tests/test_candidates.py` use real branches and worktrees of a synthetic repository, no model runs. Parallel dispatch of two providers does not exist yet (`execution.py` dispatches one attempt per task with one provider).
+
 ## December 16, 2026 - Independent review test timings on D:
 
 At `84bdebb` and after editing only `backend/tests/test_review.py`, ran `.\.venv\Scripts\python.exe -B -m pytest backend/tests/test_review.py -q -n 0 --durations=20 --tb=short` with one process for test scheduling, model budget zero and TEMP, TMP and VF_TEST_WORKSPACES set to `D:\SoftwareEng\VoidFoundryWorkspaces`. Discarded two overlapping baselines. No competing test jobs observed for the measured pair (pytest-436 and pytest-437). Both passed all 35 tests. Elapsed time fell from 167.38 s to 109.11 s (34.8%). One pair, no full-suite extrapolation.

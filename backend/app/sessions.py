@@ -850,6 +850,24 @@ class SessionManager:
         self._record(sid, event("session.warning", code="discarded"))
         self._update(sid, outcome="discarded")
 
+    def discard_loser(self, sid: str, project_id: str, expected_revision: str, record: Callable[[], None]) -> None:
+        """Best-of-two loser (contract section 11). The caller holds `merge_lock`. The branch goes by
+        compare-and-swap on `expected_revision` (SessionError stale_revision, nothing changed, if the
+        tip moved). Only after that: the session outcome and event as discard_branch records them,
+        then `record()` (the decision row), then the worktree removal, whose failure is a warning."""
+        _, ref = self.kept(sid, project_id)
+        if not self.local.delete_branch(ref, expected_revision):
+            raise SessionError("stale_revision", "the loser branch moved or is gone; nothing was deleted")
+        self._record(sid, event("session.warning", code="discarded"))
+        self._update(sid, outcome="discarded")
+        record()
+        try:
+            self.local.discard(ref)
+        except (OSError, GitError) as exc:
+            log.warning("worktree cleanup failed after a discard: session=%s (%s)", sid, type(exc).__name__)
+            self._record(sid, event("session.warning", code="worktree_cleanup_failed", path=str(ref.path),
+                                    error=f"{type(exc).__name__}: {exc}"))
+
     def integrate(self, project_id: str, root, name: str, base: str, sids: list[str], *,
                   confirm: bool = False, spec=None, profiles=None, run_id: str | None = None) -> dict:
         """Integration branch for a run: session branches merged in the given (dependency) order.

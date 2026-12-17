@@ -412,6 +412,19 @@ class Activation(Base):
     __table_args__ = (Index("uq_activations_project_level", "project_id", "level", unique=True),)
 
 
+class CandidateDecision(Base):
+    """The operator's pick between two kept attempts of one task contract (contract section 11):
+    the loser's branch is already deleted when this row exists."""
+    __tablename__ = "candidate_decisions"
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    winner_execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    loser_execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    loser_revision = col(String, nullable=False)
+    decided_by = col(String, nullable=False)
+    __table_args__ = (UniqueConstraint("winner_execution_id", name="uq_candidate_decisions_winner"),
+                      UniqueConstraint("loser_execution_id", name="uq_candidate_decisions_loser"))
+
+
 class AgentSession(Base):
     """An agent session in the worker (Milestone C runtime). driver is "task" (a task
     contract answers approval requests), "human" (the workbench, C.5) or "review" (a read-only

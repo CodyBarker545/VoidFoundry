@@ -345,6 +345,16 @@ class LocalWorker:
         return LocalProcess([str(exe), *argv[1:]], cwd=ref.path, registered=True,
                             model_route=self.model_routes.get(tuple(argv)))
 
+    def delete_branch(self, ref, expected: str) -> bool:
+        """Delete the session branch by compare-and-swap (best-of-two loser): only while its tip is
+        still `expected`. False, nothing changed, if the tip moved or the branch is gone. The
+        worktree is left for `discard` (cleanup) to remove."""
+        if not ref.branch or not REV.fullmatch(expected or ""):
+            return False
+        root = self._root(ref)
+        with self.lock:
+            return _update_refs(root, [f"delete refs/heads/{valid_target(ref.branch)} {expected}"])
+
     def discard(self, ref):
         """Delete the worktree and the session branch."""
         root, path = self._root(ref), Path(ref.path)
