@@ -77,21 +77,25 @@ test("queues a selective retry only after confirmation and opens the new attempt
     entries: [{ task_key: "unit", execution: { id: "e1", state: "failed", provider: "mock", attempt: 1 }, session: null }] };
   const next = { ...source, id: "next", source_run_id: source.id, state: "completed", tasks: ["unit", "dependent"],
     entries: [{ task_key: "dependent", execution: { id: "e2", state: "completed", provider: "mock", attempt: 2 }, session: null }] };
+  const selectionHash = "a".repeat(64);
   const fetch = mock((path, method, body) => {
     if (method === "POST") {
       expect(path).toBe(`${base}/runs/original/reexecute`);
-      expect(body).toBeUndefined();
+      expect(body).toEqual({ selection_hash: selectionHash });
       return Response.json(next, { status: 201 });
     }
+    if (path.endsWith("/reexecute-preview")) return Response.json({
+      run_id: source.id, plan_version: 1, base_revision: "base", selection_hash: selectionHash,
+      tasks: [{ key: "unit", reason: "failed", because: [] },
+        { key: "dependent", reason: "dependent", because: ["unit"] }], retained: [],
+    });
     return Response.json(path.endsWith("/next") ? next : source);
   });
-  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
   mount(<RunPanel projectId="p" runId="original" onChange={() => {}} />);
-  const button = await screen.findByRole("button", { name: "Re-run failed/affected tasks" });
-  fireEvent.click(button);
-  expect(confirm.mock.calls[0][0]).toContain("unit");
+  fireEvent.click(await screen.findByRole("button", { name: "Re-run failed/affected tasks" }));
+  const confirm = await screen.findByRole("button", { name: "Confirm re-run" });
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
-  fireEvent.click(button);
+  fireEvent.click(confirm);
   await screen.findByText("Queued tasks: unit, dependent.");
   fireEvent.click(screen.getByRole("button", { name: "View new attempts in run next" }));
   expect(await screen.findByText("Re-run of original")).toBeTruthy();
@@ -100,15 +104,17 @@ test("queues a selective retry only after confirmation and opens the new attempt
 
 test("measures a baseline and accepts only a task regression with confirmation", async () => {
   const regression: Regression = { baseline_id: "b", findings: [{ check: "unit", kind: "lost_tests", baseline: 6, actual: 4 }],
-    accepted_by: null, accepted_at: null };
+    accepted_by: null, accepted_at: null, accepted_note: null };
   let recorded = false;
+  const note = "Reviewed the missing tests.";
   const baseline = { id: "b", revision: "revision-1", profile: "digest", checks: [], created_at: stamp };
   const fetch = mock((path, method, body) => {
-    expect(body).toBeUndefined();
     if (path.endsWith("/accept-regressions")) {
       expect(method).toBe("POST");
-      return Response.json({ ...regression, accepted_by: "local-operator", accepted_at: stamp });
+      expect(body).toEqual({ note });
+      return Response.json({ ...regression, accepted_by: "local-operator", accepted_at: stamp, accepted_note: note });
     }
+    expect(body).toBeUndefined();
     if (method === "POST") {
       recorded = true;
       return Response.json(baseline, { status: 201 });
@@ -122,8 +128,10 @@ test("measures a baseline and accepts only a task regression with confirmation",
   expect(screen.getAllByRole("button", { name: "Accept regression" })).toHaveLength(1);
   fireEvent.click(await screen.findByRole("button", { name: "Measure baseline" }));
   await screen.findByText("revision-1");
+  fireEvent.change(screen.getByLabelText("Acceptance note"), { target: { value: note } });
   fireEvent.click(screen.getByRole("button", { name: "Accept regression" }));
   await screen.findByText(/Accepted by local-operator/);
+  expect(screen.getByText(note)).toBeTruthy();
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2);
 });
 
@@ -137,7 +145,7 @@ test("compares evidence in requested order and shows a nested refusal as text", 
     if (fetch.mock.calls.length > 1) return Response.json({
       detail: { code: "candidate_unavailable", detail: "<Branch moved>" },
     }, { status: 409 });
-    return Response.json({ candidates: [
+    return Response.json({ decision: null, candidates: [
       { ...evidence, provider: "mock", execution_id: "first", review: "passed" },
       { ...evidence, provider: "other", execution_id: "second", review: "findings" },
     ] });
