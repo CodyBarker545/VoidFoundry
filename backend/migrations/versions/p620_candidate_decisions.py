@@ -15,6 +15,7 @@ def upgrade():
         sa.Column("project_id", sa.String, sa.ForeignKey("projects.id"), nullable=False),
         sa.Column("winner_execution_id", sa.String, sa.ForeignKey("task_executions.id"), nullable=False),
         sa.Column("loser_execution_id", sa.String, sa.ForeignKey("task_executions.id"), nullable=False),
+        sa.Column("winner_revision", sa.String, nullable=False),
         sa.Column("loser_revision", sa.String, nullable=False),
         sa.Column("decided_by", sa.String, nullable=False),
         sa.UniqueConstraint("winner_execution_id", name="uq_candidate_decisions_winner"),

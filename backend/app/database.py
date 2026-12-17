@@ -419,6 +419,7 @@ class CandidateDecision(Base):
     project_id = col(ForeignKey("projects.id"), nullable=False)
     winner_execution_id = col(ForeignKey("task_executions.id"), nullable=False)
     loser_execution_id = col(ForeignKey("task_executions.id"), nullable=False)
+    winner_revision = col(String, nullable=False)
     loser_revision = col(String, nullable=False)
     decided_by = col(String, nullable=False)
     __table_args__ = (UniqueConstraint("winner_execution_id", name="uq_candidate_decisions_winner"),

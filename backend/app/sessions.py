@@ -845,28 +845,51 @@ class SessionManager:
                                "could not be saved; it has no post-merge validation or revert button") from None
 
     def discard_branch(self, sid: str, project_id: str) -> None:
-        _, ref = self.kept(sid, project_id)
-        self.local.discard(ref)
-        self._record(sid, event("session.warning", code="discarded"))
-        self._update(sid, outcome="discarded")
-
-    def discard_loser(self, sid: str, project_id: str, expected_revision: str, record: Callable[[], None]) -> None:
-        """Best-of-two loser (contract section 11). The caller holds `merge_lock`. The branch goes by
-        compare-and-swap on `expected_revision` (SessionError stale_revision, nothing changed, if the
-        tip moved). Only after that: the session outcome and event as discard_branch records them,
-        then `record()` (the decision row), then the worktree removal, whose failure is a warning."""
-        _, ref = self.kept(sid, project_id)
-        if not self.local.delete_branch(ref, expected_revision):
-            raise SessionError("stale_revision", "the loser branch moved or is gone; nothing was deleted")
-        self._record(sid, event("session.warning", code="discarded"))
-        self._update(sid, outcome="discarded")
-        record()
-        try:
+        # Under merge_lock, like merge and the best-of-two decision: a branch cannot be discarded
+        # between that decision's checks and its return.
+        with self.merge_lock:
+            _, ref = self.kept(sid, project_id)
             self.local.discard(ref)
-        except (OSError, GitError) as exc:
-            log.warning("worktree cleanup failed after a discard: session=%s (%s)", sid, type(exc).__name__)
-            self._record(sid, event("session.warning", code="worktree_cleanup_failed", path=str(ref.path),
-                                    error=f"{type(exc).__name__}: {exc}"))
+            self._record(sid, event("session.warning", code="discarded"))
+            self._update(sid, outcome="discarded")
+
+    def discard_loser(self, sid: str, project_id: str, expected_revision: str, record: Callable[[Session], None],
+                      *, verify: tuple[str, str] | None = None, already_deleted: bool = False) -> None:
+        """Best-of-two loser (contract section 11). The caller holds `merge_lock`. The branch goes by
+        compare-and-swap on `expected_revision`, together with a check that the winner (`verify`) is
+        still at its revision (SessionError stale_revision, nothing changed, if either moved). Only
+        after that, in ONE transaction: the outcome "discarded" and `record(session)` (the decision
+        row); then the discard event. A failure of that transaction leaves the outcome as it was,
+        the branch deleted, and is SessionError decision_record_failed; the worktree is removed
+        either way (a failed removal is a worktree_cleanup_failed warning). `already_deleted`
+        completes a decision whose branch an earlier, failed call already deleted."""
+        _, ref = self.kept(sid, project_id)
+        if not already_deleted:
+            try:
+                deleted = self.local.delete_branch(ref, expected_revision, verify)
+            except ValueError:
+                raise SessionError("candidate_unavailable", "the loser branch name is not valid") from None
+            if not deleted:
+                raise SessionError("stale_revision", "a branch moved or is gone; nothing was deleted")
+        try:
+            try:
+                with Session(self.engine) as s, s.begin():
+                    s.execute(update(db.AgentSession).where(db.AgentSession.id == sid).values(outcome="discarded"))
+                    record(s)
+            except Exception as exc:
+                log.error("decision record failed after the loser branch was deleted: session=%s (%s)",
+                          sid, type(exc).__name__)
+                raise SessionError("decision_record_failed",
+                                   f"the loser branch (was at {expected_revision}) is deleted but the decision "
+                                   "was not recorded; repeat the same decision to complete it") from None
+            self._record(sid, event("session.warning", code="discarded"))
+        finally:
+            try:
+                self.local.discard(ref)
+            except (OSError, GitError) as exc:
+                log.warning("worktree cleanup failed after a discard: session=%s (%s)", sid, type(exc).__name__)
+                self._record(sid, event("session.warning", code="worktree_cleanup_failed", path=str(ref.path),
+                                        error=f"{type(exc).__name__}: {exc}"))
 
     def integrate(self, project_id: str, root, name: str, base: str, sids: list[str], *,
                   confirm: bool = False, spec=None, profiles=None, run_id: str | None = None) -> dict:

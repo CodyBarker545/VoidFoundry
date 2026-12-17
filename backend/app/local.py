@@ -345,15 +345,23 @@ class LocalWorker:
         return LocalProcess([str(exe), *argv[1:]], cwd=ref.path, registered=True,
                             model_route=self.model_routes.get(tuple(argv)))
 
-    def delete_branch(self, ref, expected: str) -> bool:
+    def delete_branch(self, ref, expected: str, verify: tuple[str, str] | None = None) -> bool:
         """Delete the session branch by compare-and-swap (best-of-two loser): only while its tip is
-        still `expected`. False, nothing changed, if the tip moved or the branch is gone. The
-        worktree is left for `discard` (cleanup) to remove."""
+        still `expected`. `verify` = (branch, revision) adds a check that another branch is still at
+        that revision, in the same atomic transaction. False, nothing changed, if either moved or is
+        gone. By design the delete succeeds although the branch is checked out in its own worktree
+        (`update-ref` does not look at checkouts); `discard` removes the worktree afterwards."""
         if not ref.branch or not REV.fullmatch(expected or ""):
             return False
+        commands = []
+        if verify is not None:
+            if not REV.fullmatch(verify[1] or ""):
+                return False
+            commands.append(f"verify refs/heads/{valid_target(verify[0])} {verify[1]}")
+        commands.append(f"delete refs/heads/{valid_target(ref.branch)} {expected}")
         root = self._root(ref)
         with self.lock:
-            return _update_refs(root, [f"delete refs/heads/{valid_target(ref.branch)} {expected}"])
+            return _update_refs(root, commands)
 
     def discard(self, ref):
         """Delete the worktree and the session branch."""

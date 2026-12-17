@@ -11,10 +11,10 @@ from . import database as db
 from .chat import guard
 from .execution import OPERATOR
 from .gitsafe import GitError
-from .local import branch_patch, revision_patch
+from .local import branch_patch, branch_tip, revision_patch
 from .planning import Strict
 from .projects import ProjectSpec
-from .sessions import SessionError, SessionManager
+from .sessions import KEPT, SessionError, SessionManager
 
 
 class Candidate(Strict):
@@ -74,13 +74,18 @@ def candidate(session: Session, manager: SessionManager, spec: ProjectSpec,
     sid = (execution.output or {}).get("session_id")
     if not sid:
         raise SessionError("candidate_unavailable", "A candidate has no kept task branch")
-    if decided is not None and decided.loser_execution_id == execution.id:
-        # The discarded loser: its branch is gone, so its evidence is read at the recorded tip.
+    recorded = None
+    if decided is not None:
+        # A decided attempt is read at the revision the decision recorded, whatever its branch is
+        # now (the loser's is deleted, the winner's may since have been merged or discarded).
+        recorded = {decided.winner_execution_id: decided.winner_revision,
+                    decided.loser_execution_id: decided.loser_revision}.get(execution.id)
+    if recorded:
         row = manager.row(sid)
         branch = (row.workspace or {}).get("branch") if row else None
         if row is None or row.execution_id != execution.id or not branch:
             raise SessionError("candidate_unavailable", "A candidate has no matching task branch")
-        revision = decided.loser_revision
+        revision = recorded
         patch = revision_patch(spec.root, row.base_revision, revision)
     else:
         row, ref = manager.kept(sid, execution.project_id)
@@ -110,12 +115,24 @@ def stale(changed: list[str]) -> HTTPException:
 
 def stored(session: Session, manager: SessionManager, spec: ProjectSpec, winner_row: db.TaskExecution,
            loser_row: db.TaskExecution, found: db.CandidateDecision) -> Decided:
-    """An identical repeat: the recorded decision, with the winner's current evidence."""
+    """An identical repeat: the recorded decision, read at the recorded revisions (so it still
+    answers after the winner was merged or discarded)."""
     winner, loser = (candidate(session, manager, spec, winner_row, found),
                      candidate(session, manager, spec, loser_row, found))
     return Decided(winner=winner, loser=Loser(execution_id=loser.execution_id, session_id=loser.session_id,
                                               branch=loser.branch, revision=loser.revision, outcome="discarded"),
                    decided_by=found.decided_by, decided_at=utc(found.created_at))
+
+
+def half_decided(manager: SessionManager, spec: ProjectSpec, execution: db.TaskExecution) -> bool:
+    """The attempt's session still waits for review but its branch is gone: a decision deleted it
+    and then failed to record."""
+    row = manager.row((execution.output or {}).get("session_id") or "")
+    branch = (row.workspace or {}).get("branch") if row else None
+    try:
+        return bool(row and branch and row.outcome in KEPT and branch_tip(spec.root, branch) is None)
+    except (GitError, OSError, ValueError):
+        return False
 
 
 def utc(moment: datetime) -> datetime:
@@ -142,15 +159,19 @@ def router(engine):
             if not compatible(left, right):
                 raise HTTPException(409, dict(code="incompatible_candidates",
                                               detail="Candidates must share a task contract and use different providers"))
+            manager = request.app.state.sessions
+            found = decision_for(session, left.id, right.id)
             try:
-                manager = request.app.state.sessions
-                found = decision_for(session, left.id, right.id)
                 decision = Decision(winner_execution_id=found.winner_execution_id,
                                     decided_at=utc(found.created_at)) if found else None
                 return Comparison(candidates=(candidate(session, manager, spec, left, found),
                                               candidate(session, manager, spec, right, found)),
                                   decision=decision)
             except (SessionError, GitError, OSError, ValueError):
+                if found is None and any(half_decided(manager, spec, row) for row in (left, right)):
+                    raise refuse(409, "decision_incomplete",
+                                 "A decision deleted one branch but did not finish recording; "
+                                 "repeat the same decision to complete it") from None
                 raise HTTPException(409, dict(code="candidate_unavailable",
                                               detail="Both candidates must have kept task branches")) from None
 
@@ -174,41 +195,54 @@ def router(engine):
             found = decision_for(session, winner_id, loser_id)
             try:
                 if found is not None:
-                    if (found.winner_execution_id, found.loser_execution_id) != (winner_id, loser_id) \
-                            or found.loser_revision != body.expected_loser_revision:
+                    if ((found.winner_execution_id, found.loser_execution_id) != (winner_id, loser_id)
+                            or (found.winner_revision, found.loser_revision) !=
+                            (body.expected_winner_revision, body.expected_loser_revision)):
                         raise refuse(409, "already_decided", "A different decision was already recorded for these attempts")
                     return stored(session, manager, spec, winner_row, loser_row, found)
                 if not compatible(winner_row, loser_row):
                     raise refuse(409, "incompatible_candidates",
                                  "Candidates must share a task contract and use different providers")
-                winner, loser = (candidate(session, manager, spec, winner_row),
-                                 candidate(session, manager, spec, loser_row))
+                winner = candidate(session, manager, spec, winner_row)
+                # An earlier call may have deleted the loser branch and failed to record: a repeat of
+                # the same request (the loser at the revision it names) completes it.
+                resumed = half_decided(manager, spec, loser_row)
+                loser = candidate(session, manager, spec, loser_row,
+                                  db.CandidateDecision(winner_execution_id="", loser_execution_id=loser_id,
+                                                       winner_revision="", loser_revision=body.expected_loser_revision)
+                                  if resumed else None)
             except (SessionError, GitError, OSError, ValueError):
                 raise refuse(409, "candidate_unavailable", "Both candidates must have kept task branches") from None
-            if any(c.validation != "passed" or c.review == "failed" for c in (winner, loser)):
-                raise refuse(409, "candidate_not_validated",
-                             "Both candidates need passing validation and no failed review at their current tips")
+            # Both tips are compared first: a moved branch is stale_revision whatever evidence it has.
             changed = [name for name, seen, expected in (
                 ("winner", winner.revision, body.expected_winner_revision),
                 ("loser", loser.revision, body.expected_loser_revision)) if seen != expected]
             if changed:
                 raise stale(changed)
+            if any(c.validation != "passed" or c.review == "failed" for c in (winner, loser)):
+                raise refuse(409, "candidate_not_validated",
+                             "Both candidates need passing validation and no failed review at their current tips")
             written = {}
 
-            def record():
-                with Session(engine) as writer, writer.begin():
-                    row = db.CandidateDecision(project_id=project_id, winner_execution_id=winner_id,
-                                               loser_execution_id=loser_id, loser_revision=loser.revision,
-                                               decided_by=OPERATOR)
-                    writer.add(row)
-                    writer.flush()
-                    written["at"] = utc(row.created_at)
+            def record(writer: Session):
+                row = db.CandidateDecision(project_id=project_id, winner_execution_id=winner_id,
+                                           loser_execution_id=loser_id, winner_revision=winner.revision,
+                                           loser_revision=loser.revision, decided_by=OPERATOR)
+                writer.add(row)
+                writer.flush()
+                written["at"] = utc(row.created_at)
 
             try:
-                manager.discard_loser(loser.session_id, project_id, loser.revision, record)
+                manager.discard_loser(loser.session_id, project_id, loser.revision, record,
+                                      verify=(winner.branch, winner.revision), already_deleted=resumed)
             except SessionError as exc:
                 if exc.code == "stale_revision":
-                    raise stale(["loser"]) from None
+                    # The atomic delete refused: say which branch is no longer at the revision seen.
+                    now = [name for name, c in (("winner", winner), ("loser", loser))
+                           if branch_tip(spec.root, c.branch) != c.revision]
+                    raise stale(now or ["loser"]) from None
+                if exc.code == "decision_record_failed":
+                    raise refuse(500, exc.code, exc.detail) from None
                 raise refuse(409, "candidate_unavailable", "Both candidates must have kept task branches") from None
             return Decided(winner=winner, loser=Loser(execution_id=loser_id, session_id=loser.session_id,
                                                        branch=loser.branch, revision=loser.revision,

@@ -14,6 +14,7 @@ def test_comparison_requires_matching_project_contract_and_distinct_provider():
 
 
 # ---------------------------------------------------------------- pick and discard (contract section 11)
+import threading  # noqa: E402
 import uuid  # noqa: E402
 from pathlib import Path  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
@@ -174,6 +175,8 @@ def test_compare_and_swap_failure_between_check_and_delete_is_stale(pair, monkey
     assert r.status_code == 409 and r.json()["detail"]["code"] == "stale_revision"
     assert r.json()["detail"]["changed"] == ["loser"]
     assert state(p, p.codex) == ("proposed", p.codex.revision, 0) and Path(p.codex.ref.path).exists()
+    assert state(p, p.mock) == ("proposed", p.mock.revision, 0) and Path(p.mock.ref.path).exists()
+    assert tip(p.rig.root, p.mock.branch) == p.mock.revision
     assert warnings(p, p.codex) == []
 
 
@@ -242,3 +245,99 @@ def test_migration_creates_and_removes_the_decisions_table(empty_engine):
     command.downgrade(config, "o610")
     assert "candidate_decisions" not in inspect(empty_engine).get_table_names()
     command.downgrade(config, "base")
+
+
+def test_branch_moved_without_new_evidence_is_stale_not_unvalidated(pair):
+    p = pair
+    commit_in(p.mock.ref.path, "unvalidated.txt")  # no validation run at the new tip
+    r = post(p, p.mock, p.codex)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "stale_revision"
+    assert r.json()["detail"]["changed"] == ["winner"]
+    assert state(p, p.codex) == ("proposed", p.codex.revision, 0)
+
+
+def test_winner_cannot_be_discarded_while_a_decision_holds_the_lock(pair, monkeypatch):
+    p = pair
+    seen = {}
+    real = p.manager.local.delete_branch
+
+    def delete(ref, expected, verify=None):
+        # Another request tries to discard the winner right now: it must wait for the decision.
+        thread = threading.Thread(target=lambda: p.manager.discard_branch(p.mock.sid, p.pid))
+        thread.start()
+        thread.join(0.5)
+        seen["blocked"], seen["thread"] = thread.is_alive(), thread
+        seen["winner_branch"] = tip(p.rig.root, p.mock.branch)
+        return real(ref, expected, verify)
+    monkeypatch.setattr(p.manager.local, "delete_branch", delete)
+    r = post(p, p.mock, p.codex)
+    seen["thread"].join(20)
+    assert r.status_code == 200 and seen["blocked"] and seen["winner_branch"] == p.mock.revision
+    assert state(p, p.mock)[0] == "discarded"  # only after the decision returned
+
+
+@pytest.mark.parametrize("how", ["moved", "deleted"])
+def test_winner_changed_between_check_and_delete_is_stale_and_changes_nothing(pair, monkeypatch, how):
+    p = pair
+    real = p.manager.local.delete_branch
+
+    def delete(ref, expected, verify=None):
+        if how == "moved":
+            commit_in(p.mock.ref.path, "sneaky.txt")
+        else:
+            git(["update-ref", "-d", f"refs/heads/{p.mock.branch}"], cwd=p.rig.root)
+        return real(ref, expected, verify)
+    monkeypatch.setattr(p.manager.local, "delete_branch", delete)
+    r = post(p, p.mock, p.codex)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "stale_revision"
+    assert r.json()["detail"]["changed"] == ["winner"]
+    assert state(p, p.codex) == ("proposed", p.codex.revision, 0) and Path(p.codex.ref.path).exists()
+    assert warnings(p, p.codex) == []
+
+
+def test_failed_decision_write_is_reported_and_an_identical_repeat_completes_it(pair, monkeypatch):
+    p = pair
+    cleanup = []
+    real_discard, real_utc = p.manager.local.discard, candidates.utc
+    monkeypatch.setattr(p.manager.local, "discard", lambda ref: (cleanup.append(ref.session_id), real_discard(ref))[1])
+    calls = []
+
+    def utc_once(moment):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("database went away")
+        return real_utc(moment)
+    monkeypatch.setattr(candidates, "utc", utc_once)
+    r = post(p, p.mock, p.codex)
+    detail = r.json()["detail"]
+    assert r.status_code == 500 and detail["code"] == "decision_record_failed" and p.codex.revision in detail["detail"]
+    # Described state: branch gone, nothing recorded (one transaction), worktree cleaned up anyway.
+    assert state(p, p.codex) == ("proposed", "", 0) and not Path(p.codex.ref.path).exists()
+    assert cleanup == [p.codex.sid]
+    url = f"/api/projects/{p.pid}/tasks/{p.mock.execution}/candidate-comparison"
+    stuck = p.client.get(url, params=dict(other_execution_id=p.codex.execution))
+    assert stuck.status_code == 409 and stuck.json()["detail"]["code"] == "decision_incomplete"
+    again = post(p, p.mock, p.codex)
+    assert again.status_code == 200, again.text
+    assert again.json()["loser"]["revision"] == p.codex.revision and again.json()["winner"]["revision"] == p.mock.revision
+    assert state(p, p.codex) == ("discarded", "", 1) and state(p, p.mock) == ("proposed", p.mock.revision, 1)
+    assert post(p, p.mock, p.codex).json() == again.json()
+    assert p.client.get(url, params=dict(other_execution_id=p.codex.execution)).json()["decision"]
+
+
+def test_repeat_must_match_both_expected_revisions(pair):
+    p = pair
+    assert post(p, p.mock, p.codex).status_code == 200
+    for over in (dict(expected_winner_revision="a" * 40), dict(expected_loser_revision="b" * 40)):
+        r = post(p, p.mock, p.codex, **over)
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "already_decided"
+
+
+def test_identical_repeat_after_the_winner_was_merged_returns_the_stored_result(pair):
+    p = pair
+    first = post(p, p.mock, p.codex)
+    assert first.status_code == 200
+    git(["update-ref", "-d", f"refs/heads/{p.mock.branch}"], cwd=p.rig.root)  # as a merge's cleanup does
+    p.manager._update(p.mock.sid, outcome="merged")
+    again = post(p, p.mock, p.codex)
+    assert again.status_code == 200 and again.json() == first.json()
