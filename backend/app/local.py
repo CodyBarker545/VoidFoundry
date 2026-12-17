@@ -70,6 +70,18 @@ def worktree_path(project_id: str, session_id: str) -> Path:
     return WORKTREES / project_id / session_id
 
 
+def _plain(path: Path) -> Path:
+    """`path` without the Windows long-path prefix (`\\\\?\\D:\\x` -> `D:\\x`, `\\\\?\\UNC\\h\\s` -> `\\\\h\\s`)."""
+    text = str(path)
+    if text.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + text[8:])
+    return Path(text[4:]) if text.startswith("\\\\?\\") else path
+
+
+def _contained(path: Path, root: Path) -> bool:
+    return _plain(path).is_relative_to(_plain(root))
+
+
 def same_path(a: str, b: str) -> bool:
     norm = lambda p: str(p).replace("\\", "/").rstrip("/").lower()  # noqa: E731
     return norm(a) == norm(b)
@@ -193,9 +205,16 @@ class LocalWorker:
         if not REV.fullmatch(base):
             raise ValueError("invalid base revision")
         root = Path(project_root).resolve()
-        path, branch = worktree_path(project_id, session_id), branch_name(session_id)
-        if path.resolve().is_relative_to(root) or not path.resolve().is_relative_to(WORKTREES.resolve()):
+        worktree_path(project_id, session_id)  # validates both ids as UUIDs: no separators or `..`
+        branch = branch_name(session_id)
+        # Resolve only what exists: resolving the not-yet-created worktree can come back with a
+        # `\\?\` prefix on Windows and then fails the containment test at random.
+        WORKTREES.mkdir(parents=True, exist_ok=True)
+        path = WORKTREES.resolve() / project_id / session_id
+        if _contained(path, root):
             raise PermissionError("worktree inside project")
+        if not _contained(path, WORKTREES.resolve()):
+            raise PermissionError("worktree outside the worktrees folder")
         with self.lock:
             self.roots[project_id] = root
             path.parent.mkdir(parents=True, exist_ok=True)

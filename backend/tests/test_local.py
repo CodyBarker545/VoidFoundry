@@ -837,3 +837,39 @@ def test_branches_route_lists_merge_targets_and_merges_into_one(lo, monkeypatch)
         assert r.status_code == 200 and r.json()["merged"], r.text
         assert git(["show", "release:src/a.py"], cwd=lo.repo) == "A = 1\n"
         assert "src/a.py" not in git(["ls-tree", "-r", "--name-only", "main"], cwd=lo.repo)  # main untouched
+
+
+def _prefix_missing_paths(monkeypatch):
+    """Resolve a path that does not exist yet with the Windows long-path prefix, as Python 3.13 does at random."""
+    real = Path.resolve
+
+    def resolve(self, strict=False):
+        out = real(self, strict=strict)
+        return out if out.exists() else Path("\\\\?\\" + str(out))
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the long-path prefix is a Windows form")
+def test_create_workspace_survives_long_path_prefix_on_unborn_worktree(lo, monkeypatch):
+    lm.WORKTREES.mkdir(parents=True, exist_ok=True)  # as on a machine that has run sessions before
+    _prefix_missing_paths(monkeypatch)
+    sid = str(uuid.uuid4())
+    ref = lo.local.create_workspace(lo.repo, lo.pid, sid, head(lo.repo))
+    assert Path(ref.path) == lm.WORKTREES / lo.pid / sid
+    assert Path(ref.path).is_dir()
+    lo.local.discard(ref)
+
+
+def test_worktrees_inside_the_project_are_refused(lo, monkeypatch):
+    monkeypatch.setattr(lm, "WORKTREES", lo.repo / "worktrees")
+    with pytest.raises(PermissionError, match="worktree inside project"):
+        lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+
+
+def test_containment_helper_strips_long_path_prefix_and_refuses_outside(tmp_path):
+    # Outside the worktrees folder is unreachable through create_workspace (ids are validated UUIDs
+    # joined onto the resolved folder), so the helper that backs the check is tested directly.
+    root = Path("D:/w/worktrees")
+    assert lm._contained(Path("\\\\?\\D:\\w\\worktrees\\p\\s"), root)
+    assert lm._contained(Path("\\\\?\\UNC\\srv\\share\\a"), Path("\\\\srv\\share"))
+    assert not lm._contained(Path("D:/w/other/p/s"), root)

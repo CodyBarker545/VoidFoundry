@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 - T-FLAKE-3 worktree containment check no longer fails at random on Windows
+
+`LocalWorker.create_workspace` resolved the not-yet-existing worktree path, which on Python 3.13 / Windows intermittently came back with the `\\?\` long-path prefix and failed the "under the worktrees folder" test, reported as "worktree inside project". It now creates and resolves only the worktrees folder, builds the candidate as `resolved_worktrees / project_id / session_id` (ids are validated UUIDs), and compares through `_contained`, which strips `\\?\` and `\\?\UNC\`. Both refusals stay, with distinct messages: "worktree inside project" and "worktree outside the worktrees folder" (not reachable through `create_workspace` now; tested on the helper). Tests: a deterministic long-path-prefix test (failed on the old code), the inside-project refusal, and the helper. No security check was loosened; no retries or sleeps.
+
 ## December 16, 2026 - T-BE-3 execution policy hash upgrade
 
 For projects with validation configured, policy hash version 2 binds the effective review policy, including the Sprint 1 defaults and T-BE-2 changes. The upgrade intentionally invalidates existing plan and task approvals and bound task contracts. The readiness settings hash also changes, so existing activation records show hashes from the older settings. Re-approve the plan and tasks under the current policy. If the UI calls for a new activation record, record it when the UI offers the next eligible level.
