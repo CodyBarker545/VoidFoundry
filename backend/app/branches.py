@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from .telemetry import normalize
 from . import audit, database as db
 from .chat import guard
-from .execution import OPERATOR
+from .execution import OPERATOR, resolve_rows
 from .gitsafe import GitError, git
 from .local import NotRestored
 from .planning import Strict
@@ -302,7 +302,14 @@ def router(engine):
                              .order_by(db.TaskExecution.attempt)).all()
             kept = s.scalars(select(db.TaskExecution).where(db.TaskExecution.project_id == project_id,
                              db.TaskExecution.id.in_(retained.values()))).all() if retained else []
-            latest = {r.task_key: r for r in (*kept, *rows)}
+            # Best of two: the attempt that stands for a task (decided winner or survivor), and
+            # nothing integrates while a task still awaits the operator's pick between two candidates.
+            standing, awaiting = resolve_rows(s, rows)
+            pending = sorted(key for key in awaiting if key in selected)
+            if pending:
+                raise HTTPException(409, dict(code="decision_pending", detail=(
+                    "Decide between the two candidates before integrating: " + ", ".join(pending)), tasks=pending))
+            latest = {**{r.task_key: r for r in kept}, **standing}
             sids = []
             for key in TopologicalSorter(deps).static_order():
                 ex = latest.get(key)
