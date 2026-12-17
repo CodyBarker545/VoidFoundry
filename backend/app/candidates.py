@@ -7,7 +7,7 @@ from pydantic import Field
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from . import database as db
+from . import audit, database as db
 from .chat import guard
 from .execution import OPERATOR
 from .gitsafe import GitError
@@ -259,6 +259,11 @@ def router(engine):
                                            loser_revision=loser.revision, decided_by=OPERATOR)
                 writer.add(row)
                 writer.flush()
+                audit.record(writer, action="candidate.decide", actor=OPERATOR, project_id=project_id,
+                             subject_type="candidate_decision", subject_id=row.id,
+                             data=dict(winner_execution_id=winner_id, loser_execution_id=loser_id,
+                                       winner_revision=winner.revision, loser_revision=loser.revision,
+                                       outcome="discarded"))
                 written["at"] = utc(row.created_at)
 
             try:

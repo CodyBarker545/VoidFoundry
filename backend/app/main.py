@@ -110,6 +110,7 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
     api = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     api.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
     api.include_router(chat.router(engine))
+    api.include_router(__import__("backend.app.audit", fromlist=("router",)).router(engine))
     api.include_router(intelligence.router(engine))
     api.include_router(tasks.router(engine))
     api.include_router(branches.router(engine))

@@ -7,7 +7,7 @@ from pydantic import StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import database as db, validation
+from . import audit, database as db, validation
 from .chat import guard
 from .execution import OPERATOR
 from .gitsafe import GitError, head
@@ -180,6 +180,10 @@ def router(engine):
                 result = result.model_copy(update=dict(accepted_by=OPERATOR, accepted_at=db.now().replace(tzinfo=UTC),
                                                          accepted_note=body.note))
                 run.regression = result.model_dump(mode="json")
+                audit.record(session, action="regression.accept", actor=OPERATOR, project_id=project_id,
+                             subject_type="validation_run", subject_id=run.id,
+                             data=dict(baseline_id=result.baseline_id, revision=run.revision,
+                                       note_length=len(body.note)))
             return result
 
     return api
