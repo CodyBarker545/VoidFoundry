@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import threading
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -210,3 +211,58 @@ def test_running_execution_workspace_is_active(rig, world):
                                        workspace=str(own / name)))
         found = {i.path_label.rsplit("/", 1)[1]: i.state for i in resources.collect(rig.engine, own).items}
     assert found == {"running": "active", "finished": "orphaned"}
+
+
+def test_unreadable_entries_mark_truncated_without_error_text(rig, world, monkeypatch):
+    worktrees, _ = world
+    pid, sid = str(uuid4()), str(uuid4())
+    write(worktrees / pid / sid / "ok.txt", 1)
+    write(worktrees / pid / sid / "locked" / "x.txt", 1)
+    real = os.scandir
+
+    def scandir(path):
+        if str(path).endswith("locked"):
+            raise PermissionError(13, "denied secret-detail")
+        return real(path)
+    monkeypatch.setattr(resources.os, "scandir", scandir)
+    found = resources.collect(rig.engine, None)
+    assert found.truncated is True
+    assert "secret-detail" not in found.model_dump_json()
+    monkeypatch.setattr(resources.os, "scandir", real)
+    assert resources.collect(rig.engine, None).truncated is False
+
+
+def test_unreadable_top_folder_marks_truncated(rig, world, monkeypatch):
+    worktrees, _ = world
+    write(worktrees / str(uuid4()) / str(uuid4()) / "f", 1)
+    real = os.scandir
+    monkeypatch.setattr(resources.os, "scandir",
+                        lambda p: (_ for _ in ()).throw(OSError("x")) if Path(p) == worktrees else real(p))
+    assert resources.collect(rig.engine, None).truncated is True
+
+
+def test_empty_workspace_hash_folders_are_ignored(rig, world):
+    _, spaces = world
+    (spaces / "emptyhash").mkdir()
+    assert resources.collect(rig.engine, None).items == []
+
+
+def test_link_falls_back_to_reparse_attribute(monkeypatch):
+    class Stat:
+        st_file_attributes = resources.stat.FILE_ATTRIBUTE_REPARSE_POINT if hasattr(
+            resources.stat, "FILE_ATTRIBUTE_REPARSE_POINT") else 0x400
+
+    class Entry:  # no is_junction attribute
+        def __init__(self, attrs):
+            self.attrs = attrs
+
+        def is_symlink(self):
+            return False
+
+        def stat(self, follow_symlinks=True):
+            assert follow_symlinks is False
+            return type("S", (), dict(st_file_attributes=self.attrs))()
+
+    monkeypatch.setattr(resources.stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400, raising=False)
+    assert resources._link(Entry(0x400)) is True
+    assert resources._link(Entry(0x10)) is False

@@ -109,7 +109,7 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
       <h3>Resources</h3>
       <button type="button" onClick={() => void resources.refetch()} disabled={resources.isFetching}>Refresh</button>
       {resources.isError ? <p role="alert">Resource information unavailable.</p>
-        : !resources.data ? <p role="status">Loading resources…</p>
+        : !resources.data ? <p role="status">Loading resourcesâ€¦</p>
         : <ResourcesView data={resources.data} />}
     </section>
   </div>;

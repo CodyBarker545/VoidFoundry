@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -84,15 +85,21 @@ def _link(entry: os.DirEntry) -> bool:
     """A symlink or (Windows) junction: counted as one file, never entered."""
     if entry.is_symlink():
         return True
-    is_junction = getattr(entry, "is_junction", None)
-    return bool(is_junction and is_junction())
+    is_junction = getattr(entry, "is_junction", None)  # Python 3.12+
+    if is_junction is not None:
+        return bool(is_junction())
+    # Older Pythons: a Windows junction is a reparse point.
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse and getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & reparse)
 
 
 def measure(path: Path, deadline: float) -> tuple[int, int, bool]:
-    """(bytes, files, complete) of a directory tree, bounded by file count and time."""
+    """(bytes, files, complete) of a directory tree, bounded by file count and time. Entries that
+    cannot be read (denied, vanished, too long) make the result incomplete; no error text is kept."""
     started = time.monotonic()
     limit = min(deadline, started + ITEM_SECONDS)
     size = files = 0
+    complete = True
     stack = [str(path)]
     while stack:
         try:
@@ -109,33 +116,35 @@ def measure(path: Path, deadline: float) -> tuple[int, int, bool]:
                             files += 1
                             size += entry.stat(follow_symlinks=False).st_size
                     except OSError:
-                        continue
+                        complete = False
         except OSError:
-            continue
-    return size, files, True
+            complete = False
+    return size, files, complete
 
 
-def _children(path: Path) -> list[Path]:
+def _children(path: Path, unreadable: list[bool]) -> list[Path]:
+    """Real subdirectories (links excluded). A failure is recorded in `unreadable`."""
     try:
-        return sorted((Path(e.path) for e in os.scandir(path) if not _link(e) and e.is_dir(follow_symlinks=False)),
-                      key=lambda p: p.name)
+        with os.scandir(path) as it:
+            return sorted((Path(e.path) for e in it if not _link(e) and e.is_dir(follow_symlinks=False)),
+                          key=lambda p: p.name)
     except OSError:
+        unreadable.append(True)
         return []
 
 
-def _candidates(worktrees: Path, workspaces: Path, own: Path | None):
-    """(root, directory, kind, project_id, owned) for each top-level item."""
-    for top in _children(worktrees):
+def _candidates(worktrees: Path, workspaces: Path, own: Path | None, unreadable: list[bool]):
+    """(root, directory, kind, project_id, owned) for each top-level item. Empty hash folders under
+    the workspace root are ignored."""
+    for top in _children(worktrees, unreadable):
         if top.name.startswith("_") or not UUID.fullmatch(top.name):
             yield worktrees, top, "other", None, False
             continue
-        for child in _children(top):
+        for child in _children(top, unreadable):
             yield worktrees, child, "worktree", top.name, True
-    for top in _children(workspaces):
-        for child in _children(top):
+    for top in _children(workspaces, unreadable):
+        for child in _children(top, unreadable):
             yield workspaces, child, "workspace", None, own is not None and top == own
-        if not _children(top):
-            yield workspaces, top, "other", None, False
 
 
 def collect(engine, own_root: Path | None, now: float | None = None) -> Workspaces:
@@ -147,8 +156,9 @@ def collect(engine, own_root: Path | None, now: float | None = None) -> Workspac
         runs = {os.path.normcase(r.workspace): r.state for r in s.scalars(select(db.TaskExecution))
                 if r.workspace}
     items: list[Item] = []
+    unreadable: list[bool] = []
     truncated = False
-    for root, directory, kind, project_id, owned in _candidates(worktrees, workspaces, own_root):
+    for root, directory, kind, project_id, owned in _candidates(worktrees, workspaces, own_root, unreadable):
         if len(items) >= MAX_ITEMS or time.monotonic() > deadline:
             truncated = True
             break
@@ -174,7 +184,7 @@ def collect(engine, own_root: Path | None, now: float | None = None) -> Workspac
                           path_label=f"{root.name}/{directory.relative_to(root).as_posix()}",
                           bytes=size, files=files, modified_at=_iso(modified), state=state))
     return Workspaces(root=f"{worktrees.name}, {workspaces.name}", total_bytes=sum(i.bytes for i in items),
-                      items=items, truncated=truncated)
+                      items=items, truncated=truncated or bool(unreadable))
 
 
 def disk_of(path: Path) -> Disk:
@@ -201,7 +211,9 @@ def processes_of(app) -> list[Process]:
             pid = getattr(getattr(item, "adapter", None), "pid", None)
             out.append(Process(kind=kind, session_id=sid, pid=pid if isinstance(pid, int) else None,
                                started_at=None, alive=True))
-        for thread in list(manager.manual_workers.values()):
+        # sessions.py adds and pops entries without a lock. `tuple(dict.items())` is one C-level call that
+        # holds the GIL, so under CPython it cannot see a half-applied change or raise "changed size".
+        for _, thread in tuple(manager.manual_workers.items()):
             out.append(Process(kind="manual_review", session_id=None, pid=None, started_at=None,
                                alive=thread.is_alive()))
     integrations = getattr(app.state, "integrations", None)
