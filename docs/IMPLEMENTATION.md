@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-12 token usage analytics endpoint and Token usage section
+
+Added `backend/app/analytics.py` and read-only `GET /api/projects/{pid}/analytics/usage?group_by=provider|model|role|task|kind|day&since&until` (guarded like the other project reads, 404 for an unknown project, 422 for a bad group or date, at most 500 rows by calls then key). Calls come from chat assistant messages, analysis jobs, task sessions (and task executions that have no session), automatic review runs and manual reviews; review sessions are not double counted. Numbers go through `telemetry.normalize`; a metric is None when no call reported it and listed in `unavailable` when any call lacked it; nothing is estimated. `Analytics.tsx` gains a "Token usage" section (group-by selector, rows, totals, "not reported", unavailable note) that loads when opened, so the existing slice and its single-request test are unchanged. Verified: `test_analytics.py` 7 passed; `analytics-usage.test.tsx` and `analytics.test.tsx` 9 passed; frontend build ok. Not verified: real provider data, large histories (rows are aggregated in Python).
+
 ## December 17, 2026 - T-FE-6 finish a half-done decision, refresh after manual review
 
 `CandidateComparison.tsx` offers an operator-clicked "Finish the decision" built from the `decision_incomplete` 409's `pending` (no auto-submit, no retry on failure; without `pending` it explains instead). `approval.tsx` `ManualReview` refreshes approval data once when polling reaches passed, findings or failed. Built by Codex; checked by the orchestrator: vitest d-gaps + sprint-validation 28 passed, full frontend 188 passed, build passed.
