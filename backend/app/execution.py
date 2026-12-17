@@ -17,6 +17,7 @@ import shutil
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass
 from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
@@ -474,6 +475,15 @@ class Failed(Exception):
         self.detail = detail
 
 
+@dataclass(frozen=True)
+class ReexecutionSelection:
+    plan_id: str
+    preview: reexecution.ReexecutionPreview
+    source_order: list[str]
+    contract_hashes: dict[str, str]
+    retained_executions: dict[str, str]
+
+
 class Executor:
     def __init__(self, engine, app, *, sessions):
         self.engine, self.app = engine, app
@@ -634,59 +644,83 @@ class Executor:
         self.wake.set()
         return run_id
 
-    def reexecute_run(self, project_id: str, source_id: str) -> str:
+    def _reexecution_selection(self, s: Session, project_id: str, source_id: str) -> ReexecutionSelection:
         spec = self.spec(project_id)
+        source = s.get(db.PlanRun, source_id)
+        if source is None or source.project_id != project_id:
+            raise LookupError(source_id)
+        if source.state not in ("failed", "completed", "cancelled"):
+            raise reexecution.ReexecutionError("run_state", "The source run must be finished")
+        plan = s.get(db.Plan, source.plan_id)
+        if plan.current_version != source.plan_version:
+            raise reexecution.ReexecutionError("stale_run", "The plan version changed")
+        if s.scalar(select(db.PlanRun.id).filter_by(plan_id=plan.id, state="active").limit(1)):
+            raise reexecution.ReexecutionError("run_active", "A run for this plan is already active")
+        body = PlanBody.model_validate(s.scalar(select(db.PlanVersion.body).filter_by(
+            plan_id=plan.id, version=source.plan_version)))
+        attempts = {row.task_key: row for row in s.scalars(select(db.TaskExecution).filter_by(run_id=source.id)
+                    .order_by(db.TaskExecution.attempt))}
+        latest = self.latest(s, plan.id, source.plan_version)
+        for key, row in attempts.items():
+            if latest[key].id != row.id:
+                raise reexecution.ReexecutionError("stale_run", "A later attempt already exists for the source run")
+        failed = {key for key, row in attempts.items()
+                  if row.state in TERMINAL_BAD or (row.output or {}).get("status") == "blocked"}
+        keys_by_execution = {row.id: key for key, row in attempts.items()}
+        paths = {keys_by_execution[patch.execution_id]: {f["path"].casefold() for f in patch.manifest["files"]}
+                 for patch in s.scalars(select(db.Patch).where(db.Patch.execution_id.in_(keys_by_execution)))}
+        dependencies = {task.key: task.dependencies for task in body.tasks}
+        source_keys = tuple(source.selection["tasks"])
+        selected = reexecution.affected(source_keys, dependencies, paths, failed, explain=True)
+        keys = [task.key for task in selected]
+        if not keys:
+            raise reexecution.ReexecutionError("nothing_to_retry", "The source run has no failed or affected tasks")
+        approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
+        base, problems = self.check_runnable(s, spec, plan, body, keys, approvals)
+        if problems or base is None or base != source.selection["base_revision"]:
+            raise reexecution.ReexecutionError("stale_run", "The original base or approval is no longer current", problems)
+        pinned = {key: attempts[key].contract_sha for key in keys if key in attempts}
+        prints = fingerprints(body)
+        for task in body.tasks:
+            if task.key in pinned:
+                current = build_contract(spec, self.app.state.profiles, plan, source.plan_version,
+                                         task, base, prints[task.key]).model_dump(mode="json")
+                if digest(current) != pinned[task.key]:
+                    old_hash = attempts[task.key].contract.get("policy_hash")
+                    if old_hash is not None and old_hash != current["policy_hash"]:
+                        raise reexecution.ReexecutionError("stale_run", CONTRACT_POLICY_CHANGED)
+                    raise reexecution.ReexecutionError("stale_run", "The original task contract is no longer current")
+        retained = {key: execution_id for key, execution_id in source.selection.get("retained_executions", {}).items()
+                    if key not in keys}
+        retained.update({key: row.id for key, row in attempts.items()
+                         if key not in keys and row.state == "completed"})
+        by_key = {task.key: task for task in selected}
+        ordered_tasks = [by_key[key] for key in dependencies if key in by_key]
+        preview = reexecution.ReexecutionPreview(
+            run_id=source_id, plan_version=source.plan_version, base_revision=base,
+            selection_hash=reexecution.selection_hash(
+                source_id, source.plan_version, base, [task.key for task in ordered_tasks], pinned),
+            tasks=ordered_tasks, retained=[key for key in dependencies if key in retained],
+        )
+        return ReexecutionSelection(plan.id, preview, keys, pinned, retained)
+
+    def preview_reexecution(self, project_id: str, source_id: str) -> reexecution.ReexecutionPreview:
         with self.dispatch_lock, Session(self.engine) as s, s.begin():
-            source = s.get(db.PlanRun, source_id)
-            if source is None or source.project_id != project_id:
-                raise LookupError(source_id)
-            if source.state not in ("failed", "completed", "cancelled"):
-                raise reexecution.ReexecutionError("run_state", "The source run must be finished")
-            plan = s.get(db.Plan, source.plan_id)
-            if plan.current_version != source.plan_version:
-                raise reexecution.ReexecutionError("stale_run", "The plan version changed")
-            if s.scalar(select(db.PlanRun.id).filter_by(plan_id=plan.id, state="active").limit(1)):
-                raise reexecution.ReexecutionError("run_active", "A run for this plan is already active")
-            body = PlanBody.model_validate(s.scalar(select(db.PlanVersion.body).filter_by(
-                plan_id=plan.id, version=source.plan_version)))
-            attempts = {row.task_key: row for row in s.scalars(select(db.TaskExecution).filter_by(run_id=source.id)
-                        .order_by(db.TaskExecution.attempt))}
-            latest = self.latest(s, plan.id, source.plan_version)
-            for key, row in attempts.items():
-                if latest[key].id != row.id:
-                    raise reexecution.ReexecutionError("stale_run", "A later attempt already exists for the source run")
-            failed = {key for key, row in attempts.items()
-                      if row.state in TERMINAL_BAD or (row.output or {}).get("status") == "blocked"}
-            keys_by_execution = {row.id: key for key, row in attempts.items()}
-            paths = {keys_by_execution[patch.execution_id]: {f["path"].casefold() for f in patch.manifest["files"]}
-                     for patch in s.scalars(select(db.Patch).where(db.Patch.execution_id.in_(keys_by_execution)))}
-            keys = reexecution.affected(tuple(source.selection["tasks"]),
-                                        {t.key: t.dependencies for t in body.tasks}, paths, failed)
-            if not keys:
-                raise reexecution.ReexecutionError("nothing_to_retry", "The source run has no failed or affected tasks")
-            approvals = s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
-            base, problems = self.check_runnable(s, spec, plan, body, keys, approvals)
-            if problems or base != source.selection["base_revision"]:
-                raise reexecution.ReexecutionError("stale_run", "The original base or approval is no longer current", problems)
-            pinned = {key: attempts[key].contract_sha for key in keys if key in attempts}
-            prints = fingerprints(body)
-            for task in body.tasks:
-                if task.key in pinned:
-                    current = build_contract(spec, self.app.state.profiles, plan, source.plan_version,
-                                             task, base, prints[task.key]).model_dump(mode="json")
-                    if digest(current) != pinned[task.key]:
-                        old_hash = attempts[task.key].contract.get("policy_hash")
-                        if old_hash is not None and old_hash != current["policy_hash"]:
-                            raise reexecution.ReexecutionError("stale_run", CONTRACT_POLICY_CHANGED)
-                        raise reexecution.ReexecutionError("stale_run", "The original task contract is no longer current")
-            retained = {key: execution_id for key, execution_id in source.selection.get("retained_executions", {}).items()
-                        if key not in keys}
-            retained.update({key: row.id for key, row in attempts.items()
-                             if key not in keys and row.state == "completed"})
-            run = db.PlanRun(project_id=project_id, plan_id=plan.id, plan_version=source.plan_version,
+            return self._reexecution_selection(s, project_id, source_id).preview
+
+    def reexecute_run(self, project_id: str, source_id: str, selection_hash: str | None = None) -> str:
+        with self.dispatch_lock, Session(self.engine) as s, s.begin():
+            selection = self._reexecution_selection(s, project_id, source_id)
+            preview = selection.preview
+            if selection_hash is not None and selection_hash != preview.selection_hash:
+                raise reexecution.ReexecutionError("selection_stale", "The re-execution selection changed")
+            # A confirmed run uses the task order the operator saw in the preview.
+            keys = selection.source_order if selection_hash is None else [task.key for task in preview.tasks]
+            run = db.PlanRun(project_id=project_id, plan_id=selection.plan_id, plan_version=preview.plan_version,
                              state="active", requested_by=OPERATOR,
-                             selection=dict(tasks=keys, base_revision=base, source_run_id=source_id,
-                                            contract_hashes=pinned, retained_executions=retained))
+                             selection=dict(tasks=keys, base_revision=preview.base_revision, source_run_id=source_id,
+                                            contract_hashes=selection.contract_hashes,
+                                            retained_executions=selection.retained_executions))
             s.add(run)
             s.flush()
             run_id = run.id
