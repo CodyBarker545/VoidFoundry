@@ -80,13 +80,29 @@ def test_acceptance_only_unblocks_matching_current_measurement(rig):
         url = f"/api/projects/{pid}/validation-runs/{record_id}/accept-regressions"
         with Session(rig.engine) as session:
             assert baselines.acceptance_required(session, pid, sid, revision, profile)
-        assert client.post(url, headers={"Origin": "https://example.test"}).status_code == 403
-        accepted = client.post(url)
+        note = {"note": "  Slower on purpose: new fixtures.  "}
+        assert client.post(url, json=note, headers={"Origin": "https://example.test"}).status_code == 403
+        assert client.post(url).status_code == 422
+        for bad in ({"note": ""}, {"note": "  \n "}, {"note": "x" * 501}, {"note": "password = hunter2hunter2"},
+                    {"note": "ok", "extra": 1}, {}):
+            assert client.post(url, json=bad).status_code == 422, bad
+        with Session(rig.engine) as session:
+            assert session.get(db.ValidationRun, record_id).regression["accepted_by"] is None
+        accepted = client.post(url, json=note)
         assert accepted.status_code == 200 and accepted.json()["accepted_by"] == "local-operator"
-        assert client.post(url).json() == accepted.json()
+        assert accepted.json()["accepted_note"] == "Slower on purpose: new fixtures."
+        again = client.post(url, json={"note": "A different note"})
+        assert again.status_code == 200 and again.json() == accepted.json()
         with Session(rig.engine) as session, session.begin():
             assert not baselines.acceptance_required(session, pid, sid, revision, profile)
             assert baselines.acceptance_required(session, pid, sid, "b" * 40, profile)
             session.add(db.ValidationBaseline(project_id=pid, revision=revision, profile=profile, checks=[]))
         with Session(rig.engine) as session:
             assert baselines.acceptance_required(session, pid, sid, revision, profile)
+
+
+def test_regression_stored_before_the_note_existed_loads_with_null_note():
+    old = {"baseline_id": "b", "findings": [], "accepted_by": "local-operator",
+           "accepted_at": "2026-01-01T00:00:00Z"}
+    assert baselines.Regression.model_validate(old).accepted_note is None
+    assert baselines.Regression.model_validate({"baseline_id": "b", "findings": []}).accepted_note is None
