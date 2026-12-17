@@ -665,7 +665,13 @@ class SessionManager:
                 args=(review_id, spec, contract, policy, ref.branch, revision, row.base_revision,
                       row.provider, row.model, sid))
             self.manual_workers[review_id] = worker
-            worker.start()
+            try:
+                worker.start()
+            except Exception:
+                log.exception("manual review %s could not be started", review_id)
+                self.manual_workers.pop(review_id, None)
+                self._finish_manual_review(review_id, dict(state="failed", reason="the review could not be started"))
+                raise SessionError("review_start_failed", "the review could not be started") from None
         return dict(review_id=review_id, session_id=sid, revision=revision, validation_attempt=attempt,
                     trigger="manual", state="running")
 
@@ -681,7 +687,7 @@ class SessionManager:
                           review_session_id=outcome.session_id, seconds=outcome.seconds,
                           findings=[f.model_dump(mode="json") for f in outcome.findings],
                           usage=review.usage_of(self, outcome))
-        except BaseException:
+        except Exception:
             log.exception("manual review %s stopped unexpectedly", review_id)
             values = dict(state="failed", reason="the review stopped unexpectedly")
         try:
@@ -778,11 +784,21 @@ class SessionManager:
             raise error from None
         if review.needs_cross_provider(policy, files, lines):
             with Session(self.engine) as s:
-                outcome = s.scalar(select(db.ReviewRun).filter_by(session_id=sid, revision=binding["revision"])
-                                   .order_by(db.ReviewRun.created_at.desc()).limit(1))
-                if outcome is None or outcome.status == "failed" or outcome.same_provider:
+                # The most recent completed review of this exact revision decides, automatic or
+                # manual ("running" never counts). It must have passed or found only non-blocking
+                # issues, run on another provider than the implementer, and have no blocking finding.
+                done = [(r.created_at, r.status, r.same_provider,
+                         bool(s.scalar(select(db.ReviewFinding.id).filter_by(review_id=r.id, severity="blocking").limit(1))))
+                        for r in s.scalars(select(db.ReviewRun).filter_by(session_id=sid, revision=binding["revision"]))]
+                done += [(m.finished_at or m.created_at, m.state, bool(m.same_provider),
+                          any(f.get("severity") == "blocking" for f in m.findings or ()))
+                         for m in s.scalars(select(db.ManualReview).where(
+                             db.ManualReview.session_id == sid, db.ManualReview.revision == binding["revision"],
+                             db.ManualReview.state.in_(("passed", "findings", "failed"))))]
+                if not done:
                     raise error
-                if s.scalar(select(db.ReviewFinding.id).filter_by(review_id=outcome.id, severity="blocking").limit(1)):
+                _, status, same_provider, blocking = max(done, key=lambda item: item[0])
+                if status == "failed" or same_provider or blocking:
                     raise error
 
     def _require_validation_evidence(self, sid, spec, binding):

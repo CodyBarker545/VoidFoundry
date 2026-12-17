@@ -213,3 +213,100 @@ def test_migration_creates_and_removes_the_manual_reviews_table(empty_engine):
     command.downgrade(config, "p620")
     assert "manual_reviews" not in inspect(empty_engine).get_table_names()
     command.downgrade(config, "base")
+
+
+# ---------------------------------------------------------------- merge gate (most recent completed review decides)
+
+CROSS = projects.ReviewPolicy(require_cross_provider=("src/**",))
+
+
+def gated(rig, reviews):
+    r = kept(rig, reviews, review=CROSS)
+    r["view"] = lambda: r["client"].get(f"{r['base']}/review").json()
+    return r
+
+
+def approve_it(r):
+    return r["client"].post(f"{r['base']}/approval", json=dict(patch_sha256=r["view"]()["approval"]["patch_sha256"]))
+
+
+def add_manual(rig, r, state, *, same_provider=False, severity=None, revision=None, later=True):
+    from datetime import UTC, datetime, timedelta
+    moment = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1 if later else -1)
+    with Session(rig.engine) as s, s.begin():
+        s.add(db.ManualReview(
+            project_id=r["pid"], session_id=r["sid"], revision=revision or r["tip"], state=state, provider="codex",
+            same_provider=same_provider, created_at=moment, finished_at=None if state == "running" else moment,
+            findings=[dict(severity=severity, path="src/calc.py", line=1, evidence="x", rule="VF-CORRECTNESS")] if severity else []))
+
+
+def refused(response):
+    assert response.status_code == 409 and response.json()["detail"]["code"] == "cross_provider_review_required", response.text
+
+
+def test_a_passing_manual_cross_provider_review_replaces_a_failed_automatic_one(review_rig, passing_checks):
+    r = gated(review_rig, [[{"fail": "provider"}], [reply()]])
+    assert r["out"]["status"] == "blocked"
+    refused(approve_it(r))
+    assert finish(r, post(r).json()["review_id"])["state"] == "passed"
+    assert approve_it(r).status_code == 200
+    merged = r["client"].post(f"{r['base']}/merge", json=dict(confirm=True))
+    assert merged.status_code == 200, merged.text
+
+
+def test_a_manual_review_on_the_implementers_provider_does_not_satisfy_the_gate(review_rig, passing_checks):
+    r = gated(review_rig, [[{"fail": "provider"}]])
+    add_manual(review_rig, r, "passed", same_provider=True)
+    refused(approve_it(r))
+
+
+def test_a_manual_review_with_blocking_findings_does_not_satisfy_the_gate(review_rig, passing_checks):
+    r = gated(review_rig, [[{"fail": "provider"}]])
+    add_manual(review_rig, r, "findings", severity="blocking")
+    refused(approve_it(r))
+    add_manual(review_rig, r, "findings", severity="nit")  # the most recent one decides
+    assert approve_it(r).status_code == 200
+
+
+def test_a_later_failed_manual_review_overrides_a_passing_automatic_one(review_rig, passing_checks):
+    r = gated(review_rig, [[reply()]])
+    add_manual(review_rig, r, "failed")
+    refused(approve_it(r))
+
+
+def test_a_running_manual_review_is_ignored_by_the_gate(review_rig, passing_checks):
+    r = gated(review_rig, [[reply()]])
+    add_manual(review_rig, r, "running")
+    assert approve_it(r).status_code == 200
+
+
+def test_a_manual_review_of_another_revision_does_not_count(review_rig, passing_checks):
+    r = gated(review_rig, [[{"fail": "provider"}]])
+    add_manual(review_rig, r, "passed", revision="0" * 40)
+    refused(approve_it(r))
+
+
+def test_a_worker_that_cannot_start_leaves_the_review_failed_not_running(review_rig, passing_checks, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.app import sessions
+
+    r = kept(review_rig, [[reply()]])
+
+    class Refuses:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("no threads")
+
+    monkeypatch.setattr(sessions, "threading", SimpleNamespace(
+        Thread=Refuses, Event=threading.Event, Lock=threading.Lock, RLock=threading.RLock))
+    refused_start = post(r)
+    monkeypatch.undo()
+    assert refused_start.status_code == 409 and refused_start.json()["detail"]["code"] == "review_start_failed"
+    [row] = rows(review_rig.engine, db.ManualReview)
+    assert (row.state, row.reason) == ("failed", "the review could not be started") and row.finished_at
+    retry = post(r)  # not stuck on review_active
+    assert retry.status_code == 202
+    assert finish(r, retry.json()["review_id"])["state"] == "passed"
