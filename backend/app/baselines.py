@@ -1,8 +1,9 @@
 """Measure an operator-selected baseline on the current target using the configured checks."""
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import StringConstraints, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -12,6 +13,7 @@ from .execution import OPERATOR
 from .gitsafe import GitError, head
 from .planning import Strict
 from .projects import ProjectSpec
+from .secretscan import find_secret
 
 
 class Measurement(Strict):
@@ -33,6 +35,18 @@ class Regression(Strict):
     findings: list[Finding]
     accepted_by: Literal["local-operator"] | None = None
     accepted_at: datetime | None = None
+    accepted_note: str | None = None
+
+
+class AcceptRegressions(Strict):
+    note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+    @field_validator("note")
+    @classmethod
+    def no_credential(cls, value: str) -> str:
+        if find_secret(value):
+            raise ValueError("note contains a credential value")
+        return value
 
 
 class Baseline(Strict):
@@ -134,7 +148,7 @@ def router(engine):
             raise conflict("baseline_unavailable", "The target could not be measured") from None
 
     @api.post("/validation-runs/{validation_id}/accept-regressions")
-    def accept(request: Request, project_id: str, validation_id: str,
+    def accept(request: Request, project_id: str, validation_id: str, body: AcceptRegressions,
                spec: ProjectSpec = Depends(project)) -> Regression:
         with request.app.state.sessions.merge_lock, Session(engine) as session, session.begin():
             run = session.scalar(select(db.ValidationRun).join(db.TaskExecution).where(
@@ -145,7 +159,8 @@ def router(engine):
                 raise conflict("no_regressions", "This task validation has no regressions to accept")
             result = Regression.model_validate(run.regression)
             if result.accepted_at is None:
-                result = result.model_copy(update=dict(accepted_by=OPERATOR, accepted_at=db.now().replace(tzinfo=UTC)))
+                result = result.model_copy(update=dict(accepted_by=OPERATOR, accepted_at=db.now().replace(tzinfo=UTC),
+                                                         accepted_note=body.note))
                 run.regression = result.model_dump(mode="json")
             return result
 
