@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 16, 2026 - T-FLAKE-3 worktree containment check no longer fails at random on Windows
+
+`LocalWorker.create_workspace` resolved the not-yet-existing worktree path, which on Python 3.13 / Windows intermittently came back with the `\\?\` long-path prefix and failed the "under the worktrees folder" test, reported as "worktree inside project". It now creates and resolves only the worktrees folder, builds the candidate as `resolved_worktrees / project_id / session_id` (ids are validated UUIDs), and compares through `_contained`, which strips `\\?\` and `\\?\UNC\`. Both refusals stay, with distinct messages: "worktree inside project" and "worktree outside the worktrees folder" (not reachable through `create_workspace` now; tested on the helper). Tests: a deterministic long-path-prefix test (failed on the old code), the inside-project refusal, and the helper. No security check was loosened; no retries or sleeps.
+
 ## December 16, 2026 - T-BE-1 activation: only the next level, once per project
 
 `POST /activation` now accepts exactly the highest recorded level plus one (1 when none); anything else is 409 `not_next_level` naming the expected level. The not-ready and blocked-item refusals are unchanged. `previous_level` is removed (no frontend or other test used it; the one test was updated). Alembic `o610_activation_unique` replaces the plain index with a unique index on (project_id, level); the upgrade keeps the earliest row per pair (created_at, then id), deletes the rest and logs the count, and the downgrade restores the plain index. A concurrent duplicate hits the unique index, the IntegrityError becomes 409 `not_next_level`, and one row remains. No locks or retries. `backend/tests/test_readiness.py` covers the sequence, the simulated race and a migration round trip with seeded duplicates.
