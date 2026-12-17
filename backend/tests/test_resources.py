@@ -185,3 +185,28 @@ def test_local_only_header(rig, world):
         assert client.get("/api/resources", headers={"X-Void-Foundry": "bad"}).status_code == 403
         assert client.get("/api/resources", headers={"Origin": "https://example.test"}).status_code == 403
         assert client.post("/api/resources").status_code in (403, 405)
+
+
+def test_running_execution_workspace_is_active(rig, world):
+    with rig.client(Fake()) as client:
+        pid, = client.app.state.active
+        own = client.app.state.executor.root
+        write(own / "running" / "f", 3)
+        write(own / "finished" / "f", 3)
+        with Session(rig.engine) as s, s.begin():
+            conversation = db.Conversation(project_id=pid, title="t")
+            s.add(conversation)
+            s.flush()
+            plan = db.Plan(project_id=pid, conversation_id=conversation.id, current_version=1)
+            s.add(plan)
+            s.flush()
+            run = db.PlanRun(project_id=pid, plan_id=plan.id, plan_version=1, state="active", selection=[],
+                             requested_by="t")
+            s.add(run)
+            s.flush()
+            for name, state in (("running", "running"), ("finished", "succeeded")):
+                s.add(db.TaskExecution(run_id=run.id, project_id=pid, plan_id=plan.id, plan_version=1, task_key=name,
+                                       attempt=1, state=state, contract={}, contract_sha="x", provider="mock",
+                                       workspace=str(own / name)))
+        found = {i.path_label.rsplit("/", 1)[1]: i.state for i in resources.collect(rig.engine, own).items}
+    assert found == {"running": "active", "finished": "orphaned"}
