@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { display } from "./settings/redact";
+import { AuditLog } from "./settings/AuditLog";
 
 /* Read-only settings. No control here changes configuration; text-only rendering. */
 
@@ -133,6 +134,7 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
         : !resources.data ? <p role="status">Loading resources…</p>
         : <ResourcesView data={resources.data} />}
     </section>
+    <AuditLog />
   </div>;
 }
 

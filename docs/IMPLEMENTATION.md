@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-18 audit log page, audit flush deprecation
+
+`audit.py` appends with a Core `insert(AuditLog)` executed under the writer slot and process lock instead of the deprecated `Session.flush([row])`, so seq and prev_hash stay race-free and no unrelated pending objects flush; test_audit.py is clean under `-W error::sqlalchemy.exc.SADeprecationWarning`. Settings gains an "Audit log" section (`settings/AuditLog.tsx`): newest-first table of time, action label, project, subject, data pairs (values cut at 200 chars) and short hash, an action filter, "Older" paging by `before_seq` (50 per page) and "Verify chain". settings.test.tsx now allows exactly one select (the filter) and the buttons Refresh, Verify chain, Older. Not done: `providers-settings.test.tsx` still asserts no select and needs the same one-line update (outside this ticket's files).
+
 ## December 17, 2026 - T-BE-16 provider management, read-only
 
 `provider_admin.py` adds `GET /api/providers/overview`: per provider availability, CLI version verified against the adapter fixture version, default model, projects allowing it, the newest categorized turn failure in the last 7 days with the fixed operator sentence from T-BE-11 (unknown codes show category `other` and no message, never raw provider text), recent session and failure counts, and the shared model-call budget. Status reuses the existing locked, threaded probes; no model session starts. Settings shows one card per provider; Resources' Refresh stays the page's only button. Built by Codex; checked by the orchestrator: provider_admin plus providers, adapters, failure_reasons, chat and resources 130 passed, frontend suite 202 passed, build passed.

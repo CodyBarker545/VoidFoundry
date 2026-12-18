@@ -61,7 +61,12 @@ test("renders provider overview cards, verification, failure history, and the ap
 test("provider overview keeps Settings read-only with only the Resources Refresh button", async () => {
   const { container } = mount();
   await screen.findByRole("region", { name: "codex" });
-  expect(container.querySelector("input, select, textarea, form")).toBeNull();
+  const audit = screen.getByRole("region", { name: "Audit log" });
+  expect(container.querySelector("input, textarea, form")).toBeNull();
+  expect(container.querySelectorAll("select").length).toBe(1);
+  expect(audit.querySelectorAll("select").length).toBe(1);
   const resources = within(screen.getByRole("region", { name: "Resources" }));
-  expect(screen.getAllByRole("button")).toEqual([resources.getByRole("button", { name: "Refresh" })]);
+  const outside = screen.getAllByRole("button").filter(b => !audit.contains(b));
+  expect(outside).toEqual([resources.getByRole("button", { name: "Refresh" })]);
+  expect(Array.from(audit.querySelectorAll("button")).every(b => ["Verify chain", "Older"].includes(b.textContent ?? ""))).toBe(true);
 });
