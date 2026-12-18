@@ -29,6 +29,7 @@ C (session manager, contracts, local mode) and C.5 (workbench). B.5 tool recomme
 | `[ ]` | Approved external development tools (linters, formatters, test runners) as typed invocations |
 | `[ ]` | Asset browsing |
 | `[ ]` | Three.js model inspection (first slice: inline preview of a branch `.glb` on the Changes card; no inspection data or Assets page yet) |
+| `[x]` | Review flag for a branch `.glb` (T-BE-36): a valid `.glb` within 50 MiB on a local branch is a `GP-ASSET-1` finding (merge needs the operator's confirm), other binaries stay refused, the gate diff holds blob ids so a 5+ MiB file keeps; the workbench kept-session id also serves the asset routes; the asset list shows "3D asset: review before merging" |
 | `[ ]` | Animation playback |
 | `[ ]` | Source-to-runtime asset traceability (for example `.blend` → `.glb`) |
 | `[ ]` | Asset dependency inspection |

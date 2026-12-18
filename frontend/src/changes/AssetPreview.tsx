@@ -184,7 +184,8 @@ export function ChangeAssets({ projectId, changeId, createViewer = createThreeVi
     <b>Assets</b> <small>(.glb files this change adds or modifies, read from the kept branch)</small>
     <ul className="files">{list.data.assets.map(a => <li key={a.path}>
       <code>{a.path}</code> <small>{formatSize(a.size)}{a.sha256 && <> · sha256 <code>{a.sha256.slice(0, 12)}</code></>}</small>{" "}
-      {a.valid ? <span className="tag">valid</span> : <span className="tag" role="note">invalid: {a.reason ?? "unknown"}</span>}{" "}
+      {a.valid ? <><span className="tag">valid</span>{" "}<span className="tag" role="note">3D asset: review before merging (finding GP-ASSET-1)</span></>
+        : <span className="tag" role="note">invalid: {a.reason ?? "unknown"}</span>}{" "}
       {a.valid && <button type="button" className="ghost" aria-label={`Preview ${a.path}`}
         onClick={() => setOpen(open === a.path ? null : a.path)}>Preview</button>}
     </li>)}</ul>

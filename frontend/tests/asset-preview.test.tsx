@@ -117,3 +117,10 @@ test("the Changes card shows the Assets area for a change with a kept branch", a
   expect(await screen.findByText("models/new.glb")).toBeTruthy();
   expect(screen.getByText("Assets")).toBeTruthy();
 });
+
+test("a valid asset carries the GP-ASSET-1 review note next to its preview button; invalid ones do not", async () => {
+  stubList();
+  wrap(<ChangeAssets projectId="p" changeId="c1" createViewer={fakeViewer().factory} />);
+  await screen.findByText("models/new.glb");
+  expect(screen.getAllByText(/3D asset: review before merging/)).toHaveLength(1);
+});

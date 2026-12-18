@@ -200,10 +200,34 @@ def branch_diff(root: Path, base: str, revision: str) -> tuple[str, list[str], i
     diff = git_bytes(["diff", *common], cwd=root).decode("utf-8", "replace")
     files = [p for p in git(["diff", "--name-only", "-z", *common], cwd=root).split("\0") if p]
     lines = 0
-    for row in git(["diff", "--numstat", *common], cwd=root).splitlines():
-        added, removed, *_ = row.split("\t")
+    binary = set()
+    for row in git(["diff", "--numstat", "-z", *common], cwd=root).split("\0"):
+        added, _, removed_and_name = row.partition("\t")
+        removed, _, name = removed_and_name.partition("\t")
+        if added == "-" and removed == "-" and name:
+            binary.add(name)
         lines += (int(added) if added.isdigit() else 0) + (int(removed) if removed.isdigit() else 0)
+    diff += binary_notes(root, base, revision, binary)
     return diff, files, lines
+
+
+def binary_notes(root: Path, base: str, revision: str, binary: set[str]) -> str:
+    """Path, size and blob id of each binary file: all a reviewer gets of its content, never the bytes."""
+    if not binary:
+        return ""
+    items = git_bytes(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, revision],
+                      cwd=root).decode("utf-8", "replace").split("\0")
+    notes = []
+    for meta, name in zip(items[0::2], items[1::2]):
+        if name not in binary:
+            continue
+        blob = meta.split(" ")[3] if meta.startswith(":") and len(meta.split(" ")) > 3 else ""
+        if blob and set(blob) != {"0"}:
+            size = git(["cat-file", "-s", blob], cwd=root, timeout=10).strip()
+            notes.append(f"binary file {name}: {size} bytes, blob {blob} (content not shown)")
+        else:
+            notes.append(f"binary file {name}: deleted (content not shown)")
+    return "\n" + "\n".join(notes) if notes else ""
 
 
 def prompt(contract, diff: str, rules: dict[str, str]) -> str:

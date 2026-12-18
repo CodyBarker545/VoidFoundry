@@ -8,7 +8,10 @@ Rules, per changed path:
   * canonical relative path (scope.normalize), inside role, task and deny globs, not protected;
   * regular file mode only: symlinks (120000) and gitlinks (160000) are refused, and a file
     may not become executable (new 100755 or a 100644 -> 100755 change);
-  * text only (Git reports no binary numstat), added bytes within the per-file limit;
+  * text only (Git reports no binary numstat), added bytes within the per-file limit. One
+    exception, only when the caller supplies `glb_check` (local mode): a valid .glb within the
+    asset limit is kept as a GP-ASSET-1 finding for the operator to confirm; a broken or
+    oversized one is refused (GP-FS-6 invalid 3D asset). Every other binary stays refused;
   * no credential values in added lines;
 and for the whole set: file count limit, and every diff section accounted for by a raw record.
 """
@@ -19,6 +22,7 @@ from .secretscan import find_secret
 
 GATE = "patch gate"
 REGULAR = "100644"
+ASSET_FINDING = "GP-ASSET-1 binary 3D asset: review required"
 REFUSED_MODES = {"120000": "GP-FS-7 symbolic link", "160000": "GP-FS-7 submodule"}
 CHANGE = {"A": "added", "M": "modified", "D": "deleted", "T": "modified"}
 
@@ -69,8 +73,11 @@ def added_text(section: str) -> str:
 
 
 def review(raw: str, numstat: str, diff: str, *, allow, task, deny, max_files: int, max_file_bytes: int,
-           claimed=(), base_revision: str, start_tree: str) -> dict:
-    """Returns dict(manifest, diff, violations). Violations are empty only for a clean patch."""
+           claimed=(), base_revision: str, start_tree: str, glb_check=None) -> dict:
+    """Returns dict(manifest, diff, violations). Violations are empty only for a clean patch.
+
+    glb_check(blob_id) -> (size, problem or None) judges a binary .glb blob; the diff the gate
+    reads carries only its blob ids (never the bytes), so approval binds the exact content."""
     violations = []
 
     def refuse(rule, path):
@@ -100,7 +107,14 @@ def review(raw: str, numstat: str, diff: str, *, allow, task, deny, max_files: i
                 refuse("GP-FS-7 executable or special mode", name)
         added, removed, binary = counts.get(name, (0, 0, False))
         text = added_text(sections.get(name, ""))
-        if binary:
+        if binary and glb_check and name.lower().endswith(".glb") and r["status"] != "D" \
+                and set(r["after"]) != {"0"}:
+            try:
+                _, problem = glb_check(r["after"])
+            except Exception:
+                problem = "the file could not be read"
+            refuse(f"GP-FS-6 invalid 3D asset: {problem}" if problem else ASSET_FINDING, name)
+        elif binary:
             refuse("GP-FS-6 binary content", name)
         elif len(text.encode("utf-8")) > max_file_bytes:
             refuse("GP-FS-6 file size limit", name)
