@@ -548,7 +548,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           <h3>{selected.provider}{selected.model ? " · " + selected.model : ""}</h3>
           <p className="wb-meta">{MODE_NAMES[selected.mode]} · {selected.effort ? selected.effort + " effort · " : ""}
             {selected.outcome || selected.state} · {selected.turns} turns {selected.branch && " · " + selected.branch}</p>
-          {selected.outcome === "keep_failed" && <p role="alert">The branch could not be checked ({selected.error?.replace("keep_failed: ", "")}). Your work is kept on {selected.branch}; discard it when you are done.</p>}
+          {selected.outcome === "keep_failed" && <p role="alert">The branch could not be checked ({selected.error?.replace("keep_failed: ", "").replace(/_/g, " ")}). Your work is kept on {selected.branch}; discard it when you are done.</p>}
           <ContextMeter events={entries} />
           <div className="wb-actions">
             {selected.state === "active" && <>

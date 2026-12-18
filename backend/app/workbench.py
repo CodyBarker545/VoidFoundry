@@ -242,7 +242,7 @@ def router(engine):
             after = manager.row(sid)
             if data.outcome == "keep" and after is not None and after.outcome == UNCHECKED:
                 # The gate did not complete: the work is kept, never deleted.
-                why = (after.error or "").removeprefix("keep_failed: ") or exc.code
+                why = (after.error or "").removeprefix("keep_failed: ").replace("_", " ") or exc.code
                 raise HTTPException(409, dict(code="keep_failed", detail=(
                     f"The branch could not be checked ({why}). Your work is kept on branch "
                     f"{(after.workspace or {}).get('branch')}; discard it when you are done."))) from None

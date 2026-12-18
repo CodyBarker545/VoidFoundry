@@ -73,6 +73,16 @@ APPROVAL_BINDING = ("branch", "revision", "patch_sha256", "base_revision", "targ
 log = logging.getLogger(__name__)
 
 
+def keep_reason(exc: Exception) -> str:
+    """A short code for row.error, the session.ended event and the UI. Never the exception text:
+    a database error starts with SQL and parameters and other messages can hold paths."""
+    if isinstance(exc, SessionError):
+        return exc.code
+    if isinstance(exc, GitError):
+        return "git_output_limit" if str(exc) == "git output limit" else "git"
+    return type(exc).__name__
+
+
 class SessionError(Exception):
     def __init__(self, code, detail=""):
         super().__init__(f"{code}: {detail}" if detail else code)
@@ -579,6 +589,15 @@ class SessionManager:
         result, final, keep = None, "discarded", False
         worker = live.ctx.worker
         failure = None
+        if outcome == "propose" and live.ctx.local:
+            # Mark the branch BEFORE anything that can fail: a crash or a failed write later leaves
+            # outcome keep_failed on the row, and recover() keeps such a worktree instead of treating
+            # it as an orphan. The final update below overwrites it on success. One UPDATE, best effort.
+            try:
+                with Session(self.engine) as s, s.begin():
+                    s.execute(update(db.AgentSession).where(db.AgentSession.id == sid).values(outcome=UNCHECKED))
+            except Exception as exc:
+                log.error("could not mark session %s before Keep (%s)", sid, type(exc).__name__)
         try:
             live.adapter.close(live.ctx)
         except Exception:
@@ -617,11 +636,12 @@ class SessionManager:
                 raise
             # Never delete the agent's work because the check failed: keep it, say why.
             keep, final, result = True, UNCHECKED, None
-            reason = exc.code if isinstance(exc, SessionError) else str(exc)[:80] or type(exc).__name__
+            reason = keep_reason(exc)
+            log.warning("Keep failed for session %s: %s: %s", sid, type(exc).__name__, str(exc)[:300])
             error = f"keep_failed: {reason}"
             if isinstance(exc, SessionError):
                 raise
-            failure = SessionError("keep_failed", f"The branch could not be checked ({reason}). Your work is kept "
+            failure = SessionError("keep_failed", f"The branch could not be checked ({reason.replace('_', ' ')}). Your work is kept "
                                    f"on branch {live.ctx.ref.branch}; discard it from the session when you are done.")
             raise failure from exc
         finally:
@@ -630,9 +650,21 @@ class SessionManager:
                     worker.discard(live.ctx.ref)
             except (OSError, GitError):
                 error = error or "cleanup"
-            self._record(sid, event("session.ended", outcome=final, error=error))
-            self._update(sid, state="failed" if error else "ended", outcome=final, error=error,
-                         ended_at=db.now())
+            # State and outcome first, each step on its own: one failure must not skip the other.
+            problems = []
+            try:
+                self._update(sid, state="failed" if error else "ended", outcome=final, error=error,
+                             ended_at=db.now())
+            except Exception as exc:
+                log.error("could not record the end of session %s (%s)", sid, type(exc).__name__)
+                problems.append(exc)
+            try:
+                self._record(sid, event("session.ended", outcome=final, error=error))
+            except Exception as exc:
+                log.error("could not record session.ended for %s (%s)", sid, type(exc).__name__)
+                problems.append(exc)
+            if problems and not keep:
+                raise problems[0]
         return result
 
     # ------------------------------------------------------------ local branches (C24)

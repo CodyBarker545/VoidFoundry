@@ -75,9 +75,9 @@ def test_keep_over_the_git_output_limit_keeps_the_work_and_says_so(wb, lo):
     # The row says what happened; it does not look like a decided discard.
     row = row_of(lo, sid)
     assert row.outcome == "keep_failed" and row.state == "failed"
-    assert row.error == "keep_failed: git output limit"
+    assert row.error == "keep_failed: git_output_limit"
     ended = events_of(lo.engine, sid, "session.ended")[-1]
-    assert ended["outcome"] == "keep_failed" and ended["error"] == "keep_failed: git output limit"
+    assert ended["outcome"] == "keep_failed" and ended["error"] == "keep_failed: git_output_limit"
     view = wb.client.get(url).json()
     assert view["branch"] == branch and view["outcome"] == "keep_failed"
 
@@ -140,7 +140,7 @@ def test_a_gate_exception_such_as_a_locked_database_keeps_the_work(lo, monkeypat
         m.end(sid, "propose")
     assert info.value.code == "keep_failed"
     row = m.row(sid)
-    assert row.outcome == "keep_failed" and row.error.startswith("keep_failed: ")
+    assert row.outcome == "keep_failed" and row.error == "keep_failed: OperationalError"  # no SQL text
     assert lo.local.workspaces(lo.pid) == [sid] and f"vf/{sid}" in branches(lo.repo)
 
 
@@ -212,3 +212,43 @@ def test_startup_recovery_leaves_the_retained_workspace_and_removes_real_orphans
     assert lo.local.workspaces(lo.pid) == [failed]
     assert [b for b in branches(lo.repo) if b.startswith("vf/")] == [f"vf/{failed}"]
     assert lo.manager().row(failed).outcome == "keep_failed"
+
+
+# ------------------------------------------------------------------ the end-of-session writes can fail too
+def _failing_keep(lo, monkeypatch, *, fail_update):
+    m = lo.manager([edit("src/a.py", "A = 1\n")])
+    sid = lo.human(m)
+    m.send(sid, "go")
+    real_record, real_update = m._record, m._update
+    monkeypatch.setattr(m, "_gate", lambda *a, **k: (_ for _ in ()).throw(GitError("git output limit")))
+
+    def record(s, ev, *a, **k):
+        if ev.kind == "session.ended":
+            raise OperationalError("insert", {}, Exception("database is locked"))
+        return real_record(s, ev, *a, **k)
+
+    def update(s, **values):
+        if fail_update and "state" in values:
+            raise OperationalError("update", {}, Exception("database is locked"))
+        return real_update(s, **values)
+
+    monkeypatch.setattr(m, "_record", record)
+    monkeypatch.setattr(m, "_update", update)
+    with pytest.raises(SessionError):
+        m.end(sid, "propose")
+    return m, sid
+
+
+@pytest.mark.parametrize("fail_update", [False, True])
+def test_a_failed_session_ended_write_never_lets_recovery_delete_the_work(lo, monkeypatch, fail_update):
+    m, sid = _failing_keep(lo, monkeypatch, fail_update=fail_update)
+    assert lo.local.workspaces(lo.pid) == [sid]
+    lo.manager().recover()
+    fresh = lo.manager()
+    assert lo.local.workspaces(lo.pid) == [sid] and f"vf/{sid}" in branches(lo.repo)
+    assert (lo.worktrees / lo.pid / sid / "src/a.py").read_text() == "A = 1\n"
+    assert fresh.row(sid).outcome == "keep_failed"
+    with pytest.raises(SessionError):
+        fresh.kept(sid, lo.pid)
+    fresh.discard_branch(sid, lo.pid)  # and the operator can still discard it
+    assert lo.local.workspaces(lo.pid) == [] and branches(lo.repo) == ["main"]
