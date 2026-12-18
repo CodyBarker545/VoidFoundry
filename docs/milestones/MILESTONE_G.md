@@ -28,7 +28,7 @@ For level 1: C local mode (C20–C25) verified on a synthetic project. Read [SEC
 | `[~]` | Asset storage identified (Git, LFS, git-ignored folders); `assets.mode` chosen (`copy`, `link`, `none`); backup confirmation required for `link` | 2026-12-16: The backend reports Git LFS, uncovered ignored folders, configured asset mode and link-backup status. |
 | `[~]` | Validation commands recorded (build, tests, Godot headless checks) for D | 2026-12-16: The backend reports whether an effective profile is configured and names its checks. |
 | `[~]` | Execution switches: `agent_execution`, roles, concurrency, `execution.mode`, optional `allow_full_access`; recorded with who and when | 2026-12-16: The backend reports catalog settings and records a guarded operator decision at the observed settings hash. The shipped execution settings stay disabled. |
-| `[~]` | First supervised task: one small task run, reviewed and merged, then the project is marked active | 2026-12-16: The backend reports active after a merged or validated integration recorded after level 1. E2E-1 (real, 2026-12-16, disposable repo) exercised this only up to validation: one real task ran and platform validation passed; no review, no merge, no activation record. |
+| `[~]` | First supervised task: one small task run, reviewed and merged, then the project is marked active | 2026-12-16: The backend reports active after a merged or validated integration recorded after level 1. E2E-1 (real, 2026-12-16, disposable repo) exercised this only up to validation: one real task ran and platform validation passed; no review, no merge, no activation record. 2026-12-17 (T-BE-26, mock adapters, disposable repo): the full supervised path chat plan, approval, run, cross-provider manual review, change approval, merge, validation and revert is proven in `test_g_rehearsal.py`; real projects stay execution-disabled (refusals tested) and no activation was recorded. |
 | `[~]` | Level switches (2–4) as separate, recorded decisions | 2026-12-16: The guarded API records each level once, only as the next level after the highest recorded (409 `not_next_level` otherwise; unique index via Alembic `o610`, race tested). Level-specific requirements beyond the checklist and predecessor record remain open. Evidence: mock (`test_readiness.py`, including the simulated race and migration round trip). |
 | `[ ]` | Isolated mode for a project (level 4): C's escape tests re-run with the project's dependencies and toolchain |
 
@@ -71,7 +71,7 @@ Per project: checklist complete and an activation record by the operator.
 C local mode for level 1; D, E and C4 for levels 2–4.
 
 ## Current implementation status
-Not started. Both managed projects are metadata-only with no `permissions` block.
+2026-12-17 (T-BE-26): the supervised review, merge and rollback path is rehearsed on a disposable repository with mock adapters (`test_g_rehearsal.py`, operator checklist in [ACTIVATION.md](../ACTIVATION.md)); both real projects stay execution-disabled and no real project, provider or remote was used. Both managed projects are metadata-only with no `permissions` block.
 
 ## Remaining work
 All.
