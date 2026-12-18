@@ -29,7 +29,7 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 | `[ ]` | Context efficiency evaluation (including summarization vs trimming, OD5, and provider compaction in agent sessions) |
 | `[ ]` | Agent assignment accuracy (task-level selector vs human judgment) |
 | `[ ]` | Security auditing (tamper-evident audit log) 2026-12-17: hash-chained append-only audit log of operator actions with list and verify routes (T-BE-17). Settings now has an Audit log section (list, action filter, Older paging, Verify chain; T-BE-18). Not done: external anchoring of the chain head, auditing configuration and permission changes. |
-| `[ ]` | Recovery procedures (documented and tested) |
+| `[ ]` | Recovery procedures (documented and tested) 2026-12-17: [RECOVERY.md](../RECOVERY.md) written (T-BE-22): restart mid-run, orphan worktrees and workspaces, failed integrations, database backup and restore, audit verify, provider failures, call budget, accidental deletion of VoidFoundryWorkspaces. `test_recovery.py` (6 tests) covers startup reconciliation, orphan cleanup, manual Git cleanup, file-copy restore with migration and audit verify; other claims cite existing tests. Open: gaps listed in the runbook (locked workspace file during `recover()`, no merge-versus-record reconciliation, migration atomicity untested, call budget resets on restart); nothing run against a real `var/foundry.db`. Row stays open pending review. |
 | `[ ]` | Controlled concurrency beyond 1 only when measured safe |
 | `[ ]` | Reusable workflow management (templates of plan shapes) |
 | `[ ]` | Reusable project templates (onboarding presets) |
