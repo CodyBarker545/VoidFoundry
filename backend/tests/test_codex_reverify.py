@@ -45,7 +45,20 @@ for line in sys.stdin:
         else:
             out({"id": msg["id"], "result": {"userAgent": "codex/0.178.0"}})
     elif method == "thread/start":
-        out({"id": msg["id"], "result": {"thread": {"id": "th1", "cliVersion": "0.178.0"}, "model": "m"}})
+        here_cwd = os.getcwd()
+        reply = {"thread": {"id": "th1", "cliVersion": "0.178.0"}, "model": "m", "cwd": here_cwd,
+                 "approvalPolicy": "on-request", "approvalsReviewer": "user",
+                 "sandbox": {"type": "workspaceWrite", "writableRoots": [here_cwd]}}
+        for key, value in cfg.get("override", {}).items():
+            target = reply
+            *parents, leaf = key.split(".")
+            for part in parents:
+                target = target[part]
+            if value == "__delete__":
+                del target[leaf]
+            else:
+                target[leaf] = value
+        out({"id": msg["id"], "result": reply})
     elif method == "turn/start":
         if mode == "hang":
             time.sleep(60)
@@ -54,16 +67,18 @@ for line in sys.stdin:
         out({"id": "srv1", "method": "item/fileChange/requestApproval",
              "params": {"threadId": "th1", "turnId": "t1", "itemId": "i1"}})
         out({"id": "srv2", "method": "item/tool/call", "params": {}})
+        if cfg.get("secret"):
+            out({"method": "item/agentMessage/delta", "params": {"delta": "api_key=abcdef0123456789"}})
     elif msg.get("id") == "srv2":
         out({"method": "turn/completed", "params": {"threadId": "th1", "turn": {"id": "t1", "status": "completed"}}})
         break
 '''
 
 
-def write_fake(folder: Path, mode="ok", version="0.178.0") -> Path:
+def write_fake(folder: Path, mode="ok", version="0.178.0", **extra) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "fake_codex.py").write_text(FAKE, encoding="utf-8")
-    (folder / "cfg.json").write_text(json.dumps(dict(mode=mode, version=version)), encoding="utf-8")
+    (folder / "cfg.json").write_text(json.dumps(dict(mode=mode, version=version, **extra)), encoding="utf-8")
     return folder / "fake_codex.py"
 
 
@@ -290,3 +305,107 @@ def test_main_command_flow_and_refusals(rig, monkeypatch, capsys):
     assert "decline" not in printed and "srv1" not in printed  # the raw stream is never printed
     assert rv.main(["clean", "--plan", plan_file]) == 0
     assert not Path(plan_file).exists()
+
+
+# ------------------------------------------------------------ settings check, finally, secrets, job object
+
+def writes_of(plan) -> list[dict]:
+    path = Path(plan["folder"]) / rv.WRITES
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("override", [
+    {"sandbox.type": "dangerFullAccess"},
+    {"sandbox.type": "readOnly"},
+    {"approvalPolicy": "never"},
+    {"approvalsReviewer": "auto"},
+    {"cwd": "C:/somewhere/else"},
+    {"sandbox.writableRoots": ["C:/Windows"]},
+    {"sandbox": "__delete__"},
+    {"approvalPolicy": "__delete__"},
+    {"approvalsReviewer": "__delete__"},
+    {"cwd": "__delete__"},
+    {"sandbox.type": "__delete__"},
+], ids=lambda o: "-".join(f"{k}={v}" for k, v in o.items()))
+def test_settings_mismatch_sends_no_turn_but_writes_everything(rig, monkeypatch, override):
+    plan_file, plan = prep(rig)
+    write_fake(rig["fake"].parent, override=override)
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "1")
+    result = rec(plan_file, plan)
+    assert result["stop_reason"] == "settings_mismatch" and result["turn_status"] is None
+    assert "turn/start" not in [w.get("method") for w in writes_of(plan)]
+    assert "turn/start" not in [x["method"] for x in lines(rig["fake"], "received.jsonl")]
+    folder = Path(plan["folder"])
+    assert len((folder / rv.CANDIDATE).read_text(encoding="utf-8").splitlines()) == 2
+    assert (folder / rv.RESULT).is_file()
+
+
+def test_codex_home_is_an_allowed_writable_root(rig, monkeypatch, tmp_path):
+    plan_file, plan = prep(rig)
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    write_fake(rig["fake"].parent, override={"sandbox.writableRoots": [plan["repo"], str(home / "memories")]})
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "1")
+    assert rec(plan_file, plan)["stop_reason"] == "completed"
+
+
+def test_unexpected_exception_keeps_what_was_streamed(rig, monkeypatch):
+    plan_file, plan = prep(rig)
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "1")
+    original = rv.Session.read
+    seen = []
+
+    def boom(self, deadline):
+        if len(seen) >= 3:
+            raise RuntimeError("injected")
+        seen.append(1)
+        return original(self, deadline)
+
+    monkeypatch.setattr(rv.Session, "read", boom)
+    with pytest.raises(RuntimeError):
+        rec(plan_file, plan)
+    folder = Path(plan["folder"])
+    assert len((folder / rv.CANDIDATE).read_text(encoding="utf-8").splitlines()) == 3
+    assert [w.get("method") for w in writes_of(plan)[:4]] == ["initialize", "initialized", "thread/start", "turn/start"]
+    result = json.loads((folder / rv.RESULT).read_text(encoding="utf-8"))
+    assert result["stop_reason"] == "unexpected_error"
+
+
+def test_secret_like_content_is_flagged_by_count_not_match(rig, monkeypatch, capsys):
+    base = ["--cli-path", str(rig["fake"]), "--workdir", str(rig["work"]), "--test-fake"]
+    write_fake(rig["fake"].parent, secret=True)
+    assert rv.main(["prepare", "--model", "codex-test-model", "--timeout-seconds", "30", *base]) == 0
+    shown = capsys.readouterr().out
+    assert "workspace-write + on-request" in shown and "MCP servers, hooks and plugins" in shown
+    assert "0.178 Windows sandbox is unverified" in shown
+    plan_file = re.search(r'--plan "([^"]+)"', shown)[1]
+    digest = re.search(r"plan hash: ([0-9a-f]{64})", shown)[1]
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "1")
+    assert rv.main(["record", "--plan", plan_file, "--confirm", digest, "--allow-real", "--test-fake"]) == 0
+    printed = capsys.readouterr().out
+    assert "secret-like content found; redact before sharing (1 line(s))" in printed
+    assert "abcdef0123456789" not in printed
+    result = json.loads((Path(plan_file).parent / rv.RESULT).read_text(encoding="utf-8"))
+    assert result["secret_scan"] == dict(found=True, lines=1) and "abcdef0123456789" not in json.dumps(result)
+
+
+def test_clean_run_has_no_secret_flag(rig, monkeypatch):
+    plan_file, plan = prep(rig)
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "1")
+    result = rec(plan_file, plan)
+    assert result["secret_scan"] == dict(found=False, lines=0) and "secret_warning" not in result
+
+
+def test_session_runs_in_the_local_job_object_helper(rig, monkeypatch):
+    plan_file, plan = prep(rig)
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "1")
+    made = []
+    original = rv.LocalProcess
+
+    def spy(*a, **k):
+        made.append(original(*a, **k))
+        return made[-1]
+
+    monkeypatch.setattr(rv, "LocalProcess", spy)
+    rec(plan_file, plan)
+    assert len(made) == 1 and made[0].stopped.is_set() and made[0].proc.poll() is not None

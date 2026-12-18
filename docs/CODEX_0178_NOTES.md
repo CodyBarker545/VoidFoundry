@@ -74,6 +74,15 @@ Options:
 * Doctor and Settings. `doctor.py:187-189` reports a WARN "codex 0.178.0, adapter verified 0.130.0" with the fix "install the verified version or re-verify the adapter". `providers.py:222-228` records the version and treats `codex-cli 0.178.0` as available. Nothing blocks.
 * Net: the human decision is whether to let a local-mode session run against an unverified 0.178 (it records `verified=False` and works only if the protocol still matches), or to run the re-verification below first.
 
+## What the real run does and does not protect (read before approving)
+
+* "workspace-write + on-request" still lets sandboxed commands run without approval. They can read the whole disk; writes are limited to the repo, CODEX_HOME and temp roots.
+* Local mode loads your own Codex configuration, so MCP servers, hooks and plugins may start. The reverify command does not pass `--disable` (the adapter does not either in local mode).
+* The 0.178 Windows sandbox is unverified. Before sending any turn, `record` checks the `thread/start` reply the way the adapter does in local mode (`codex.py:125-130`): `cwd` is the repository, `approvalPolicy` is `on-request`, `approvalsReviewer` is `user`, `sandbox.type` is `workspaceWrite`, and every `writableRoots` entry is the repository or inside CODEX_HOME. A mismatch or a missing field stops the run with `stop_reason: settings_mismatch`, sends no `turn/start` (so no model call), and still writes the candidate, the client writes and `result.json`. This catches a sandbox downgrade, not a bug inside the sandbox.
+* The Codex process is started with `local.LocalProcess` (the helper Foundry's local worker uses, `local.py:135-165`): a Windows job object with KILL_ON_JOB_CLOSE, so closing it kills the CLI and anything it started. The CLI environment is `local_env()` (billing keys and `VF_*` removed).
+* The candidate, the client writes and `result.json` are written in `finally` blocks, so an unexpected exception keeps what was streamed (`stop_reason: unexpected_error`).
+* After the run the candidate is scanned with `secretscan.find_secret`. If anything matches, `result.json` records `secret_scan` (a line count, never the match) and `secret_warning`, and the command prints "secret-like content found; redact before sharing". A clean scan is not proof that the candidate is safe to share.
+
 ## Re-verification procedure (needs the human's yes; not run)
 
 `backend/app/codex_reverify.py` is the operator command. Modeled on `compare.py`.

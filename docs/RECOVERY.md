@@ -158,7 +158,7 @@ What happened on 2026-12-17: an Explorer delete removed items from `D:\SoftwareE
 Known gap: the application does not detect a partially deleted workspace root; it reports only `orphaned` and `unknown` folders it finds.
 
 ## Known gaps (collected)
-1. A locked file in a workspace can make `recover()` raise at startup (`execution.py:318-323`); untested.
+1. Fixed 2026-12-17 (T-BE-26): a locked file in a workspace no longer makes `recover()` raise at startup; `discard_workspace` (`execution.py:318-332`) logs and leaves the folder. Test: `test_g_rehearsal.py::test_recover_continues_when_one_workspace_cannot_be_deleted` (monkeypatched `rmtree`, not a real Windows lock).
 2. No reconciliation of merge commits against `integrations` after a crash between ref move and record.
 3. Interrupted sessions cannot be resumed; only plan runs can.
 4. Migration atomicity on SQLite is not tested; backup is the recovery path. No application integrity check.

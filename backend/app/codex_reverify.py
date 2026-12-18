@@ -35,13 +35,14 @@ import threading
 import time
 from pathlib import Path
 
-from .adapters.codex import CodexAdapter
-from .compare import (MODEL, VERSION, _commit_fixed, _kill_tree, digest, fingerprint, launcher,
+from .adapters.codex import CodexAdapter, local_root
+from .compare import (MODEL, VERSION, _commit_fixed, digest, fingerprint, launcher,
                       plan_hash)
 from .evaluation import Refused
 from .gitsafe import GitError, git
-from .local import _remove, local_env, resolve_cli
+from .local import LocalProcess, _remove, local_env, resolve_cli, same_path
 from .policy import WORKSPACES
+from .secretscan import find_secret
 
 PROVIDER = "codex"
 BASE = WORKSPACES / "benchmarks"
@@ -52,7 +53,6 @@ LOCK = "record.lock"
 PLAN_FILE, CANDIDATE, WRITES, RESULT = "plan.json", "fixture-candidate.jsonl", "client-writes.jsonl", "result.json"
 MAX_SECONDS, MAX_CALLS = 3600, 1
 MAX_LINES, MAX_BYTES = 5000, 8 * 1024 * 1024
-LINE_LIMIT = 1 << 20
 APP_SERVER = ["app-server", "--listen", "stdio://"]  # adapters/codex.py:112, local mode (no --disable)
 APPROVALS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval")
 FILES = {"src/slug.py": "def slugify(text):\n    return text.lower().replace(' ', '-')\n",
@@ -62,6 +62,12 @@ NOTES = ["no automatic retries; one session, one turn; a failure is the result",
          "the candidate holds the raw server stream: review and redact it by hand before copying it anywhere; "
          "this tool never writes into backend/tests/fixtures",
          "server requests are declined; the session never approves work"]
+SECRET_WARNING = "secret-like content found; redact before sharing"
+SAFETY = ["workspace-write + on-request still lets sandboxed commands run without approval; they can read the "
+          "whole disk, and writes are limited to the repo, CODEX_HOME and temp roots",
+          "local mode loads your own Codex configuration, so MCP servers, hooks and plugins may start",
+          "the 0.178 Windows sandbox is unverified; the reply is checked (cwd, on-request, user reviewer, "
+          "workspaceWrite, writable roots) before any turn is sent, and a mismatch stops with settings_mismatch"]
 
 
 # ------------------------------------------------------------------ plan
@@ -150,7 +156,7 @@ def prepare(*, model: str, timeout: int, max_calls: int = MAX_CALLS, cli_path: s
             outputs=dict(candidate=str(folder / CANDIDATE), client_writes=str(folder / WRITES),
                          result=str(folder / RESULT)),
             auth="the operator's own Codex sign-in and configuration; billing keys and VF_* variables are removed",
-            notes=NOTES)
+            notes=NOTES + SAFETY)
         plan["plan_hash"] = plan_hash(plan)
         (folder / PLAN_FILE).write_text(json.dumps(plan, indent=2), encoding="utf-8")
         return folder / PLAN_FILE, plan
@@ -176,6 +182,7 @@ def summary_text(plan_file: Path, plan: dict) -> str:
              f"  prompt         : {plan['prompt']}",
              f"  outputs        : {plan['outputs']['candidate']} and {plan['outputs']['client_writes']}",
              "  retries        : none; a failure is recorded as the result.",
+             *(f"  safety         : {x}" for x in SAFETY),
              f"  plan file      : {plan_file}",
              "Record:",
              f"  python -m backend.app.codex_reverify record --plan \"{plan_file}\" --confirm {plan['plan_hash']} --allow-real",
@@ -235,7 +242,8 @@ def _check_record(plan_file: Path, plan: dict, confirm: str, allow_real: bool, t
 
 
 class Session:
-    """One app-server process driven over stdio. Raw lines are kept in memory until the run ends."""
+    """One app-server process driven over stdio, owned by local.LocalProcess (a Windows job object with
+    KILL_ON_JOB_CLOSE, the same helper Foundry's local worker uses). Raw lines are kept in memory."""
 
     def __init__(self, plan: dict):
         self.plan = plan
@@ -243,38 +251,39 @@ class Session:
         self.writes: list[str] = []
         self.size = 0
         self.lines: queue.Queue = queue.Queue()
-        self.proc = subprocess.Popen(plan["argv"], cwd=plan["repo"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env=local_env(),
-                                     creationflags=subprocess.CREATE_NO_WINDOW)
+        self.process = LocalProcess(plan["argv"], plan["repo"])
         threading.Thread(target=self._pump, daemon=True).start()
 
     def _pump(self):
-        try:
-            for raw in iter(lambda: self.proc.stdout.readline(LINE_LIMIT), b""):
-                self.lines.put(raw)
-        except (OSError, ValueError):
-            pass
-        self.lines.put(None)
+        while not self.process.stopped.is_set():
+            try:
+                item = self.process.queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            self.lines.put(item)
+            if item is None or item is False:
+                return
 
     def send(self, message: dict):
         line = json.dumps(message, allow_nan=False, separators=(",", ":"))
         self.writes.append(line)
-        self.proc.stdin.write((line + "\n").encode("utf-8"))
-        self.proc.stdin.flush()
+        self.process.send(line)
 
     def read(self, deadline: float) -> dict | None:
         """Next JSON object from the server; None at end of stream. Raises TimeoutError and ValueError."""
         while True:
             try:
-                raw = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
+                text = self.lines.get(timeout=max(0.0, deadline - time.monotonic()))
             except queue.Empty:
                 raise TimeoutError from None
-            if raw is None:
+            if text is None:
                 return None
-            text = raw.decode("utf-8", errors="replace").strip()
+            if text is False:
+                raise ValueError("invalid frame")
+            text = text.strip()
             if not text:
                 continue
-            self.size += len(raw)
+            self.size += len(text)
             if len(self.incoming) >= MAX_LINES or self.size > MAX_BYTES:
                 raise ValueError("stream limit")
             self.incoming.append(text)
@@ -285,14 +294,21 @@ class Session:
 
     def close(self):
         try:
-            self.proc.stdin.close()
-        except OSError:
+            self.process.kill()  # closes the job object: the CLI and anything it started
+        except (OSError, subprocess.SubprocessError):
             pass
-        _kill_tree(self.proc)
-        try:
-            self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            pass
+
+
+def settings_match(reply: dict, repo: str) -> bool:
+    """The adapter's local-mode reply checks (adapters/codex.py:125-130). Any mismatch or missing field is False."""
+    try:
+        box = reply["sandbox"]
+        roots = box.get("writableRoots", [])
+        return (isinstance(roots, list) and same_path(reply["cwd"], repo) and reply["approvalPolicy"] == "on-request"
+                and reply["approvalsReviewer"] == "user" and box["type"] == "workspaceWrite"
+                and all(isinstance(r, str) and local_root(r, repo) for r in roots))
+    except (KeyError, TypeError, AttributeError):
+        return False
 
 
 def answer(session: Session, msg: dict) -> str:
@@ -321,58 +337,74 @@ def call(session: Session, deadline: float, request_id: int, method: str, params
             return msg["result"]
 
 
-def run_session(plan: dict) -> dict:
-    """The whole session, exactly once. Returns a summary with method names and counts only (no content)."""
+def write_outputs(plan: dict, session: Session) -> None:
+    folder = Path(plan["folder"])
+    (folder / CANDIDATE).write_text("\n".join(session.incoming) + ("\n" if session.incoming else ""), encoding="utf-8")
+    (folder / WRITES).write_text("\n".join(session.writes) + ("\n" if session.writes else ""), encoding="utf-8")
+
+
+def run_session(plan: dict, out: dict) -> None:
+    """The whole session, exactly once. `out` receives a summary (method names and counts only, no content)
+    as it goes, and the candidate and client writes are written in a `finally`, so an unexpected exception
+    keeps what was streamed."""
     steps = {r["method"]: r["params"] for r in plan["requests"]}
     deadline = time.monotonic() + plan["timeout_seconds"]
     methods: list[str] = []
-    stop, thread, cli_version, turn_status = None, None, None, None
+    stop, cli_version, turn_status = None, None, None
     started = time.monotonic()
+    out.update(stop_reason="launch_failed", seconds=0.0)
     try:
         session = Session(plan)
     except OSError:
-        return dict(stop_reason="launch_failed", seconds=0.0)
+        return
+    out["stop_reason"] = "unexpected_error"  # replaced below unless an exception escapes
     try:
-        call(session, deadline, 1, "initialize", steps["initialize"], methods)
-        session.send({"method": "initialized"})
-        reply = call(session, deadline, 2, "thread/start", steps["thread/start"], methods)
-        thread = reply["thread"]["id"]
-        cli_version = reply["thread"].get("cliVersion")
-        turn_params = dict(steps["turn/start"], threadId=thread)
-        call(session, deadline, 3, "turn/start", turn_params, methods)
-        stop = "stream_ended"
-        while True:
-            msg = session.read(deadline)
-            if msg is None:
-                break
-            if "method" in msg and "id" in msg:
-                methods.append(answer(session, msg))
-            elif "method" in msg:
-                methods.append(str(msg["method"]))
-                if msg["method"] == "turn/completed":
-                    turn_status = str(msg.get("params", {}).get("turn", {}).get("status"))[:30]
-                    stop = "completed"
-                    break
-                if msg["method"] == "error" and msg.get("params", {}).get("willRetry") is not True:
-                    stop = "provider_error"
-                    break
-    except TimeoutError:
-        stop = "timeout"
-    except EOFError:
-        stop = "stream_ended_early"
-    except (ValueError, KeyError, TypeError, AttributeError, OSError):
-        stop = "protocol_mismatch"
+        try:
+            call(session, deadline, 1, "initialize", steps["initialize"], methods)
+            session.send({"method": "initialized"})
+            reply = call(session, deadline, 2, "thread/start", steps["thread/start"], methods)
+            cli_version = reply["thread"].get("cliVersion")
+            if not settings_match(reply, plan["repo"]):
+                stop = "settings_mismatch"  # no turn is sent
+            else:
+                thread = reply["thread"]["id"]
+                turn_params = dict(steps["turn/start"], threadId=thread)
+                call(session, deadline, 3, "turn/start", turn_params, methods)
+                stop = "stream_ended"
+                while True:
+                    msg = session.read(deadline)
+                    if msg is None:
+                        break
+                    if "method" in msg and "id" in msg:
+                        methods.append(answer(session, msg))
+                    elif "method" in msg:
+                        methods.append(str(msg["method"]))
+                        if msg["method"] == "turn/completed":
+                            turn_status = str(msg.get("params", {}).get("turn", {}).get("status"))[:30]
+                            stop = "completed"
+                            break
+                        if msg["method"] == "error" and msg.get("params", {}).get("willRetry") is not True:
+                            stop = "provider_error"
+                            break
+        except TimeoutError:
+            stop = "timeout"
+        except EOFError:
+            stop = "stream_ended_early"
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            stop = "protocol_mismatch"
+        counts: dict[str, int] = {}
+        for method in methods:
+            counts[method[:80]] = counts.get(method[:80], 0) + 1
+        out.update(stop_reason=stop, seconds=round(time.monotonic() - started, 3), turn_status=turn_status,
+                   thread_cli_version=cli_version if isinstance(cli_version, str) else None,
+                   server_lines=len(session.incoming), client_writes=len(session.writes), methods=counts)
     finally:
         session.close()
-    counts: dict[str, int] = {}
-    for method in methods:
-        counts[method[:80]] = counts.get(method[:80], 0) + 1
-    plan_dir = Path(plan["folder"])
-    (plan_dir / CANDIDATE).write_text("\n".join(session.incoming) + ("\n" if session.incoming else ""), encoding="utf-8")
-    (plan_dir / WRITES).write_text("\n".join(session.writes) + "\n", encoding="utf-8")
-    return dict(stop_reason=stop, seconds=round(time.monotonic() - started, 3), turn_status=turn_status,
-                thread_cli_version=cli_version if isinstance(cli_version, str) else None,
-                server_lines=len(session.incoming), client_writes=len(session.writes), methods=counts)
+        write_outputs(plan, session)
+        hits = sum(1 for line in session.incoming if find_secret(line))
+        out["secret_scan"] = dict(found=hits > 0, lines=hits)
+        if hits:
+            out["secret_warning"] = SECRET_WARNING
 
 
 def take_lock(folder: Path) -> None:
@@ -389,14 +421,15 @@ def record(plan_file: Path, confirm: str, allow_real: bool, test_fake: bool = Fa
     plan = check_record(plan_file, confirm, allow_real, test_fake)
     folder = Path(plan["folder"]).resolve()
     take_lock(folder)  # before the session starts; never removed by this tool except by clean
-    summary = run_session(plan)
-    result = dict(plan_hash=plan["plan_hash"], cli_version=plan["cli_version"],
-                  adapter_verified_version=plan["adapter_verified_version"], model=plan["model"],
-                  result_digest=digest(summary), notes=NOTES, **summary)
-    (folder / RESULT).write_text(json.dumps(result, indent=2), encoding="utf-8")
+    summary: dict = {}
+    try:
+        run_session(plan, summary)
+    finally:  # an unexpected exception still leaves a result next to what was streamed
+        result = dict(plan_hash=plan["plan_hash"], cli_version=plan["cli_version"],
+                      adapter_verified_version=plan["adapter_verified_version"], model=plan["model"],
+                      result_digest=digest(summary), notes=NOTES, **summary)
+        (folder / RESULT).write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
-
-
 def clean(plan_file: Path) -> Path:
     plan = load_plan(plan_file)
     if plan.get("plan_hash") != plan_hash(plan):
@@ -442,6 +475,8 @@ def main(argv: list[str] | None = None) -> int:
                   f"seconds={result['seconds']}")
             print(f"candidate (raw, review and redact before use): {folder / CANDIDATE}")
             print(f"result: {folder / RESULT}")
+            if result.get("secret_warning"):
+                print(f"{result['secret_warning']} ({result['secret_scan']['lines']} line(s))")
         else:
             print(f"deleted {clean(Path(args.plan))}")
         return 0
