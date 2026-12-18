@@ -1,98 +1,90 @@
 # Orchestrating VoidFoundry development
 
-How one Claude Code session runs a team of agents on VoidFoundry so several lanes build at the same time. This is development tooling for this repository, not a VoidFoundry feature. VoidFoundry itself (planning, task contracts, validation) takes over this job once it is ready to build itself.
+How one Claude Code session (the orchestrator) runs VoidFoundry development with two builders working in parallel. This is development tooling for this repository, not a VoidFoundry feature. It was set by the human on 2026-12-16 and replaces the earlier per-round and sprint workflows. Do not redesign it or widen a sprint without the human.
 
-**Current setup (2026-12-16).** Codex is paused until its credit returns, so Claude agents fill every lane. The Codex section below describes how it rejoins; nothing else in this document needs Codex.
+Sources of truth: docs/MILESTONE.md and the milestone files for what to build, docs/IMPLEMENTATION.md for what was built, [docs/TICKETS.md](TICKETS.md) for the ticket board, and the runner's run records for job status. Chat summaries are not a source of truth.
 
 ## Roles
 
-| Role | Model | Does |
+| Role | Who | Does |
 |---|---|---|
-| Lead engineer / orchestrator | Opus 5.5, the main Claude Code session on `D:\SoftwareEng\VoidFoundry` (`main`) | Plans, writes briefs, routes reviews, commits lanes, asks the human before merging into `main`. Does not write feature code. |
-| Backend developer | `implementer` agent, Opus 5.5 | Session lifecycle, runtime, adapters, database and migrations. |
-| Frontend developer | `implementer` agent run with model sonnet | Workbench UI and the UI-facing routes the brief assigns. |
-| Tooling developer | `implementer` agent run with model sonnet | Tests, scripts, docs and agent definitions. |
-| Reviewer | `reviewer` agent, Sonnet 5.5, read-only | Independent review of a branch against its brief and AGENT_STANDARDS. |
-| QA / test-runner | `test-runner` agent, Sonnet 5.5 | Runs the full checks on a candidate and investigates failures. It does not babysit green runs. |
-| Explorer | `explorer` agent, Haiku | Cheap code search for writing briefs. |
+| Orchestrator | The main Claude Code session | Splits milestones into tickets, settles shared interfaces, starts jobs, verifies diffs and checks, commits lane work, reports, asks the human before any merge or push. Writes no feature code. |
+| Claude lane builder | Claude Code `implementer` agent, one at a time | Builds one ticket in the Claude lane worktree and runs that ticket's checks. |
+| Codex lane builder | Codex, `codex exec -m gpt-6.2-sol -s workspace-write -c model_reasoning_effort=medium` | Builds one ticket in the Codex lane worktree and runs that ticket's checks. |
+| Test runner | `test-runner` agent or `scripts/check.ps1`, never a builder | Runs the full validation once on the combined candidate. |
+| Reviewer | `reviewer` agent, read-only | Only for risky tickets (below). Never automatic. |
 
-Models are set in `.claude/agents/`. The `implementer` file pins Opus, so the orchestrator passes `model: sonnet` when it starts a frontend or tooling developer. Change a default by editing the file.
+No nested agents: builders do not start agents. No automatic reviewer and no automatic retries.
 
-## Lanes and worktrees
+## Lanes
 
-Each lane has its own worktree and branch and owns its own files, so lanes never edit the same file.
+Two implementation lanes, each with its own worktree, branch and builder. Each builder has **one active ticket at a time** (not one active ticket for the whole project).
 
-| Lane | Worktree | Branch | Owns |
+| Lane | Builder | Worktree | Branch |
 |---|---|---|---|
-| Backend | `D:\SoftwareEng\VoidFoundry-local` | `c-local` | `backend/app/**` (`sessions.py`, `task_driver.py`, `execution.py`, `validation*.py`, `integrity.py`, `correction.py`, adapters, database), `backend/migrations/**`, and their tests |
-| Frontend | `D:\SoftwareEng\VoidFoundry-ui` | `c5-ui` | `frontend/src/**`, `frontend/tests/**`, `workbench.py` and its tests, UI-facing routes the brief assigns |
-| Tooling and docs | `D:\SoftwareEng\VoidFoundry-tools` | `c-tools` | `backend/tests/conftest.py`, `pytest.ini`, `scripts/**`, `.claude/agents/**`, `docs/TESTING.md`, `docs/ORCHESTRATOR.md`, other docs outside the milestone files |
+| Claude lane | Claude Code | `D:\SoftwareEng\VoidFoundry-local` | `c-local` |
+| Codex lane | Codex | `D:\SoftwareEng\VoidFoundry-ui` | `c5-ui` |
+
+Tickets decide which files a lane touches; the lane name is not a file boundary. A third worktree (`D:\SoftwareEng\VoidFoundry-tools`, `c-tools`) holds tooling and docs tickets and is used only when a ticket is assigned there. A second builder works in parallel only on an independent ticket with separate files and a separate worktree.
+
+## Tickets
+
+Every unit of work is a ticket on [docs/TICKETS.md](TICKETS.md) with:
+
+- **ID and milestone row** it advances (one unfinished item per ticket).
+- **Owner**: Claude or Codex.
+- **Allowed files**: the only files the builder may change. Two active tickets never share a file.
+- **Dependencies**: tickets or interfaces that must exist first.
+- **Check**: the exact command(s) and expected result that prove the ticket works (focused tests, a route call, a build).
+- **Test cost**: builders run only the test file next to what they changed while iterating, run the ticket's focused command once at the end with `-q --tb=short`, and read only the summary and failures. No full suite in a ticket. Codex briefs ask only for the ticket's own test file (and the build when it changes imports); the orchestrator reruns the frontend suite before committing.
+- **Status**: `ready`, `active`, `verify`, `done`, `blocked` or `failed`, with the run ID and candidate commit.
 
 Rules:
 
-- Shared docs (`docs/IMPLEMENTATION.md`, milestone files) may be edited by every lane: each lane adds its own dated entry and the orchestrator keeps both on merge. Milestone rows belong to the lane that does the work.
-- A brief can move a file to another lane, but never to two lanes at once. When a feature needs two lanes (a new API and its UI), the backend lane builds the route first with a typed response; the frontend lane builds against the documented shape in parallel, or from the merged backend branch.
-- Briefs state worktree and branch, files in scope and off limits, what done looks like, tests to add and docs to update. They follow AGENTS.md: no real model calls in tests, synthetic repositories only, no commits.
-- Lanes share one machine's disk and CPU, so timings taken during a run are noisy; say so in reports.
+- Start independent tickets together, one per builder.
+- **Settle shared interfaces first.** When both lanes will depend on an API, a contract ticket defines the request and response shapes (in the ticket or a contract file the backend owns) before either lane builds on it. A builder never builds against an interface that is not written down.
+- When a ticket finishes, the orchestrator verifies its diff (only allowed files touched) and reruns its check itself on the exact tree, commits it on the lane branch, marks it `done`, and the same builder pulls its next `ready` ticket.
+- Fix work for a ticket goes back to the builder who wrote it, resumed with only the findings.
+- **Land one ticket at a time on shared files.** A ticket that changes shared backend code (execution, sessions, validation, review, local worker, database) is verified on its own fixed commit before the next ticket touching those files starts. Never batch several features into one unverified change.
+- **Handoff when a builder cannot run the check** (Codex cannot run pytest in its sandbox on this machine): the builder stops at an exact tree, the orchestrator commits it on the lane branch as-is and runs the ticket's focused command through the runner on that commit. Until the runner reports back, the ticket is `implemented, unverified`, never `done`. The builder may take an unrelated ticket with separate files, but nothing more is stacked on the same shared files while validation is pending.
+- **A red gate stays red.** A later green rerun does not erase a failed check. A failure that is not reproduced or explained is recorded as `UNRESOLVED`. Each intermittent failure gets its own ticket; two failures are never merged into one because they look alike.
+- **Diagnose before fixing.** For an intermittent failure, follow the missing value to the last place it existed. If the logs cannot tell, add one narrow diagnostic at that boundary. Retries and sleeps are not fixes.
 
-## When Codex is available again
+## Running jobs
 
-The human says so; the orchestrator then adds Codex without changing the lane layout.
+Every builder job and test run goes through the runner and is tracked there, not in chat and not by polling.
 
-- Codex builder: GPT-6.2 Sol, run as `codex exec -m gpt-6.2-sol -s workspace-write`. It takes a lane (usually frontend) against an agreed API.
-- Cross-review: GPT-6.2 Sol reviews Claude's backend read-only (`-s read-only`); a Sonnet reviewer reviews Codex's UI. Each builder fixes its own findings.
-- No silent fallback: if a pinned model is unavailable, stop and report; do not switch models. GPT-6.3 Astra is used for a hard integration task only after the local Codex accepts it.
-- Starting Codex uses the human's Codex plan, so it needs the human's yes.
+- Each job has a **run ID, status, log path, deadline and exit code**, recorded in `D:\SoftwareEng\VoidFoundryWorkspaces\runs\<run-id>.json` by the runner, `scripts/run-job.ps1 -RunId <id> -Ticket <id> -Minutes <n> -Command <exe> [-Arguments <string>] [-StdinFile <path>] [-WorkingDirectory <path>] [-RunsDir <path>]`. Status is `running`, `passed`, `failed`, `timeout` or `launch_failed`; the record never contains environment values. The runner resolves `.cmd` and `.ps1` shims (such as `npm` and `codex`), kills the whole process tree at the deadline, refuses a RunId that already has a record (exit 125), and exits with the job's exit code (124 on timeout, 126 if the job could not be launched).
+- A job runs with a deadline. Wait for the job's own exit (a background process with a timeout), never an unbounded loop on a `.done` file. A `.done` file, a commit or an agent's summary is not proof of success or failure; the exit code and the rerun check are.
+- **On failure, timeout or budget limit:** stop that lane, mark the ticket `failed` or `blocked` with the reason, and report it. Do not relaunch. Unrelated work in the other lane continues.
+- Codex specifics: the brief starts with a worktree-authorization block; the run is visible in a Terminal tab; read only the `-o` report, never the raw log; never pass `--dangerously-bypass-approvals-and-sandbox`. Codex cannot run pytest or `git commit` in its sandbox on this machine, so the orchestrator runs its backend checks and commits.
 
-Codex runs:
+## Reviews
 
-- The brief starts with the worktree authorization. Codex otherwise stops because AGENTS.md names the main root.
-- Run it in a visible Terminal tab.
-- Read only the `-o` report. The log stays on disk and is never pasted into a conversation (AGENTS.md: no raw CLI streams).
-- Never pass `--dangerously-bypass-approvals-and-sandbox`.
+An independent reviewer is used only for risky tickets: session execution, permissions and approvals, merge and rollback, scheduling, migrations, and anything that moves branch refs or touches secrets. The ticket says whether it gets a review. Findings go back to the ticket's builder. Everything else is proven by its check.
 
-```powershell
-codex exec -m gpt-6.2-sol -C D:\SoftwareEng\VoidFoundry-ui -s workspace-write -o D:\SoftwareEng\VoidFoundryWorkspaces\codex-task.md "<brief>" > D:\SoftwareEng\VoidFoundryWorkspaces\codex-task.log 2>&1
-```
+## Verification and merging
 
-```powershell
-codex exec -m gpt-6.2-sol -C D:\SoftwareEng\VoidFoundry-local -s read-only -o D:\SoftwareEng\VoidFoundryWorkspaces\codex-review.md "<review brief>" > D:\SoftwareEng\VoidFoundryWorkspaces\codex-review.log 2>&1
-```
+1. Builders run only the affected checks for their ticket.
+2. The orchestrator reruns the ticket's check on the exact tree before committing it.
+3. When a set of tickets forms a candidate, merge the lanes into a combined candidate and run the **full suite once** with the test runner (backend suite, Alembic single head, frontend tests and build). The one command is `scripts/check.ps1 -Path <worktree>`, started through `scripts/run-job.ps1`; it prints the tree fingerprint and writes one summary file next to the run records (see [Verification](TESTING.md)). A green run must be for the exact commit to be merged; any later change invalidates it.
+4. Report: candidate commit, diff summary, exact checks and outcomes, anything unverified.
+5. **Merge into `main` and push only with the human's explicit yes**, each time. Then fast-forward the lane branches to `main`.
 
-## Workflow
+## Checkpoint reports
 
-1. **Pick work.** Read docs/MILESTONE.md and the open rows. Use the explorer to locate the code involved.
-2. **Split into lanes.** Fill as many lanes as there is independent work. Check that briefs share no files.
-3. **Brief and run in parallel.** Start one implementer per lane in the background, each in its own worktree.
-4. **Verify (below).** The orchestrator does not trust a report it has not checked.
-5. **Fix.** Send blocking findings back to the developer who wrote the code. At most two rounds, then ask the human.
-6. **Report.** Per lane: what the branch changes, test results, review findings, what is unverified.
-7. **Integrate.** Lanes stack work on their branches and merge into `main` only at integration points, with the human's yes for each commit, merge and push. Merge with `--no-ff` (backend first when the UI depends on it), keep both doc entries on conflict, run the test-runner on `main`, then fast-forward the lane branches to `main`.
+When asked to reconcile, use only commits, diffs, run records, logs and test result files. Do not launch agents, edit files or rerun tests. Report each lane as `running`, `passed`, `failed` or `unknown`, with the candidate commit, what actually passed and the next action.
 
-```powershell
-git -C D:\SoftwareEng\VoidFoundry-local merge --ff-only main
-```
+## Standing rules
 
-## Verification
-
-- Builders run the tests closest to the change and exercise the flow they touched. They do not run the full suite after every edit.
-- One full suite runs in the background per candidate, on the fast-disk setup in docs/TESTING.md. The test-runner investigates failures; a green run needs no further attention.
-- A second review is for broad or risky changes only: session execution, permissions, approvals, merge, scheduling and migrations. A small, well-tested change gets one review at most.
-- Green checks must be for the exact version merged. If a review fix changes the branch, the earlier pass no longer counts.
-- Reviews follow docs/AGENT_STANDARDS.md: findings by file and line with severity (blocking, should-fix, nit), against `git diff main...<branch>`.
+- No real model calls in VoidFoundry tests (`VF_MODEL_CALL_BUDGET=0`); synthetic repositories only.
+- Never touch Pawns of Divinity or ChampionsInsight.
+- No commits on `main`, no merges, no pushes without the human's yes. Commits on lane branches are allowed once a ticket's check passes.
+- Pinned models; no silent fallback. If a pinned model or a builder's budget is unavailable, stop that lane and report.
+- Test environment: `TEMP`/`TMP` inside `D:\SoftwareEng\VoidFoundryWorkspaces` (or the `VF_TEST_WORKSPACES` root in docs/TESTING.md), `-n 4`.
 
 A new worktree has no `frontend/node_modules`. For frontend checks, link the main checkout's folder temporarily and remove the link afterwards:
 
 ```powershell
 cmd /c mklink /J D:\SoftwareEng\VoidFoundry-ui\frontend\node_modules D:\SoftwareEng\VoidFoundry\frontend\node_modules
 ```
-
-```powershell
-cmd /c rmdir D:\SoftwareEng\VoidFoundry-ui\frontend\node_modules
-```
-
-## Limits
-
-- One writer per lane. Full suites from several lanes at once run slower than alone.
-- Nothing here commits, merges or pushes without the human's yes in the conversation.
-- Never touch managed projects (Pawns of Divinity, ChampionsInsight).

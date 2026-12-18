@@ -12,7 +12,7 @@ Rules:
 - Synthetic fixtures and disposable repositories only. Never touch managed projects (Pawns of Divinity, ChampionsInsight).
 - Never invoke a real model, upload, publish, commit, merge or push. VF_MODEL_CALL_BUDGET stays 0.
 - Never print credentials, raw CLI streams or environments.
-- Run the focused tests for what you changed, with TEMP and TMP set to D:\SoftwareEng\VoidFoundryWorkspaces. Leave the full suite to the test-runner unless the brief asks.
+- Tests, with TEMP and TMP set to D:\SoftwareEng\VoidFoundryWorkspaces: while iterating, run only the test file next to what you changed. Run the ticket's focused command once at the end. Use `-q --tb=short` and read only the summary and failing tests. Never run the full suite; the orchestrator runs it once per combined candidate. Report every red run, even if a later run passed.
 - Update the milestone rows and add a dated docs/IMPLEMENTATION.md entry for what you finished.
 
 Report: changed files, test commands with pass and fail counts, and anything unverified. Do not claim a check you did not run.
