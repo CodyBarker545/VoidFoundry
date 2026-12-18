@@ -2,6 +2,35 @@
 
 Token efficiency is an architectural requirement: Void Foundry should add as little as possible on top of the native coding agents. This file records measurements, the method behind them, and what changed as a result. Raw prompts, model output and CLI streams are never recorded here.
 
+## Supervised native vs Foundry comparison
+
+One small synthetic task (`backend/benchmarks/compare-task.json`, the evaluation suite format, one task), one exact model, one starting commit, two separate disposable copies: Claude Code run natively in copy A, then the same task through Foundry's single-agent session in copy B. Operator command only (`python -m backend.app.compare`), no route. Written by T-BE-24; **not yet run against a real model**, and it never calls one in `prepare`.
+
+**Prepare** (calls no model):
+
+    python -m backend.app.compare prepare --task backend/benchmarks/compare-task.json --model <exact model id> --max-model-calls N --timeout-seconds S [--database PATH]
+
+It builds the repository once with a fixed identity and date (the same files always give the same commit sha), makes two clones without a remote under `VoidFoundryWorkspaces\benchmarks\compare-<random>`, resolves the Claude Code executable Foundry's worker uses (`local.resolve_cli`: `VF_CLAUDE_EXE`, else `tools/node_modules`) and its `--version`, refuses unless that is the adapter's verified version (2.1.347), and writes `plan.json`. The printed summary ends with the plan hash.
+
+**What the human must approve before launch** (all printed by `prepare`): provider and exact model id, call limit, timeout per side, the CLI path and version, the task hash, the start commit, both copy paths, the exact native command line and the Foundry-side rule, the plan hash. Nothing launches without `--confirm <plan hash>`.
+
+**Launch** (the first and only real step):
+
+    set VF_MODEL_CALL_BUDGET=<at least the call limit>
+    python -m backend.app.compare launch --plan PLAN.json --confirm <plan hash> --allow-real
+
+It refuses a wrong hash or an edited plan, a missing `--allow-real`, a budget below the plan's limit, a changed executable, a changed task file, an already launched plan, or either copy changed since prepare (head, working tree, refs). It runs native first, then Foundry, each exactly once with no automatic retry; a failure is recorded as that side's result.
+
+* Native: `claude -p --output-format stream-json --verbose --model <id> --permission-mode acceptEdits --max-turns <N> --settings {"permissions":{"deny":[git push rules]}}`, task prompt on standard input, copy A as working folder, the same scrubbed environment as Foundry's worker (billing keys and `VF_*` removed), output kept in `native-stream.jsonl` (never printed). `acceptEdits` with no permission prompt tool accepts edits and denies every other request immediately.
+* Foundry: one human-driven auto-mode session (also `acceptEdits`, with the approval tool), `SupervisedSessionManager` in `evaluation.py` allows edit requests and denies every other request immediately (`benchmark-policy`), budget units capped by `VF_MODEL_CALL_BUDGET` and the plan, the same timeout, then the exit gate and the same check scripts as the evaluation runner.
+* Not identical, recorded in the plan: native `--max-turns` limits model requests, Foundry's budget counts turns sent (one), and the adapter passes no `--max-turns`, so only the timeout bounds the requests inside Foundry's one turn; Foundry applies an exit gate (edits outside `src/**` are findings), native does not.
+
+**Read the result**: `report.md` (short) and `report.json` next to the plan. Per side: verified or "not verified", seconds to a verified result (total, including start-up, propose and the check scripts), stop reason, calls (native: the CLI's `num_turns`; Foundry: budget units), reported usage (only what the CLI reported; absent stays "not reported", nothing is estimated), the diff against the start commit (capped at 60,000 characters) and the checks. The two diffs are compared for equality; "faster" is named only when both sides verified. One run is one sample: do not conclude from it.
+
+**Clean**: `python -m backend.app.compare clean --plan PLAN.json` deletes only the plan's `compare-*` folder (both copies, source, stream, plan, report) and only if it is a real folder under the workspaces folder holding the tool's marker file. Foundry's `projects` row and session rows stay in the database.
+
+**Tests only**: `--test-fake` (prepare and launch) allows `--cli-path` to a fake `.py` CLI and runs the Foundry side on the mock adapter; without it a fake CLI is refused.
+
 ## 2026-12-16 · First real parallel run: Claude Code and Codex together (local mode)
 
 Operator-approved, one synthetic repository, budget capped at 4 model calls (all 4 used). Planning was a scripted Main Chat reply (no model call). Two independent tasks, Ask mode, concurrency 2: `cooldown` (gameplay_engineer → Claude Code 2.1.347) adds `cooldown_remaining()` to `src/taunt.py`; `taunt_tests` (qa_engineer → Codex 0.178.0, `gpt-6.2-sol`) adds `tests/test_taunt.py`. Commands are denied in task runs; edits are answered by the task contract.
