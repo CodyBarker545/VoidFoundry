@@ -134,9 +134,20 @@ def parse(text: str | None, rules: dict[str, str]) -> tuple[Finding, ...]:
     return output.findings
 
 
-def select(spec, implementer: str, implementer_model: str | None, available) -> Choice:
+def select(spec, implementer: str, implementer_model: str | None, available,
+           provider: str | None = None) -> Choice:
     """A different provider when one is configured for the project and available, the
-    `code_reviewer` preference first; otherwise the implementer's own provider and model."""
+    `code_reviewer` preference first; otherwise the implementer's own provider and model.
+    An explicit `provider` (the operator's choice, already checked against the project's
+    permitted and available providers by the caller) replaces that rule; `same_provider` is
+    still computed from it, so the cross-provider requirement is applied to it unchanged."""
+    if provider is not None:
+        if provider == implementer:
+            return Choice(provider=provider, model=implementer_model, same_provider=True)
+        pref = spec.preferences.get("code_reviewer")
+        model = pref.model if pref is not None and pref.provider == provider else next(
+            (p.model for p in spec.preferences.values() if p.provider == provider and p.model), None)
+        return Choice(provider=provider, model=model, same_provider=False)
     allowed = [p for p in spec.permissions.providers if p in available and p != implementer]
     pref = spec.preferences.get("code_reviewer")
     if pref is not None and pref.provider in allowed:
@@ -146,6 +157,35 @@ def select(spec, implementer: str, implementer_model: str | None, available) -> 
         model = next((p.model for p in spec.preferences.values() if p.provider == other and p.model), None)
         return Choice(provider=other, model=model, same_provider=False)
     return Choice(provider=implementer, model=implementer_model, same_provider=True)
+
+
+NOT_AVAILABLE = "not available (workbench session)"
+
+
+def workbench_contract(spec, project_id: str, session_id: str, base_revision: str):
+    """Minimal read-only review contract for a workbench session, which has no task contract.
+
+    Fields it really has: project id, the session id (as plan_id and task_key), the session's
+    base revision, the policy hash, the limits of the project's execution policy. The reviewer
+    prompt receives only role, title, description, deliverables, acceptance and validation
+    (CONTRACT_FIELDS): the title and description say it is a workbench session and the diff is
+    the branch's committed diff against the base revision; deliverables, acceptance and
+    validation are never invented and read "not available (workbench session)". The write scope
+    is empty (a workbench session has no task write scope; the reviewer is read-only anyway)."""
+    from .execution import Limits, TaskContract, policy_hash
+
+    pol = spec.execution
+    return TaskContract(
+        project_id=project_id, plan_id=session_id, plan_version=0, task_key="workbench_review",
+        role="workbench_reviewer", title="Review of a workbench session's committed changes",
+        description=("An operator-requested read-only review of the committed diff of a workbench session "
+                     "against its base revision. There is no task contract: " + NOT_AVAILABLE + "."),
+        deliverables=(NOT_AVAILABLE,), acceptance=(NOT_AVAILABLE,), validation=(NOT_AVAILABLE,),
+        dependencies=(), write_allow=(), write_task=(), write_deny=(), resources=(), read_hints=(),
+        base_revision=base_revision, policy_hash=policy_hash(spec), profile_version="workbench",
+        fingerprint="workbench:" + session_id,
+        limits=Limits(max_files=pol.max_files, max_file_bytes=pol.max_file_bytes,
+                      max_prompt_chars=pol.max_prompt_chars, timeout=pol.timeout))
 
 
 def needs_cross_provider(policy, files: list[str], lines: int) -> bool:
@@ -184,13 +224,14 @@ def prompt(contract, diff: str, rules: dict[str, str]) -> str:
 
 
 def run(manager, spec, contract, *, policy, task_sid: str, branch: str, revision: str, base: str,
-        implementer: str, implementer_model: str | None, cancel: threading.Event) -> Outcome:
+        implementer: str, implementer_model: str | None, cancel: threading.Event,
+        provider: str | None = None) -> Outcome:
     """One review of `revision` (the task branch's checkpoint commit). Never raises for reviewer
     problems: they come back as a `failed` outcome, which holds the branch."""
     from .sessions import SessionError, session_failure_reason  # sessions imports execution
 
     started = time.monotonic()
-    choice = select(spec, implementer, implementer_model, set(manager.adapters))
+    choice = select(spec, implementer, implementer_model, set(manager.adapters), provider)
 
     def failed(reason: str, sid: str | None = None, usage: dict | None = None) -> Outcome:
         return Outcome(status="failed", reason=reason, session_id=sid, usage=usage,

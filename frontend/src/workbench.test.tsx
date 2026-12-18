@@ -252,7 +252,7 @@ test("help lists the supported commands only", async () => {
   fireEvent.change(composer, { target: { value: "/help" } });
   fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
   const help = screen.getByText(/Ctrl\+Enter sends/).textContent ?? "";
-  expect(help.match(/\/[a-z]+/g)).toEqual(["/help", "/diff", "/cost", "/clear"]);
+  expect(help.match(/\/[a-z]+/g)).toEqual(["/help", "/diff", "/review", "/cost", "/clear"]);
 });
 
 

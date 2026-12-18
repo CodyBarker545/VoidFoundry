@@ -2,6 +2,7 @@ import { EscalationPanel } from "./escalation/EscalationPanel";
 import { IntegrationLink } from "./integrations/Integrations";
 import { ApprovalError, ChangeApproval, type MergeResult, OPERATOR_PREFIX, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
 import { ContextMeter } from "./workbench/ContextMeter";
+import { ReviewPanel, type ReviewRequest } from "./workbench/ReviewPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import "./workbench.css";
@@ -277,6 +278,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   const [panel, setPanel] = useState<Record<string, string>>({});
   const [diffVersion, setDiffVersion] = useState(0);
   const [diff, setDiff] = useState<Record<string, string>>({});
+  const [reviews, setReviews] = useState<Record<string, ReviewRequest>>({});
   const [stateFilter, setStateFilter] = useState("");
   const [providerFilter, setProviderFilter] = useState("");
   const [search, setSearch] = useState("");
@@ -404,6 +406,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       setMessage("");
       if (input === "/clear") setCuts(previous => ({ ...previous, [id]: entries.at(-1)?.sequence ?? 0 }));
       else if (input === "/diff") openDiff();
+      else if (input === "/review" || input.startsWith("/review ")) startReview(input.slice(7).trim());
       else setPanel(previous => ({ ...previous, [id]: input === "/cost" ? "cost" : "help" }));
       return;
     }
@@ -446,6 +449,15 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
     ).then(data => { if (!controller.signal.aborted) setSuggestions(data.entries); }, () => {});
     return () => controller.abort();
   }, [query, url, selected?.branch, selected?.state]);
+
+  function startReview(argument: string) {
+    if (argument && argument !== "claude" && argument !== "codex") {
+      setPanel(previous => ({ ...previous, [id]: "help" }));
+      return;
+    }
+    setReviews(previous => ({ ...previous, [id]: { nonce: (previous[id]?.nonce ?? 0) + 1, provider: argument || undefined } as ReviewRequest }));
+    setPanel(previous => ({ ...previous, [id]: "review" }));
+  }
 
   function openDiff() {
     setDiffVersion(value => value + 1);
@@ -549,15 +561,17 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
               <button disabled={working || ending} onClick={() => end("discard")}>Discard</button>}
           </div>
           <button onClick={openDiff} disabled={!selected.branch}>Session diff</button>
+          <button onClick={() => startReview("")} disabled={!selected.branch || selected.state === "active"}>Review branch</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
           {panel[id] === "diff" && <section className="wb-card" aria-label="Session diff">
             <DiffApproval key={url} url={url} refreshVersion={diffVersion} refreshSession={() => refresh(value => value + 1)} />
             {diff[id] ? <DiffFiles patch={diff[id]} /> : <p>No committed diff available.</p>}
           </section>}
+          {panel[id] === "review" && reviews[id] && <ReviewPanel key={url} url={url} request={reviews[id]} openApproval={openDiff} />}
           {panel[id] === "cost" && <section className="wb-card">
             CLI cost (USD) {selected.telemetry.cli_cost_usd ?? "Unavailable"}
           </section>}
-          {panel[id] === "help" && <p>/help · /diff · /cost · /clear. Ctrl+Enter sends, Esc interrupts, A or D acts on a focused approval.</p>}
+          {panel[id] === "help" && <p>/help · /diff · /review [claude|codex] · /cost · /clear. Ctrl+Enter sends, Esc interrupts, A or D acts on a focused approval.</p>}
         </header>
         <div className="wb-log" aria-label="Session timeline" aria-live="polite">
           {turns.map(turn => <section className="wb-turn" key={turn.key}>

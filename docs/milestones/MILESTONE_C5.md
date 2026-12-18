@@ -35,7 +35,7 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 | `[ ]` | Context meter and compaction |
 | `[~]` mock | The workbench supports /help, /diff, /cost and view-only /clear. 2026-12-16: help lists these supported commands only; other commands remain open. |
 | `[~]` mock | 2026-12-16: the session diff panel shows review attempts, findings, change approval and text-only per-file committed diffs with counts; approval uses the displayed patch hash. Keep branch and Discard remain available. |
-| `[ ]` | `/review`: a read-only review session over the current diff |
+| `[~]` mock | `/review [claude|codex]`: a read-only review session over the kept branch's committed diff (2026-12-18, T-BE-33). Reuses the manual review; optional reviewer provider; workbench sessions get a synthesized read-only contract (acceptance and validation "not available (workbench session)"); panel shows queued, running, passed, failed (findings) or error. Mock adapters only; no real browser render. |
 | `[ ]` | Terminal panel for operator-allowed commands run by the platform in the workspace |
 | `[~]` mock | Open session tabs keep separate drafts and panels. Runtime tests verify independent turns on separate worktrees. |
 | `[~]` mock | Opt-in notifications for new approvals and turn completion in the selected session while the browser document is hidden. |
