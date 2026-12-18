@@ -8,6 +8,7 @@ from fastapi import FastAPI, WebSocket
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.staticfiles import StaticFiles
 
 from . import database as db
 from . import chat, tasks
@@ -28,6 +29,12 @@ from .policy import ROOT
 from .projects import GLOBAL_PROFILES, catalog, register
 from .providers import PROVIDERS
 from .orchestration import Budget, ChatMock, Runs
+
+
+def frontend_dist():
+    """The built frontend, only when VF_SERVE_FRONTEND=1 (production start) and it has been built."""
+    dist = ROOT / "frontend/dist"
+    return dist if os.environ.get("VF_SERVE_FRONTEND") == "1" and (dist / "index.html").is_file() else None
 
 
 def seed(engine, specs=None):
@@ -183,6 +190,13 @@ def create(engine, providers, chat_providers=None, *, worker=None, adapters=None
                 await socket.receive_text()
         except WebSocketDisconnect:
             pass
+
+    dist = frontend_dist()
+    if dist is not None:
+        # Same-origin pages from port 8000 send that Origin; chat.origins() already honours VF_UI_PORT.
+        os.environ["VF_UI_PORT"] = "8000"
+        # Last, so every /api route and websocket above keeps priority over the catch-all.
+        api.mount("/", StaticFiles(directory=dist, html=True), name="frontend")
 
     return api
 
