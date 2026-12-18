@@ -628,7 +628,11 @@ def database(path=None):
         # T-BE-37: in the default rollback-journal mode, UI polling reads failed with "database is
         # locked" while the session event writer committed. WAL lets readers run beside the one
         # writer; the busy timeout makes a second writer wait instead of failing at 5 s.
-        connection.execute("PRAGMA journal_mode=WAL")
+        # WAL is stored in the file, so only the first connection changes it. Switching modes needs
+        # exclusive access and fails at once ("database is locked", the busy timeout is not used)
+        # while another connection is open, so never re-issue it on every connect.
+        if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
         connection.execute(f"PRAGMA busy_timeout={BUSY_SECONDS * 1000}")
 
     return engine
