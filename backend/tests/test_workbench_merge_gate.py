@@ -5,6 +5,7 @@ the merge itself. Disposable repositories, scripted mock adapters and a fake che
 runs (VF_MODEL_CALL_BUDGET=0)."""
 import sys
 import threading
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,11 @@ def test_normal_validated_merge(gate):
     assert row["data"] == dict(revision=tip) and row["actor"] == "local-operator"
 
 
+def lo_pid(w):
+    with Session(w.manager.engine) as s:
+        return s.get(db.AgentSession, w.sid).project_id
+
+
 def lo_engine(w):
     return w.manager.engine
 
@@ -220,8 +226,9 @@ def test_failed_validation_refuses_override_and_merge(gate):
     assert w.view()["workbench_validation"]["state"] == "failed"
     refused = code(w.override())
     assert refused["code"] == "validation_failed" and "cannot bypass a failed check" in refused["detail"]
+    assert w.view()["workbench_validation"]["state"] == "failed"
     assert code(w.approve())["code"] == "validation_failed"
-    assert code(w.merge())["code"] in ("validation_failed", "approval_missing")
+    assert code(w.merge())["code"] == "approval_missing"  # nothing could be approved; the merge-time case is below
     with Session(w.manager.engine) as s:
         assert not s.scalars(select(db.ValidationOverride)).all()
     assert w.audit("merge.validation_override") == []
@@ -245,7 +252,7 @@ def test_running_validation_refuses_override_and_merge(gate):
         running = code(w.override())
         assert running["code"] == "validation_running" and f"still running for {w.tip()[:12]}" in running["detail"]
         assert code(w.approve())["code"] == "validation_running"
-        assert code(w.merge())["code"] in ("validation_running", "approval_missing")
+        assert code(w.merge())["code"] == "approval_missing"
         assert code(w.validate())["code"] == "validation_running"
     finally:
         gate.hold.set()
@@ -288,3 +295,54 @@ def test_validation_routes_are_guarded_and_workbench_only(gate):
     assert bare.post(w.url + "/validate", json=dict(revision=w.tip())).status_code == 403
     assert bare.post(w.url + "/validation-override", json=dict(revision=w.tip(), reason="x")).status_code == 403
     assert code(w.validate("0" * 40))["code"] == "branch_changed"
+
+
+def test_merge_refused_when_the_same_commit_then_fails_validation(gate):
+    for evidence in ("validation", "override"):
+        w = gate.start()
+        if evidence == "validation":
+            validated(w)
+        else:
+            assert w.override().status_code == 201
+        assert w.approve().status_code == 200
+        gate.exit = 1
+        assert w.validate().status_code == 202  # the same commit, validated again: now failing
+        w.settle()
+        assert code(w.merge())["code"] == "validation_failed", evidence
+        gate.exit = 0
+
+
+def test_merge_refused_while_the_same_commit_is_validating_again(gate):
+    for evidence in ("validation", "override"):
+        w = gate.start()
+        if evidence == "validation":
+            validated(w)
+        else:
+            assert w.override().status_code == 201
+        assert w.approve().status_code == 200
+        gate.hold = threading.Event()
+        assert w.validate().status_code == 202
+        try:
+            refused = code(w.merge())
+            assert refused["code"] == "validation_running" and w.tip()[:12] in refused["detail"], evidence
+        finally:
+            gate.hold.set()
+            w.settle()
+            gate.hold = None
+
+
+def test_merge_refused_when_the_passing_review_no_longer_counts(gate):
+    w = gate.start(review=PROTECTED)
+    validated(w)
+    w.Reviewer.script = [reply()]
+    started = w.client.post(w.url + "/review", json=dict(revision=w.tip()))
+    assert started.status_code == 202, started.text
+    worker = w.manager.manual_workers.get(started.json()["review_id"])
+    if worker is not None:
+        worker.join(WAIT)
+    assert w.approve().status_code == 200
+    # The most recent completed review of the commit decides: a later failed one withdraws the pass.
+    with Session(w.manager.engine) as s, s.begin():
+        s.add(db.ManualReview(project_id=lo_pid(w), session_id=w.sid, revision=w.tip(), state="failed",
+                              same_provider=False, findings=[], finished_at=db.now() + timedelta(seconds=5)))
+    assert code(w.merge())["code"] == "cross_provider_review_required"

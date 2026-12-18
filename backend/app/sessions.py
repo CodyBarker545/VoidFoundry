@@ -800,7 +800,6 @@ class SessionManager:
         return self.approval_state(sid, project_id, spec, profiles, target)
 
     def _require_cross_provider(self, sid, spec, binding):
-        row = self.row(sid)
         if spec.validation is None:
             return  # T-BE-34: workbench rows now need the review too (no driver exemption)
         policy = spec.validation.review_policy()
