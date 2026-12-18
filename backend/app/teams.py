@@ -3,8 +3,11 @@ import re
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
+from sqlalchemy import select
 
+from . import database as db
 from .planning import Key, Strict
+from .plans import digest
 from .policy import ROOT
 from .registry import screen
 
@@ -63,3 +66,15 @@ def impact(items, changed, kind):
             if item.category == "functional":
                 roles.update(mapping.get(kind, ["qa_engineer"]))
     return sorted(roles)
+
+
+def approved_team_version(session, project_id) -> int | None:
+    """Newest team version the operator approved (the same rule the team versions API shows as
+    current), or None when no team version has been approved. Read only."""
+    approved = {d.fingerprint for d in session.scalars(select(db.ConfigurationApproval).filter_by(
+        project_id=project_id, target="team", decision="approved"))}
+    for row in session.scalars(select(db.TeamVersion).filter_by(project_id=project_id).order_by(
+            db.TeamVersion.version.desc())):
+        if digest([project_id, "team", row.body, row.fingerprints]) in approved:
+            return row.version
+    return None
