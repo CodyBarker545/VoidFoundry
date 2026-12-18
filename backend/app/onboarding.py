@@ -1,10 +1,11 @@
 """Operator-only registrations and versioned approved sources."""
+import hashlib
 import json
 import os
 import re
 import tempfile
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from pydantic import Field, StrictBool
@@ -18,11 +19,72 @@ from .policy import checked
 from .secretscan import find_secret
 
 
+TEMPLATE_MAX = 65536
+TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
+# Non-authority spec fields a template may set. Everything else is refused, and the fields that
+# would grant permissions or execution are named so the error is unambiguous.
+TEMPLATE_FIELDS = {"marker", "description", "technologies", "sections", "specialties", "execution"}
+TEMPLATE_EXECUTION = {"max_files", "max_file_bytes", "max_prompt_chars", "timeout", "max_attempts"}
+AUTHORITY = {"permissions", "providers", "agent_execution", "best_of_two", "roles", "role_write",
+             "path_classes", "agent_bindings", "allow_full_access", "mode_ceiling", "task_mode",
+             "validation", "assets", "preferences", "profiles", "execution_enabled", "apply_changes"}
+
+
+class Template(Strict):
+    name: str = Field(pattern=r"^[a-z][a-z0-9-]{0,39}$")
+    description: str = Field(min_length=1, max_length=300)
+    sets: dict
+
+
+def refuse_authority(sets):
+    unknown = set(sets) - TEMPLATE_FIELDS
+    nested = set(sets.get("execution") or {}) - TEMPLATE_EXECUTION
+    if unknown or nested:
+        bad = sorted(unknown | nested)
+        kind = "authority" if set(bad) & AUTHORITY else "unsupported"
+        raise ValueError(f"template sets {kind} field(s): {', '.join(bad)}")
+
+
+def relative_path(value):
+    """Same rules as projects.verify_root sections and policy.checked: relative, inside the repo."""
+    if not isinstance(value, str):
+        raise ValueError("template path must be a string")
+    name = PureWindowsPath(value)
+    if (not value.strip("./\\") or name.anchor or name.drive
+            or ".." in name.parts or "\0" in value or find_secret(value)):
+        raise ValueError(f"template path is not a plain relative path: {value!r}")
+
+
+def read_template(path):
+    with Path(path).open("rb") as f:
+        raw = f.read(TEMPLATE_MAX + 1)
+    if len(raw) > TEMPLATE_MAX:
+        raise ValueError("template file too large")
+    template = Template.model_validate_json(raw)
+    if template.name != Path(path).stem:
+        raise ValueError("template name must match its file name")
+    refuse_authority(template.sets)
+    for value in (*template.sets.get("sections", ()), *([template.sets["marker"]] if "marker" in template.sets else [])):
+        relative_path(value)
+    # The real models decide validity; a probe spec must build from the defaults.
+    projects.ProjectSpec(root=Path("."), name="probe", **{**dict(marker=None), **template.sets})
+    return template, hashlib.sha256(raw).hexdigest()
+
+
+def templates():
+    return {t.name: (t, h) for t, h in (read_template(p) for p in sorted(TEMPLATES.glob("*.json")))}
+
+
+def describe_templates():
+    return [dict(name=t.name, description=t.description, sets=t.sets, hash=h) for t, h in templates().values()]
+
+
 class Registration(Strict):
     name: Label
     folder: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$")
     mode: Literal["create", "register"]
-    marker: Label = "README.md"
+    marker: Label | None = None
+    template: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,39}$")
     confirmed: StrictBool
 
 
@@ -30,7 +92,7 @@ def register(session, state, data):
     parent = checked(Path(os.environ.get("VF_PROJECTS_PARENT", "")))
     root = parent / data.folder
     if (not data.confirmed or os.path.isreserved(data.folder) or data.folder.endswith(".")
-            or find_secret(data.name) or find_secret(data.folder) or find_secret(data.marker)
+            or find_secret(data.name) or find_secret(data.folder) or find_secret(data.marker or "")
             or parent != parent.resolve(strict=True)):
         raise ValueError("invalid registration")
     path = projects.catalog_path()
@@ -42,7 +104,17 @@ def register(session, state, data):
             p.name.casefold() == data.name.casefold() for p in state.projects):
         raise ValueError("project conflict")
     create = data.mode == "create"
-    spec = projects.ProjectSpec(root=root, name=data.name, marker=None if create else data.marker)
+    chosen = None
+    if data.template is not None:
+        chosen = templates().get(data.template)
+        if chosen is None:
+            raise ValueError("unknown template")
+    defaults = dict(chosen[0].sets) if chosen else {}
+    marker = data.marker or defaults.pop("marker", None) or "README.md"
+    defaults.pop("marker", None)
+    if find_secret(marker):
+        raise ValueError("invalid registration")
+    spec = projects.ProjectSpec(root=root, name=data.name, marker=None if create else marker, **defaults)
     if create:
         root.mkdir()
     projects.verify_root(spec)
@@ -50,7 +122,8 @@ def register(session, state, data):
     session.add(row)
     session.flush()
     catalog = json.loads(raw)
-    catalog.append(dict(name=spec.name, root=str(root), marker=spec.marker))
+    catalog.append(dict(name=spec.name, root=str(root), marker=spec.marker,
+                        **spec.model_dump(mode="json", include=set(defaults))))
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(json.dumps(catalog, indent=2).encode() + b"\n")
     try:
@@ -64,7 +137,9 @@ def register(session, state, data):
     state.active[pid] = spec
     state.indexes[pid] = index_for(session, pid, spec)
     state.projects = [*state.projects, spec]
-    return {"id": pid}
+    # The catalog model forbids extra fields and the project table has no column for it, so the
+    # template origin is reported here but not stored (it would need a migration).
+    return {"id": pid, **({"template": chosen[0].name, "template_hash": chosen[1]} if chosen else {})}
 
 
 def index_for(session, pid, spec):

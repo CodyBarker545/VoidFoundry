@@ -1,0 +1,12 @@
+{
+  "name": "web-frontend",
+  "description": "A TypeScript and React web frontend. Sets descriptive metadata and execution limits only.",
+  "sets": {
+    "marker": "package.json",
+    "description": "Web frontend project",
+    "technologies": ["typescript", "react", "vitest"],
+    "specialties": ["ui"],
+    "sections": ["src", "tests", "docs"],
+    "execution": {"max_files": 20, "timeout": 240}
+  }
+}

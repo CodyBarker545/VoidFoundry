@@ -1,0 +1,12 @@
+{
+  "name": "python-library",
+  "description": "A Python package with pytest tests. Sets descriptive metadata and execution limits only.",
+  "sets": {
+    "marker": "pyproject.toml",
+    "description": "Python library project",
+    "technologies": ["python", "pytest"],
+    "specialties": ["testing"],
+    "sections": ["src", "tests", "docs"],
+    "execution": {"max_files": 15, "timeout": 180}
+  }
+}
