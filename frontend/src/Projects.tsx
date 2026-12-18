@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import "./projects.css";
+import { ConfigPanel } from "./projects/ConfigPanel";
 
 type Member = { key: string; responsibilities?: string; addendum?: string; preference?: string | null };
 type Requirement = {key:string; summary:string; category:string; status:string; citation:string; owner:string};
@@ -226,5 +227,6 @@ export default function Projects({project,select}:{project:{id:string;name:strin
       <Decisions target="configuration" part={configuration} submit={submit}
         disabled={[req,team,map].some(p=>p?.state!=="approved")}/>
     </section>}
+    <ConfigPanel projectId={project.id} view={view} refresh={()=>query.refetch()}/>
   </fieldset>;
 }

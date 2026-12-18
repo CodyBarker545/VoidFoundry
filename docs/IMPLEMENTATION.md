@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-19 project configuration panel
+
+`frontend/src/projects/ConfigPanel.tsx`, rendered by `Projects.tsx` from the existing `/intelligence` overview, shows each configuration part (requirements, team, roadmap) with version, state and version history; pending parts with their impact (stale requirements, uncovered requirements, changed roadmap items, plan tasks to re-review) and approve or reject buttons that confirm first and then POST `/decisions` with `{target, fingerprint, decision}`; and per-item edits (requirement summary and status, team responsibilities and addendum, roadmap title) POSTed to `/edit` as `{part, version, upsert, remove}`. Provider allowlist and per-role provider class preferences are shown locked with "Changed in the permissions workflow" and no inputs. Backend 409 and 422 detail is shown bounded to 400 characters; the overview refreshes after every request. Gaps: the overview does not report when or by whom a part was decided. Checked: config-panel, projects and app frontend tests 11 passed, build passed, test_intelligence 24 passed. Not opened against a running backend.
+
 ## December 17, 2026 - T-BE-16 provider management, read-only
 
 `provider_admin.py` adds `GET /api/providers/overview`: per provider availability, CLI version verified against the adapter fixture version, default model, projects allowing it, the newest categorized turn failure in the last 7 days with the fixed operator sentence from T-BE-11 (unknown codes show category `other` and no message, never raw provider text), recent session and failure counts, and the shared model-call budget. Status reuses the existing locked, threaded probes; no model session starts. Settings shows one card per provider; Resources' Refresh stays the page's only button. Built by Codex; checked by the orchestrator: provider_admin plus providers, adapters, failure_reasons, chat and resources 130 passed, frontend suite 202 passed, build passed.
