@@ -1,0 +1,43 @@
+{
+  "name": "feature-with-review",
+  "description": "Design note, implementation, tests, then a review by a different provider's reviewer role.",
+  "placeholders": {
+    "goal": {"label": "Feature to build", "max_length": 300},
+    "constraints": {"label": "Constraints or non-goals", "max_length": 300}
+  },
+  "objective": "Build: {goal}",
+  "tasks": [
+    {
+      "key": "design", "role": "engineering_lead", "title": "Write a short design note",
+      "description": "Describe how to build: {goal}. Constraints: {constraints}. List the files to change, the interfaces and the risks. Do not write production code.",
+      "dependencies": [],
+      "deliverables": ["A design note of at most one page"],
+      "acceptance": ["The note names the files, interfaces and risks", "The note respects the stated constraints"],
+      "validation": ["Operator reads the note before implementation is approved"]
+    },
+    {
+      "key": "implement", "role": "engineering_lead", "title": "Implement the feature",
+      "description": "Implement the design for: {goal}. Follow the design note and the constraints: {constraints}.",
+      "dependencies": ["design"],
+      "deliverables": ["The implementation as a reviewable change"],
+      "acceptance": ["The change matches the design note", "No changes outside the files named in the note"],
+      "validation": ["The project builds and existing tests still pass"]
+    },
+    {
+      "key": "tests", "role": "qa_engineer", "title": "Add tests",
+      "description": "Add automated tests for: {goal}. Cover the normal path, the main failure path and the constraints: {constraints}.",
+      "dependencies": ["implement"],
+      "deliverables": ["New automated tests"],
+      "acceptance": ["Each acceptance point of the design has a test", "All tests pass"],
+      "validation": ["Run the new tests and the touched module's tests"]
+    },
+    {
+      "key": "review", "role": "code_reviewer", "title": "Cross-provider review",
+      "description": "Review the implementation and tests for: {goal}. Check correctness, the constraints ({constraints}) and test quality. Report findings by file and line. Do not edit code.",
+      "dependencies": ["tests"],
+      "deliverables": ["A review with findings by file and line"],
+      "acceptance": ["Every finding cites a file and line", "The review states whether the change is ready"],
+      "validation": ["Operator confirms the reviewer ran on a different provider than the implementer"]
+    }
+  ]
+}

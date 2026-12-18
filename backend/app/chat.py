@@ -27,7 +27,8 @@ from . import database as db
 from . import orchestration as orch
 from .planning import Key, Label, Strict
 from .plans import (MANDATORY_APPROVALS, PlanBody, PlanPatch, PlanRejected, apply_patch,
-                    approval_state, diff, fingerprints, parse_proposal, store_version)
+                    approval_state,
+                    fingerprints, parse_proposal, save_plan)
 from .projects import Preference
 from .providers import Request as ProviderRequest
 from .secretscan import find_secret
@@ -173,25 +174,12 @@ def router(engine):
         return s.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all() if plan else []
 
     def store_plan(s, pid, cid, body, message_id):
-        plan, before = current_plan(s, cid)
-        if before == body:
+        saved = save_plan(s, pid, cid, body, message_id)
+        if saved is None:
             return None
-        if plan is None:
-            plan = db.Plan(project_id=pid, conversation_id=cid, current_version=0)
-            s.add(plan)
-            s.flush()
-        changes = diff(before, body)
-        prior = approvals_of(s, plan)
-        if before is not None:
-            old_state = approval_state(before, prior)
-            new_state = approval_state(body, prior)
-            changes["invalidated_approvals"] = [k for k, v in old_state.items()
-                                                if v == "approved" and new_state.get(k) != "approved"]
-        else:
-            changes["invalidated_approvals"] = []
-        version = store_version(s, db.PlanVersion, plan, body, changes, plan_id=plan.id, message_id=message_id)
+        version, changes = saved
         carry_traces(s, pid, version)
-        return dict(version=plan.current_version, changes=changes)
+        return dict(version=version.version, changes=changes)
 
     def plan_view(s, cid, request, spec):
         plan, body = current_plan(s, cid)

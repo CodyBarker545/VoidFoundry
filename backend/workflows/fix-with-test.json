@@ -1,0 +1,35 @@
+{
+  "name": "fix-with-test",
+  "description": "Reproduce a problem with a failing test, fix it, then verify the fix and the wider suite.",
+  "placeholders": {
+    "goal": {"label": "Problem to fix", "max_length": 300},
+    "area": {"label": "Area or module most likely involved", "max_length": 120}
+  },
+  "objective": "Fix: {goal}",
+  "tasks": [
+    {
+      "key": "reproduce", "role": "qa_engineer", "title": "Reproduce with a failing test",
+      "description": "Write the smallest automated test that fails because of this problem: {goal}. Start from {area}. Do not change production code in this task.",
+      "dependencies": [],
+      "deliverables": ["A new test that fails for the reported reason"],
+      "acceptance": ["The test fails before any fix and its failure message names the problem"],
+      "validation": ["Run the new test alone and record that it fails"]
+    },
+    {
+      "key": "fix", "role": "engineering_lead", "title": "Fix the problem",
+      "description": "Make the failing test pass with the smallest correct change. Goal: {goal}. Keep changes inside {area} unless the test shows the cause is elsewhere.",
+      "dependencies": ["reproduce"],
+      "deliverables": ["A minimal code change"],
+      "acceptance": ["The new test passes", "No unrelated files are modified"],
+      "validation": ["Run the new test and the tests of the touched module"]
+    },
+    {
+      "key": "verify", "role": "qa_engineer", "title": "Verify the fix and regressions",
+      "description": "Confirm that the fix resolves: {goal}. Run the wider suite for {area} and report any regression or flaky result.",
+      "dependencies": ["fix"],
+      "deliverables": ["A short verification report"],
+      "acceptance": ["The new test passes", "No previously passing test fails"],
+      "validation": ["Run the full test suite for the touched area and record the result"]
+    }
+  ]
+}
