@@ -34,7 +34,7 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 | `[ ]` | Reusable workflow management (templates of plan shapes) |
 | `[ ]` | Reusable project templates (onboarding presets) 2026-12-17: three built-in presets (python-library, web-frontend, godot-game) in backend/templates, GET /api/projects/templates, optional `template` on register, and a template select with preview on the registration form (T-BE-23). Templates set only marker, description, technologies, specialties, sections and execution limits; any authority field is rejected at load. Not done: the template origin is returned by register but not stored (the catalog model forbids extra fields and the project table has no column, so it needs a migration); templates carry no validation commands (they need absolute local program paths). |
 | `[ ]` | Documentation maintenance |
-| `[ ]` | Packaging and startup improvements |
+| `[ ]` | Packaging and startup improvements 2026-12-17: `scripts/start.ps1` (preflight, migrate, backend and frontend with logs in var/logs, Ctrl+C stops exactly those; `-Production` serves the built frontend from the backend on port 8000 behind `VF_SERVE_FRONTEND=1`) and the read-only `python -m backend.app.doctor` (T-BE-29). Not done: installer or packaged executable, start.ps1 not run end to end by tests. |
 
 ## Technical requirements
 Benchmarks run by an operator command with fixed budgets and repetitions, never by an agent. Results keyed by profile revision, provider, model and configuration version.
