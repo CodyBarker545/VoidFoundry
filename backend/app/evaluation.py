@@ -227,6 +227,7 @@ class Attempt(Strict):
     usage: dict[str, JsonValue]
     session_id: str | None = None
     stop: bool = False
+    findings: list[str] = []  # exit-gate findings (capped), supervised comparison only
     branch: str | None = None  # kept session branch (only when the caller supplied the repository)
     revision: str | None = None
 
@@ -236,10 +237,12 @@ def attempt(engine: Engine, manager: SessionManager, workdir: Path, task: Task, 
     """One attempt. With `repo` (the supervised comparison) the caller owns an existing repository: it is
     used as is, and neither it nor the session branch is deleted, so the result can be inspected."""
     started, sid, root, project_id, kept_branch, kept_revision = clock(), None, None, None, None, None
+    finding_texts: list[str] = []
 
     def done(outcome, checks, usage=None, stop=False):
         return Attempt(outcome=outcome, checks=checks, seconds=round(max(0.0, clock() - started), 3),
-                       usage=usage or {}, session_id=sid, stop=stop, branch=kept_branch, revision=kept_revision)
+                       usage=usage or {}, session_id=sid, stop=stop, branch=kept_branch, revision=kept_revision,
+                       findings=finding_texts)
 
     try:
         root = repo if repo is not None else make_repo(workdir, task)
@@ -267,7 +270,9 @@ def attempt(engine: Engine, manager: SessionManager, workdir: Path, task: Task, 
         row = manager.row(sid)
         usage = reported(row.usage, provider)
         files = len(result["manifest"]["files"]) if result else 0
-        findings = len(result["findings"]) if result and "findings" in result else len(result["violations"]) if result else 0
+        found = result["findings"] if result and "findings" in result else result["violations"] if result else []
+        findings = len(found)
+        finding_texts = [json.dumps(f, default=str, sort_keys=True)[:200] for f in found[:MAX_FAILING]]
         if result is None or row.outcome not in KEPT:
             return done("failed", dict(passed=0, failed=len(task.verify), failing=["no_change"], findings=findings,
                                        files_changed=files), usage)

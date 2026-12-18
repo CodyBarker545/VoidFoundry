@@ -309,3 +309,175 @@ def test_main_command_flow_and_refusals(rig, monkeypatch, capsys):
     assert "clean --plan" in capsys.readouterr().out
     assert cmp.main(["clean", "--plan", str(plan_file)]) == 0
     assert not plan_file.parent.exists()
+
+
+# ------------------------------------------------------------ review fix round
+
+def resign(plan_file, plan, **over):
+    data = dict(plan, **over)
+    for key in [k for k, v in over.items() if v is None]:
+        del data[key]
+    data["plan_hash"] = cmp.plan_hash({k: v for k, v in data.items() if k != "plan_hash"})
+    plan_file.write_text(json.dumps(data), encoding="utf-8")
+    return data
+
+
+def test_same_request_cap_on_both_sides(rig, monkeypatch):
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
+    plan_file, plan = prep(rig)
+    assert plan["foundry_command"][-2:] == ["--max-turns", "4"] and plan["native_command"][-4:-2] == ["--max-turns", "4"]
+    report = launch(plan_file, plan)
+    [call] = calls(rig["fake"])
+    assert call["argv"][call["argv"].index("--max-turns") + 1] == "4"
+    assert report["native"]["max_turns"] == report["foundry"]["max_turns"] == 4
+    assert report["foundry"]["launch_tail"] == ["--max-turns", "4"]  # what the Foundry adapter appends
+    assert "--max-turns" in plan_file.read_text(encoding="utf-8")
+    assert "agentic turns, not API requests" in report["notes"][0]
+
+
+def test_capped_adapter_argv_matches_the_plan_template(monkeypatch):
+    """The real adapter plus the cap builds exactly the argv the plan shows (session id aside)."""
+    from types import SimpleNamespace
+    from backend.app.adapters.wire import Wire
+    seen = []
+
+    def capture(self, ctx, argv):
+        seen.append(argv)
+        raise RuntimeError("stop before any process")
+
+    monkeypatch.setattr(Wire, "launch", capture)
+    adapter = cmp.CappedClaudeAdapter(4)
+    sid = "12345678-1234-5678-1234-567812345678"
+    ctx = SimpleNamespace(mode="auto", mode_ceiling="auto", local=True, model="claude-test-model", effort=None,
+                          ref=SimpleNamespace(session_id=sid))
+    with pytest.raises(RuntimeError):
+        list(adapter.start(ctx))
+    argv = [sid if a == "<session-uuid>" else a for a in cmp.foundry_command("claude-test-model", 4)]
+    assert seen[0][1:] == argv[1:]
+    assert adapter.launch_tail == ["--max-turns", "4"]
+
+
+def test_fake_cli_must_be_a_script(rig):
+    exe = rig["tmp"] / "claude.exe"
+    exe.write_text("x", encoding="utf-8")
+    with pytest.raises(ev.Refused, match="never an executable"):
+        prep(rig, cli_path=str(exe))
+
+
+def test_second_launch_after_a_crash_is_refused_by_the_lock(rig, monkeypatch):
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
+    plan_file, plan = prep(rig)
+
+    def boom(*a, **k):
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr(cmp, "run_foundry", boom)
+    with pytest.raises(RuntimeError):
+        launch(plan_file, plan)
+    assert (Path(plan["folder"]) / cmp.LOCK).is_file() and len(calls(rig["fake"])) == 1
+    with pytest.raises(ev.Refused, match="launched.lock"):
+        launch(plan_file, plan)
+    assert len(calls(rig["fake"])) == 1  # native did not run again
+    with pytest.raises(ev.Refused, match="launched.lock"):
+        cmp._take_lock(Path(plan["folder"]))
+
+
+def test_default_database_is_inside_the_plan_folder_and_never_the_app_database(rig, monkeypatch):
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
+    app_db = rig["tmp"] / "app.db"
+    monkeypatch.setenv("VF_DATABASE", str(app_db))
+    plan_file, plan = prep(rig, database=None)
+    folder = Path(plan["folder"])
+    assert Path(plan["database"]).parent == folder and Path(plan["database"]).is_file()
+    assert not app_db.exists()
+    launch(plan_file, plan)
+    engine = db.database(Path(plan["database"]))
+    try:
+        with Session(engine) as s:
+            assert s.scalar(select(db.AgentSession.id)) is not None
+    finally:
+        engine.dispose()
+    assert not app_db.exists()
+    # Naming the app database is refused at prepare and at launch.
+    shutil_copy = rig["tmp"] / "x.db"
+    shutil_copy.write_bytes(Path(plan["database"]).read_bytes())
+    monkeypatch.setenv("VF_DATABASE", str(shutil_copy))
+    with pytest.raises(ev.Refused, match="app database"):
+        prep(rig, database=str(shutil_copy))
+    plan_file2, plan2 = prep(rig)
+    data = resign(plan_file2, plan2, database=str(shutil_copy))
+    with pytest.raises(ev.Refused, match="app database"):
+        launch(plan_file2, data)
+
+
+def test_plan_commands_and_missing_keys_are_clean_refusals(rig, monkeypatch):
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
+    plan_file, plan = prep(rig)
+    data = resign(plan_file, plan, native_command=[*plan["native_command"], "--dangerously-skip-permissions"])
+    with pytest.raises(ev.Refused, match="command line"):
+        launch(plan_file, data)
+    data = resign(plan_file, plan, foundry_command=plan["foundry_command"][:-2])
+    with pytest.raises(ev.Refused, match="command line"):
+        launch(plan_file, data)
+    for key in ("copies", "native_command", "cli_path", "database", "max_model_calls"):
+        data = resign(plan_file, plan, **{key: None})
+        with pytest.raises(ev.Refused, match="missing a field"):
+            launch(plan_file, data)
+    assert calls(rig["fake"]) == []
+    # A real-run plan (no --test-fake) refuses when Foundry's resolved executable differs from the plan's.
+    other = write_fake(rig["tmp"] / "fake2")
+    monkeypatch.setattr(cmp, "resolve_cli", lambda name: [str(rig["fake"].resolve())])
+    real_file, real_plan = cmp.prepare(TASK, model="claude-test-model", max_calls=4, timeout=60,
+                                       database=rig["database"], workdir=rig["work"])
+    monkeypatch.setattr(cmp, "resolve_cli", lambda name: [str(other.resolve())])
+    with pytest.raises(ev.Refused, match="executable changed"):
+        launch(real_file, real_plan, test_fake=False)
+    assert calls(rig["fake"]) == [] and calls(other) == []
+
+
+def test_gate_findings_and_notes_are_reported(rig, monkeypatch):
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
+    data = json.loads(TASK.read_text(encoding="utf-8"))
+    data["tasks"][0]["mock_script"][0].append({"edit": "docs_extra.md", "content": "outside src\n"})
+    task_file = rig["tmp"] / "task-outside.json"
+    task_file.write_text(json.dumps(data), encoding="utf-8")
+    plan_file, plan = cmp.prepare(task_file, model="claude-test-model", max_calls=4, timeout=60,
+                                  database=rig["database"], cli_path=str(rig["fake"]), test_fake=True,
+                                  workdir=rig["work"])
+    report = launch(plan_file, plan)
+    foundry = report["foundry"]
+    assert foundry["outcome"] == "failed" and foundry["gate_findings"] and foundry["failed_only_on_findings"]
+    assert foundry["stop_reason"] == "failed" and report["native"]["verified"]
+    assert any("only on exit-gate findings" in n for n in report["notes"])
+    markdown = (Path(plan["folder"]) / cmp.REPORT_MD).read_text(encoding="utf-8")
+    assert "Foundry gate findings" in markdown and "Gate findings" in markdown
+
+
+def test_timeout_note_and_kill_errors_do_not_stop_the_report(rig, monkeypatch):
+    class Dead:
+        pid = 1
+
+        def kill(self):
+            raise OSError("gone")
+
+    with monkeypatch.context() as inner:
+        inner.setattr(cmp.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no taskkill")))
+        cmp._kill_tree(Dead())  # swallowed
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
+    plan_file, plan = prep(rig)
+    original = cmp.run_native
+
+    def timed_out(*a, **k):
+        side = original(*a, **k)
+        return dict(side, stop_reason="timeout")
+
+    monkeypatch.setattr(cmp, "run_native", timed_out)
+    report = launch(plan_file, plan)
+    assert any("timed out and was killed" in n for n in report["notes"])
+
+
+def test_clean_command_says_what_it_leaves(rig, monkeypatch, capsys):
+    plan_file, plan = prep(rig)
+    assert cmp.main(["clean", "--plan", str(plan_file)]) == 0
+    out = capsys.readouterr().out
+    assert "not deleted" in out and "worktree" in out and "rows" in out
