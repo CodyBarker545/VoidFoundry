@@ -561,7 +561,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
               <button disabled={working || ending} onClick={() => end("discard")}>Discard</button>}
           </div>
           <button onClick={openDiff} disabled={!selected.branch}>Session diff</button>
-          <button onClick={() => startReview("")} disabled={!selected.branch || selected.state === "active"}>Review branch</button>
+          <button onClick={() => startReview("")} disabled={!selected.branch || selected.state !== "ended" || (selected.outcome !== "proposed" && selected.outcome !== "blocked")}>Review branch</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
           {panel[id] === "diff" && <section className="wb-card" aria-label="Session diff">
             <DiffApproval key={url} url={url} refreshVersion={diffVersion} refreshSession={() => refresh(value => value + 1)} />

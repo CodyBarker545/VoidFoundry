@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app import database as db
-from backend.app import main
+from backend.app import main, review as rv
 from backend.app.adapters.mock import MockAdapter
 from backend.app.gitsafe import git
 from backend.tests.test_local import lo  # noqa: F401 - fixture
@@ -40,13 +40,19 @@ def wb(lo, monkeypatch):
     class Claude(Reviewer):
         label = "claude"
 
-    def build(providers=("mock", "codex", "claude"), adapters=None):
+    def build(providers=("mock", "codex", "claude"), adapters=None, implementer="mock"):
         spec = lo.make(mode_ceiling="auto")
         spec = spec.model_copy(update=dict(permissions=spec.permissions.model_copy(update=dict(providers=tuple(providers)))))
         monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "0")
         monkeypatch.setenv("VF_SCHEDULER", "0")
         monkeypatch.setattr(main, "catalog", lambda: [spec])
-        app = main.create(lo.engine, {}, adapters=adapters or {"mock": Implementer, "codex": Reviewer, "claude": Claude},
+        made = []
+
+        def codex():  # a codex implementer session first, then codex reviewers
+            made.append(1)
+            return Implementer() if implementer == "codex" and len(made) == 1 else Reviewer()
+
+        app = main.create(lo.engine, {}, adapters=adapters or {"mock": Implementer, "codex": codex, "claude": Claude},
                           local_worker=lo.local)
         client = TestClient(app, base_url="http://localhost", headers=HEADERS)
         client.__enter__()
@@ -54,12 +60,12 @@ def wb(lo, monkeypatch):
 
     clients = []
 
-    def start(edit="src/feature.py", content="value = 1\n", keep=True, **kw):
-        client = build(**kw)
+    def start(edit="src/feature.py", content="value = 1\n", keep=True, implementer="mock", **kw):
+        client = build(implementer=implementer, **kw)
         clients.append(client)
         Implementer.script = [[{"edit": edit, "content": content}]]
         base = f"/api/projects/{lo.pid}/sessions"
-        row = client.post(base, json={"provider": "mock", "mode": "auto"}).json()
+        row = client.post(base, json={"provider": implementer, "mode": "auto"}).json()
         url = f"{base}/{row['id']}"
         assert client.post(url + "/messages", json={"text": "write one file"}).json()["outcome"] == "completed"
         if keep:
@@ -123,31 +129,50 @@ def test_provider_argument_picks_the_reviewer(wb):
 
 
 def test_choosing_the_implementers_own_provider_is_recorded_as_same_provider(wb):
-    w = wb()
-    started = w.post("mock")
+    w = wb(implementer="codex")
+    started = w.post("codex")
     assert started.status_code == 202, started.text
     with Session(w.client.app.state.sessions.engine) as s:
         record = s.scalar(select(db.ManualReview))
-        assert (record.provider, record.same_provider) == ("mock", True)
+        assert (record.provider, record.same_provider) == ("codex", True)
     w.finish(started.json()["review_id"])
 
 
 def test_a_chosen_same_provider_does_not_bypass_the_protected_path_rule(wb):
-    w = wb(edit="pyproject.toml", content="[project]\nname='changed'\n")
-    refused = w.post("mock")
+    w = wb(edit="pyproject.toml", content="[project]\nname='changed'\n", implementer="codex")
+    refused = w.post("codex")
     assert detail(refused)["code"] == "no_other_provider"
     assert "another provider" in detail(refused)["detail"]
     with Session(w.client.app.state.sessions.engine) as s:
         assert s.scalar(select(db.ManualReview)) is None
-    w.Reviewer.script = [reply()]
-    assert w.finish(w.post("codex").json()["review_id"])["state"] == "passed"
+    w.Claude.script = [reply()]
+    assert w.finish(w.post("claude").json()["review_id"])["state"] == "passed"
+
+
+def test_run_time_recheck_fails_closed_when_select_turns_into_same_provider(wb, monkeypatch):
+    w = wb(edit="pyproject.toml", content="[project]\nname='changed'\n")
+    real, calls = rv.select, []
+
+    def select(*args, **kw):
+        calls.append(1)  # the request-time check sees the real choice; the worker's recheck sees same_provider
+        choice = real(*args, **kw)
+        return choice if len(calls) == 1 else rv.Choice(provider="mock", model=None, same_provider=True)
+
+    monkeypatch.setattr(rv, "select", select)
+    started = w.post()
+    assert started.status_code == 202, started.text
+    done = w.finish(started.json()["review_id"])
+    assert len(calls) == 2 and done["state"] == "failed"
+    assert "needs a reviewer from another provider" in done["reason"]
+    assert not w.seen  # no reviewer session ever started
 
 
 def test_provider_must_be_permitted_available_and_known(wb):
     w = wb(providers=("mock", "codex"))
     refused = w.post("claude")
     assert detail(refused)["code"] == "provider" and "claude is not a permitted" in detail(refused)["detail"]
-    assert w.client.post(w.url + "/review", json=dict(revision=w.tip, provider="gemini")).status_code == 422
+    for bad in ("gemini", "mock"):
+        assert w.client.post(w.url + "/review", json=dict(revision=w.tip, provider=bad)).status_code == 422
     unavailable = wb(providers=("mock", "codex", "claude"), adapters={"mock": w.client.app.state.sessions.adapters["mock"]})
     assert detail(unavailable.post("codex"))["code"] == "provider"
 

@@ -105,9 +105,9 @@ test("backend refusals are shown verbatim", async () => {
 });
 
 test("a 422 from the backend shows its message", async () => {
-  fake({ start: () => ({ status: 422, body: { detail: [{ msg: "Input should be 'claude', 'codex' or 'mock'" }] } }) });
+  fake({ start: () => ({ status: 422, body: { detail: [{ msg: "Input should be 'claude' or 'codex'" }] } }) });
   await command("/review");
-  expect((await screen.findByRole("alert")).textContent).toBe("Input should be 'claude', 'codex' or 'mock'");
+  expect((await screen.findByRole("alert")).textContent).toBe("Input should be 'claude' or 'codex'");
 });
 
 test("no committed diff yet is stated plainly and nothing is posted", async () => {
@@ -115,6 +115,14 @@ test("no committed diff yet is stated plainly and nothing is posted", async () =
   await command("/review");
   expect((await screen.findByRole("alert")).textContent).toContain("No committed diff yet");
   expect(posts(calls)).toHaveLength(0);
+});
+
+test("an active session whose review read has no approval shows the no-diff guidance and posts nothing", async () => {
+  const calls = fake({ approval: null });
+  await command("/review codex");
+  expect((await screen.findByRole("alert")).textContent).toBe("No committed diff yet. Keep the branch first, then run /review.");
+  expect(posts(calls)).toHaveLength(0);
+  expect((screen.getByRole("button", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 test("polling stops on a terminal state", async () => {

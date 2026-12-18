@@ -52,7 +52,7 @@ class ResolveEscalation(Strict):
 class ManualReviewRequest(Strict):
     revision: str = Field(pattern=r"^[0-9a-f]{40}$")
     # Optional reviewer choice; it must be a permitted, available provider (checked in the manager).
-    provider: Literal["claude", "codex", "mock"] | None = None
+    provider: Literal["claude", "codex"] | None = None
 
 
 class ApproveChange(Strict):
