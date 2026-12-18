@@ -28,7 +28,7 @@ C (session manager, contracts, local mode) and C.5 (workbench). B.5 tool recomme
 | `[ ]` | Operator-owned hooks for agent sessions (project hooks stay data) |
 | `[ ]` | Approved external development tools (linters, formatters, test runners) as typed invocations |
 | `[ ]` | Asset browsing |
-| `[ ]` | Three.js model inspection |
+| `[ ]` | Three.js model inspection (first slice: inline preview of a branch `.glb` on the Changes card; no inspection data or Assets page yet) |
 | `[ ]` | Animation playback |
 | `[ ]` | Source-to-runtime asset traceability (for example `.blend` → `.glb`) |
 | `[ ]` | Asset dependency inspection |
@@ -75,7 +75,7 @@ All rows `[x]` on synthetic projects; no managed project tool executed.
 C, C.5 (B.5 optional). Feeds F and G.
 
 ## Current implementation status
-Not started. Assets nav entry is disabled. Pawns tooling is inventoried in [PAWNS.md](../PAWNS.md) only.
+First slice only (2026-12-17, T-BE-25): a `.glb` that a kept task branch adds or modifies is listed on its Changes card (path, size, sha256, GLB header check) and previewed inline with three.js (orbit, zoom, reset), read from the branch with `git cat-file`. This is a derived listing, no table, read-only. Still not built: the asset exit with manifest and provenance, per-asset approval bound to hash, placement, generation tools, the Assets page, animation, non-GLB formats. The Assets nav entry is disabled. Pawns tooling is inventoried in [PAWNS.md](../PAWNS.md) only.
 
 ## Remaining work
 All.
