@@ -624,7 +624,8 @@ class SessionManager:
         return row, WorkspaceRef.model_validate(row.workspace)
 
     # ------------------------------------------------------------ manual review (T-BE-9, contract section 8)
-    def start_manual_review(self, sid: str, project_id: str, spec, revision: str) -> dict:
+    def start_manual_review(self, sid: str, project_id: str, spec, revision: str,
+                            provider: str | None = None) -> dict:
         """Operator-requested review of the kept branch's current tip. Every precondition is checked
         and the "running" record created under `merge_lock` (the lock that already serializes the
         other branch actions, so a merge or discard cannot slip between the tip check and the
@@ -634,8 +635,12 @@ class SessionManager:
         with self.merge_lock:
             spec = self.projects.get(project_id, spec)
             row, ref = self.kept(sid, project_id)
-            if not row.execution_id:
-                raise SessionError("state", "only a task branch can be reviewed")
+            # A workbench session (no execution) is reviewed too: it has no task contract and no
+            # validation concept, so a read-only contract is synthesized (review.workbench_contract)
+            # and "a passing validation" is not required for it.
+            workbench = not row.execution_id
+            if provider is not None and (provider not in spec.permissions.providers or provider not in self.adapters):
+                raise SessionError("provider", f"{provider} is not a permitted and available provider for this project")
             try:
                 tip = localmode.branch_tip(spec.root, ref.branch)
             except (GitError, ValueError):
@@ -644,7 +649,7 @@ class SessionManager:
                 raise SessionError("branch_changed", "the branch changed since it was shown; reload it")
             with Session(self.engine) as s:
                 attempt = None
-                if spec.validation is not None:
+                if spec.validation is not None and not workbench:
                     attempt = s.scalar(select(db.ValidationRun.attempt).filter_by(
                         session_id=sid, revision=revision, passed=True).order_by(db.ValidationRun.attempt.desc()).limit(1))
                     if attempt is None:
@@ -659,10 +664,13 @@ class SessionManager:
                             db.ReviewRun.session_id == sid, db.ReviewRun.revision == revision,
                             db.ReviewRun.status.in_(done)).limit(1))):
                     raise SessionError("already_reviewed", "this revision already has a completed review")
-                execution = s.get(db.TaskExecution, row.execution_id)
-                contract = TaskContract.model_validate(execution.contract)
+                if workbench:
+                    contract = review.workbench_contract(spec, project_id, sid, row.base_revision)
+                else:
+                    execution = s.get(db.TaskExecution, row.execution_id)
+                    contract = TaskContract.model_validate(execution.contract)
             policy = spec.validation.review_policy() if spec.validation is not None else ReviewPolicy().effective()
-            choice = review.select(spec, row.provider, row.model, set(self.adapters))
+            choice = review.select(spec, row.provider, row.model, set(self.adapters), provider)
             if choice.same_provider:
                 try:
                     _, files, lines = review.branch_diff(spec.root, row.base_revision, revision)
@@ -681,7 +689,7 @@ class SessionManager:
             worker = threading.Thread(
                 target=self._manual_review, daemon=True, name=f"vf-review-{review_id[:8]}",
                 args=(review_id, spec, contract, policy, ref.branch, revision, row.base_revision,
-                      row.provider, row.model, sid))
+                      row.provider, row.model, sid, provider))
             self.manual_workers[review_id] = worker
             try:
                 worker.start()
@@ -694,12 +702,13 @@ class SessionManager:
                     trigger="manual", state="running")
 
     def _manual_review(self, review_id, spec, contract, policy, branch, revision, base, implementer,
-                       implementer_model, sid) -> None:
+                       implementer_model, sid, provider=None) -> None:
         """Background worker. Whatever happens, the record ends in a terminal state."""
         try:
             outcome = review.run(self, spec, contract, policy=policy, task_sid=sid, branch=branch,
                                  revision=revision, base=base, implementer=implementer,
-                                 implementer_model=implementer_model, cancel=threading.Event())
+                                 implementer_model=implementer_model, cancel=threading.Event(),
+                                 provider=provider)
             values = dict(state=outcome.status, reason=outcome.reason, provider=outcome.provider,
                           model=outcome.model, same_provider=outcome.same_provider,
                           review_session_id=outcome.session_id, seconds=outcome.seconds,
