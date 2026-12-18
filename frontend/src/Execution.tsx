@@ -9,6 +9,7 @@ import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, OPER
 import { IntegrationLink, IntegrationsList } from "./integrations/Integrations";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { ChangeAssets } from "./changes/AssetPreview";
 
 /* Supervised execution views: plan-card activity, Tasks page and Changes page.
    Every action here is a human decision; patches are never applied (Milestone D). */
@@ -509,6 +510,7 @@ export function ChangesPage({ projectId, onReviewRun }: { projectId: string; onR
           <ReviewRunButton projectId={projectId} execution={c.execution} onOpen={onReviewRun} />}
       </div>
       <ChangeValidation projectId={projectId} runId={c.execution.run_id} executionId={c.execution.id} />
+      {c.execution.output?.branch && <ChangeAssets projectId={projectId} changeId={c.id} />}
       {c.execution.output?.session_id && <IntegrationsList compact base={`/api/projects/${projectId}`} sessionId={c.execution.output.session_id} />}
       <ul className="files">{c.files.map(f => <li key={f.path}><span className={"chg " + f.change}>{f.change}</span> {f.path}
         <small> +{f.lines_added} −{f.lines_removed}</small></li>)}</ul>
