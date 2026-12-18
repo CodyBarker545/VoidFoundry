@@ -33,7 +33,7 @@ import time
 import uuid
 from collections.abc import Callable
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import database as db
@@ -58,6 +58,9 @@ PLATFORM = "platform"
 SESSION_GRANT = "operator-session-grant"
 DECISIONS = ("allow", "allow_session", "deny")
 KEPT = ("proposed", "blocked")  # local-mode outcomes whose branch waits for merge or discard
+# A Keep whose gate did not complete (T-BE-35). The branch and worktree stay, but it is NOT in KEPT:
+# kept() refuses it, so review, approval and merge refuse it; only discard (and recovery) know it.
+UNCHECKED = "keep_failed"
 ESCALATION_DECISIONS = ("accept_and_hold", "discard", "resume_with_note")
 CONTRACT = "task-contract"
 MAX_DENIALS = 10
@@ -561,8 +564,11 @@ class SessionManager:
 
     # ------------------------------------------------------------ end
     def end(self, sid: str, outcome: str, *, claimed=(), error: str | None = None, hold: bool = False) -> dict | None:
-        """Discard, or Propose through the exit gate. The workspace is always deleted. `hold`
-        (local mode): keep the branch blocked for a human, as after a validation escalation."""
+        """Discard, or Propose through the exit gate. The workspace is deleted on a decided outcome
+        (discard, no_changes, rejected). In local mode a propose that errors anywhere never deletes
+        the branch: the session ends state "failed", outcome "keep_failed" with the error recorded,
+        and SessionError is raised. `hold` (local mode): keep the branch blocked for a human, as
+        after a validation escalation."""
         if outcome not in ("discard", "propose"):
             raise ValueError("outcome")
         with self.lock:
@@ -572,6 +578,7 @@ class SessionManager:
         live.ctx.cancel.set()
         result, final, keep = None, "discarded", False
         worker = live.ctx.worker
+        failure = None
         try:
             live.adapter.close(live.ctx)
         except Exception:
@@ -605,6 +612,18 @@ class SessionManager:
                                        base_revision=row.base_revision,
                                        sha256=result["manifest"]["patch_sha256"], manifest=result["manifest"],
                                        diff=result["diff"], violations=result["violations"], status=final))
+        except Exception as exc:
+            if outcome != "propose" or not live.ctx.local:
+                raise
+            # Never delete the agent's work because the check failed: keep it, say why.
+            keep, final, result = True, UNCHECKED, None
+            reason = exc.code if isinstance(exc, SessionError) else str(exc)[:80] or type(exc).__name__
+            error = f"keep_failed: {reason}"
+            if isinstance(exc, SessionError):
+                raise
+            failure = SessionError("keep_failed", f"The branch could not be checked ({reason}). Your work is kept "
+                                   f"on branch {live.ctx.ref.branch}; discard it from the session when you are done.")
+            raise failure from exc
         finally:
             try:
                 if not keep:
@@ -617,6 +636,15 @@ class SessionManager:
         return result
 
     # ------------------------------------------------------------ local branches (C24)
+    def unchecked(self, sid: str, project_id: str):
+        """A local session whose Keep failed before the gate completed: (row, ref). Only discard
+        may use it; it is deliberately not `kept`."""
+        row = self.row(sid)
+        if (row is None or row.project_id != project_id or row.outcome != UNCHECKED
+                or not row.workspace or row.workspace.get("user") != localmode.LOCAL_USER or self.local is None):
+            raise SessionError("state", "no unchecked branch in this session")
+        return row, WorkspaceRef.model_validate(row.workspace)
+
     def kept(self, sid: str, project_id: str):
         """A local session whose branch waits for the operator: (row, ref)."""
         row = self.row(sid)
@@ -1142,7 +1170,8 @@ class SessionManager:
         # Under merge_lock, like merge and the best-of-two decision: a branch cannot be discarded
         # between that decision's checks and its return.
         with self.merge_lock:
-            _, ref = self.kept(sid, project_id)
+            row = self.row(sid)
+            _, ref = (self.unchecked if row is not None and row.outcome == UNCHECKED else self.kept)(sid, project_id)
             self.local.discard(ref)
             self._record(sid, event("session.warning", code="discarded"))
             self._update(sid, outcome="discarded")
@@ -1233,7 +1262,8 @@ class SessionManager:
             known = set(project_ids) | set(s.scalars(select(db.AgentSession.project_id).distinct()))
             kept = {}
             for pid, sid in s.execute(select(db.AgentSession.project_id, db.AgentSession.id).where(
-                    db.AgentSession.state == "ended", db.AgentSession.outcome.in_(KEPT))):
+                    or_(db.AgentSession.outcome == UNCHECKED,
+                        (db.AgentSession.state == "ended") & db.AgentSession.outcome.in_(KEPT)))):
                 kept.setdefault(pid, set()).add(sid)
         if self.local is not None:
             # Local mode: worktrees and vf/ branches of sessions not waiting for review are orphans.
