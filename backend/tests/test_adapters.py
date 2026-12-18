@@ -413,3 +413,103 @@ def test_effort_reaches_the_cli(cls):
     adapter, ctx, worker, _ = setup(cls)
     events(adapter, ctx)
     assert "--effort" not in worker.argv and all("effort" not in m.get("params", {}) for m in worker.sent)
+
+
+# ---- T-BE-37: Bash permission requests that carry blocked_path, and unsupported tools
+
+def ask(tool, data, answer="allow", root=None, **extra):
+    adapter, ctx, _, _ = setup(ClaudeAdapter)
+    if root:  # local mode on Windows: a drive-letter workspace
+        ctx.local, ctx.ref = True, SimpleNamespace(path=root)
+    seen, sent = [], []
+    ctx.decide = lambda kind, details: seen.append((kind, details)) or answer
+    adapter.write = sent.append
+    msg = dict(request_id="r1", request=dict(subtype="can_use_tool", tool_name=tool, input=data,
+                                             tool_use_id="toolu_1", **extra))
+    adapter.permission(ctx, msg)
+    return seen[0], sent[0]["response"]["response"]
+
+
+HEREDOC = "cat > Docs/FrogAssets.md <<'EOF'\n# Frog Assets\n\nsynthetic body\nEOF"
+
+
+def test_heredoc_bash_with_blocked_path_is_a_command_and_allow_works():
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, blocked_path="/work/fixture/Docs/FrogAssets.md")
+    assert kind == "command" and details["command"] == HEREDOC
+    assert result == dict(behavior="allow", updatedInput={"command": HEREDOC})
+    (_, details), result = ask("Bash", {"command": HEREDOC}, answer="deny", blocked_path="/x")
+    assert result["behavior"] == "deny"
+
+
+def test_push_is_still_refused_with_blocked_path():
+    (kind, details), result = ask("Bash", {"command": "git push origin main"}, blocked_path="/x")
+    assert kind == "command" and details["push"] is True and result["behavior"] == "deny"
+
+
+def test_over_limit_command_is_refused_with_a_reason():
+    (kind, details), result = ask("Bash", {"command": "echo " + "x" * 4000}, blocked_path="/x")
+    assert kind == "command" and details["command"] == "[unavailable]"
+    assert details["reason"] == "command too long to review"
+    assert result["behavior"] == "deny" and "too long to review" in result["message"]
+    (_, details), result = ask("Bash", {"command": "ls", "dangerouslyDisableSandbox": True})
+    assert result["behavior"] == "deny" and "sandbox bypass" in result["message"]
+
+
+def test_unknown_tool_denial_names_the_tool(caplog):
+    with caplog.at_level("WARNING"):
+        (kind, details), result = ask("SomethingNew", {"secret": "do-not-log"})
+    assert kind == "other" and details["tool"] == "SomethingNew"
+    assert result["behavior"] == "deny" and "SomethingNew is not supported for approval" in result["message"]
+    assert "SomethingNew" in caplog.text and "do-not-log" not in caplog.text
+
+
+@pytest.mark.parametrize("root,path", [
+    (None, "/work/fixture/Docs/x.md"),
+    (None, "Docs/x.md"),
+    ("D:\\Work\\WT", "D:\\Work\\WT\\Docs\\x.md"),
+    ("D:\\Work\\WT", "d:/work/wt/Docs/x.md"),
+    ("D:\\Work\\WT", "Docs\\x.md"),
+])
+def test_blocked_path_inside_the_workspace_is_allowed_and_shown(root, path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, root=root, blocked_path=path)
+    assert kind == "command" and details["paths"] == ["Docs/x.md"]
+    assert result["behavior"] == "allow"
+
+
+@pytest.mark.parametrize("path", ["../x", "Docs/../../x", "/elsewhere/x.md", "E:\\Other\\x",
+                                  "D:/SoftwareEng/Game/x.gd", "D:\\Work\\WT2\\x"])
+def test_blocked_path_outside_the_workspace_is_denied_even_after_allow(path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, root="D:\\Work\\WT", blocked_path=path)
+    assert kind == "command" and details["reason"].startswith("path outside the session workspace")
+    assert len(details["reason"]) <= 240 and "paths" not in details
+    assert result == dict(behavior="deny", message="Denied: path outside the session workspace")
+
+
+def test_push_with_an_in_workspace_blocked_path_is_still_refused():
+    (kind, details), result = ask("Bash", {"command": "git push"}, blocked_path="Docs/x.md")
+    assert details["push"] is True and result["behavior"] == "deny"
+
+
+@pytest.mark.parametrize("path", [".git/hooks/x", "AGENTS.md", ".claude/settings.json", ".env", "tools/run.ps1"])
+def test_protected_blocked_path_is_denied_even_after_allow(path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, blocked_path=path)
+    assert details["reason"].startswith("protected path") and "paths" not in details
+    assert result == dict(behavior="deny", message="Denied: protected path")
+
+
+def test_secret_in_blocked_path_is_withheld():
+    secret = "Docs/sk-" + "a1B2c3D4" * 5 + ".md"
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, blocked_path=secret)
+    assert result["behavior"] == "deny" and "sk-" not in json.dumps(details)
+    assert details.get("reason", "path withheld (looks like a secret)") == "path withheld (looks like a secret)"
+
+
+@pytest.mark.parametrize("path", ["//srv/share/x", "\\\\?\\D:\\x", "Docs/x\x00.md", 42, ["Docs/x.md"], ""])
+def test_odd_blocked_paths_are_denied(path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, root="D:\\Work\\WT", blocked_path=path)
+    assert result["behavior"] == "deny" and "paths" not in details
+
+
+def test_tool_name_in_details_is_capped():
+    (kind, details), _ = ask("T" * 300, {})
+    assert kind == "other" and len(details["tool"]) == 80

@@ -611,14 +611,28 @@ class BenchmarkResult(Base):
     __table_args__ = (Index("ix_benchmark_results_run", "run_id", "task_key", "repetition"),)
 
 
+# 10 s: a busy wait blocks the calling thread, and a sync Session inside an async handler blocks the
+# event loop for the whole wait, so a long timeout trades fewer lock errors for a frozen server.
+BUSY_SECONDS = 10
+
+
 def database(path=None):
     """VF_DATABASE lets an operator point a disposable demonstration at its own file."""
     path = path or Path(os.environ.get("VF_DATABASE") or ROOT / "var/foundry.db")
     path.parent.mkdir(exist_ok=True, parents=True)
-    engine = create_engine("sqlite:///" + path.as_posix())
+    engine = create_engine("sqlite:///" + path.as_posix(), connect_args={"timeout": BUSY_SECONDS})
 
     @event.listens_for(engine, "connect")
     def fk(connection, _):
         connection.execute("PRAGMA foreign_keys=ON")
+        # T-BE-37: in the default rollback-journal mode, UI polling reads failed with "database is
+        # locked" while the session event writer committed. WAL lets readers run beside the one
+        # writer; the busy timeout makes a second writer wait instead of failing at 5 s.
+        # WAL is stored in the file, so only the first connection changes it. Switching modes needs
+        # exclusive access and fails at once ("database is locked", the busy timeout is not used)
+        # while another connection is open, so never re-issue it on every connect.
+        if connection.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+            connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(f"PRAGMA busy_timeout={BUSY_SECONDS * 1000}")
 
     return engine

@@ -1,6 +1,7 @@
 """Human workbench routes with disposable Git worktrees and deterministic mock turns."""
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
@@ -34,6 +35,28 @@ def create(client, base, **fields):
     response = client.post(base, json={"provider": "mock", "mode": "ask", **fields})
     assert response.status_code == 201, response.text
     return f"{base}/{response.json()['id']}", response.json()
+
+
+
+@contextmanager
+def hanging_sends(client, urls):
+    """Pool for scripted {"hang": True} turns whose cleanup is bounded: interrupt every session
+    until its send returns or 20 s pass, then abandon the pool, so a timing failure fails fast
+    and never hangs in ThreadPoolExecutor.__exit__ (T-BE-37)."""
+    pool = ThreadPoolExecutor(max_workers=len(urls))
+    sends = []
+    try:
+        yield pool, sends
+    finally:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not all(f.done() for f in sends):
+            for url in urls:
+                try:
+                    client.post(url + "/interrupt")
+                except Exception:  # noqa: BLE001 - cleanup only
+                    pass
+            time.sleep(0.1)
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def wait_for(get, timeout=10):
@@ -128,8 +151,9 @@ def test_interrupt_and_reject_parallel_send_or_end(workbench, lo):
     client, base, adapter = workbench
     adapter.script = [[{"hang": True}]]
     url, _ = create(client, base, mode="plan")
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with hanging_sends(client, [url]) as (pool, sends):
         first = pool.submit(client.post, url + "/messages", json={"text": "Wait"})
+        sends.append(first)
         wait_for(lambda: client.get(url).json()["interruptible"])
         assert client.post(url + "/messages", json={"text": "Second"}).json()["detail"]["code"] == "busy"
         assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 409
@@ -172,17 +196,14 @@ def test_parallel_human_sessions_interrupt_independently(workbench):
     first, a = create(client, base)
     second, b = create(client, base)
     assert a["branch"] != b["branch"]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        sends = [pool.submit(client.post, url + "/messages", json={"text": "Wait"}) for url in (first, second)]
-        try:
-            for url in (first, second):
-                wait_for(lambda: client.get(url).json()["interruptible"])
-            assert client.post(first + "/interrupt").status_code == 200
-            assert sends[0].result(timeout=10).json()["outcome"] == "interrupted"
-            assert client.get(second).json()["running"]
-        finally:
-            for url in (first, second):
-                client.post(url + "/interrupt")
+    with hanging_sends(client, [first, second]) as (pool, sends):
+        sends.extend(pool.submit(client.post, url + "/messages", json={"text": "Wait"}) for url in (first, second))
+        for url in (first, second):
+            wait_for(lambda: client.get(url).json()["interruptible"])
+        assert client.post(first + "/interrupt").status_code == 200
+        assert sends[0].result(timeout=10).json()["outcome"] == "interrupted"
+        assert client.get(second).json()["running"]
+        client.post(second + "/interrupt")
         assert sends[1].result(timeout=10).json()["outcome"] == "interrupted"
     for url in (first, second):
         assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200

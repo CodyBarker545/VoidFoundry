@@ -1,16 +1,18 @@
 """Claude Code Agent SDK stream-json messages via the isolated worker transport."""
 import base64
 import json
+import logging
 import uuid
 from hashlib import sha256
 
 from ..events import event
 from ..local import is_push
-from ..scope import normalize
+from ..scope import normalize, protected
 from ..secretscan import find_secret
 from .base import EFFORTS
-from .wire import Wire, counts, identifier, model_name, relative, require, string
+from .wire import ProtocolError, Wire, counts, identifier, model_name, relative, require, string
 
+log = logging.getLogger(__name__)
 MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits", "full": "bypassPermissions"}
 # Local mode (C25): added to the operator's own permission rules; deny rules win over allow rules.
 PUSH_DENY = ["Bash(git push)", "Bash(git push:*)", "Bash(git -C:* push:*)"]
@@ -123,8 +125,10 @@ class ClaudeAdapter(Wire):
         require(isinstance(data, dict))
         details = {"call_id": identifier(req["tool_use_id"])}
         eligible = ctx.mode != "plan" and not ctx.cancel.is_set() and not find_secret(json.dumps(data))
-        if req.get("blocked_path") is not None:
+        message = "Denied by platform policy"
+        if req.get("blocked_path") is not None and tool != "Bash":
             kind, eligible = "other", False
+            details["tool"] = tool[:80]
         elif tool in ("Edit", "Write", "MultiEdit"):
             kind = "file_change"
             path = relative(ctx, data["file_path"])
@@ -137,11 +141,38 @@ class ClaudeAdapter(Wire):
             kind = "command"
             command = string(data["command"])
             # Agents never push (C25); the request is recorded and always declined.
-            eligible = (eligible and len(command) <= 4000 and not data.get("dangerouslyDisableSandbox")
-                        and not is_push(command))
+            # A Bash request carrying blocked_path (a redirect such as `cat > Docs/x <<'EOF'`) is still
+            # a command: the CLI only adds the path it wants to touch (T-BE-37).
+            reason = ("command too long to review" if len(command) > 4000 else
+                      "sandbox bypass is refused" if data.get("dangerouslyDisableSandbox") else None)
+            if req.get("blocked_path") is not None and reason is None:
+                # The path must stay inside the session workspace, resolved like the Write tool's.
+                raw = req["blocked_path"]
+                try:
+                    if not isinstance(raw, str) or "\x00" in raw:
+                        raise ValueError("not a path")
+                    inside = normalize(relative(ctx, raw))
+                    if find_secret(raw):
+                        reason = "path withheld (looks like a secret)"
+                        message = "Denied: path withheld (looks like a secret)"
+                    elif protected(inside):
+                        reason = f"protected path: {inside[:200]}"
+                        message = "Denied: protected path"
+                    else:
+                        details["paths"] = [inside]
+                except (ValueError, KeyError, TypeError, ProtocolError):
+                    shown = ("path withheld (looks like a secret)" if isinstance(raw, str) and find_secret(raw)
+                             else f"path outside the session workspace: {str(raw)[:200]}")
+                    reason = shown
+                    message = "Denied: path outside the session workspace"
+            eligible = eligible and reason is None and not is_push(command)
             details["command"] = command if eligible or is_push(command) else "[unavailable]"
             if is_push(command):
                 details["push"] = True
+            elif reason:
+                details["reason"] = reason
+                if reason in ("command too long to review", "sandbox bypass is refused"):
+                    message = f"Denied: {reason}"
         elif ctx.local and tool.startswith("mcp__"):
             # Your own MCP servers (Blender, Godot) in local mode: the approver decides (C22).
             kind = "mcp"
@@ -151,10 +182,18 @@ class ClaudeAdapter(Wire):
                     "mcp" if tool.startswith("mcp__") else "network" if tool in ("WebFetch", "WebSearch")
                     else "other")
             eligible = False
+            if kind == "other":
+                details["tool"] = tool[:80]
+        if kind == "other" and req.get("blocked_path") is not None and tool != "Bash":
+            message = f"Denied: {tool[:80]} wants a path outside the session's allowed paths"
+        elif kind == "other":
+            # The tool NAME only, never its input, so the next live run shows what was unrecognised.
+            log.warning("claude permission request for unsupported tool %r", tool[:80])
+            message = f"Tool {tool[:80]} is not supported for approval"
         decision = ctx.decide(kind, details)
         result = (dict(behavior="allow", updatedInput=data)
                   if eligible and decision == "allow" and not ctx.cancel.is_set()
-                  else dict(behavior="deny", message="Denied by platform policy"))
+                  else dict(behavior="deny", message=message))
         self.write(dict(type="control_response", response=dict(subtype="success", request_id=key,
                                                               response=result)))
 

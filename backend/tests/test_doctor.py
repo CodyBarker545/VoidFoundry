@@ -244,3 +244,52 @@ def test_origin_not_widened_when_off(schema_engine, tmp_path, monkeypatch):
         pid = next(iter(c.app.state.active))
         headers = {"origin": "http://127.0.0.1:8000", "x-void-foundry": "local"}
         assert c.get(f"/api/projects/{pid}/chat", headers=headers).status_code == 403
+
+
+# ---- T-BE-37: node_modules must match package-lock.json
+
+def lock_tree(root, lock, installed=None, older=False, version=None):
+    """lock/installed: {key: entry}. installed None: no hidden lockfile."""
+    front = root / "frontend"
+    (front / "node_modules").mkdir(parents=True)
+    body = {"lockfileVersion": 3} if version is None else {"lockfileVersion": version}
+    if lock is not None:
+        body["packages"] = lock
+    (front / "package-lock.json").write_text(json.dumps(body))
+    if installed is not None:
+        hidden = front / "node_modules/.package-lock.json"
+        hidden.write_text(json.dumps({"packages": installed}))
+        if older:
+            os.utime(hidden, (1, 1))
+
+
+THREE = {"node_modules/three": {"version": "1.0.0"}}
+
+
+def node_modules_check(tmp_path, monkeypatch, **kw):
+    monkeypatch.setattr(doctor, "ROOT", tmp_path)
+    monkeypatch.setattr(doctor.shutil, "which", lambda tool: None)
+    lock_tree(tmp_path, **kw)
+    return by_name(doctor.check_frontend(production=False))["node_modules"]
+
+
+@pytest.mark.parametrize("kw,status", [
+    (dict(lock={"": {}, **THREE}, installed=THREE), doctor.OK),
+    (dict(lock={"": {}, **THREE}, installed={}), doctor.WARN),  # three missing
+    (dict(lock={"": {}, **THREE}), doctor.WARN),  # no hidden lockfile
+    (dict(lock={"": {}, **THREE}, installed=THREE, older=True), doctor.WARN),  # older than the lockfile
+    (dict(lock=THREE, installed={"node_modules/three": {"version": "2.0.0"}}), doctor.WARN),  # version differs
+    # platform packages npm skips here are not "missing"
+    (dict(lock={**THREE, "node_modules/@esbuild/x": {"version": "1", "optional": True},
+                "node_modules/fsevents": {"version": "1", "os": ["aix"]},
+                "node_modules/winonly": {"version": "1", "os": ["!win32", "!linux", "!darwin"]}}, installed=THREE), doctor.OK),
+    (dict(lock={"node_modules/lib": {"version": "1"}}, installed={}, version=3), doctor.WARN),
+    (dict(lock=None, installed={}, version=1), doctor.OK),  # lockfileVersion 1: not checked
+])
+def test_node_modules_must_match_the_lockfile(tmp_path, monkeypatch, kw, status):
+    result = node_modules_check(tmp_path, monkeypatch, **kw)
+    assert result.status == status
+    if status == doctor.WARN:
+        assert "does not match package-lock.json" in result.detail and "npm ci --prefix frontend" in result.fix
+    if kw.get("version") == 1:
+        assert "not checked" in result.detail

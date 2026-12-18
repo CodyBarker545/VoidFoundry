@@ -72,12 +72,12 @@ def private_worktrees(tmp_path_factory, monkeypatch):
 
 
 def fast(engine: Engine) -> Engine:
-    """Tests exercise transactions and application restarts, not power loss: no disk flushes and
-    an in-memory rollback journal (on Windows each flush and journal file costs ~10-100 ms)."""
+    """Tests exercise transactions and application restarts, not power loss: no disk flushes
+    (on Windows each flush costs ~10-100 ms). The journal mode stays WAL, as in the app: switching it on
+    every new connection fails with "database is locked" while another connection is open (T-BE-37)."""
     @event.listens_for(engine, "connect")
     def skip_disk_flush(connection: Connection, _record: object) -> None:
         connection.execute("PRAGMA synchronous=OFF")
-        connection.execute("PRAGMA journal_mode=MEMORY")
     return engine
 
 
