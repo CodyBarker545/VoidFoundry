@@ -98,6 +98,14 @@ test("a reviewer that could not run is shown as an error with its reason", async
   expect(screen.getByText("the reviewer session ended failed")).toBeTruthy();
 });
 
+test("a failed mock review explains that the mock reviewer only returns scripted replies", async () => {
+  fake({ states: [{ ...running, provider: "mock", state: "failed", reason: "malformed reviewer output: the reply must end with exactly one vf-review block" }] });
+  await command("/review");
+  await screen.findByText(/State: error/, {}, { timeout: 4000 });
+  expect(screen.getByText(/malformed reviewer output/)).toBeTruthy();
+  expect(screen.getByText(/mock reviewer only returns scripted replies; use Claude or Codex/)).toBeTruthy();
+});
+
 test("backend refusals are shown verbatim", async () => {
   fake({ start: () => ({ status: 409, body: { detail: { code: "review_active", detail: "a review of this branch is already running" } } }) });
   await command("/review");

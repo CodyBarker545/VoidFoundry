@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Workbench from "./Workbench";
 import { SessionTimeline } from "./Execution";
@@ -14,9 +15,9 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; merge?: () => Response; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
-  const row = { id: "session", state: fixtures.failedKeep ? "failed" : fixtures.ended ? "ended" : "active", outcome: fixtures.failedKeep ? "keep_failed" : null, error: fixtures.failedKeep ? "keep_failed: git output limit" : null, branch: "vf/session",
+  const row = { id: "session", state: fixtures.failedKeep ? "failed" : fixtures.ended || fixtures.outcome ? "ended" : "active", outcome: fixtures.failedKeep ? "keep_failed" : fixtures.outcome ?? null, error: fixtures.failedKeep ? "keep_failed: git output limit" : null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
     running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 } } };
   const result = (data: unknown) => ({ ok: true, json: async () => data });
@@ -62,6 +63,7 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
       return result({ accepted: true });
     }
     if (target === path + "/interrupt") return result({ interrupted: true });
+    if (target === path + "/end" && fixtures.end) return result(await fixtures.end(row));
     if (target === path + "/end") return result({ ...row, state: "ended", outcome: "discarded", branch: null });
     throw new Error("Unexpected request");
   });
@@ -386,4 +388,72 @@ test("a Keep that could not be checked says the work is kept and offers discard,
   expect(screen.getByText(/Your work is kept on vf\/session/)).toBeTruthy();
   expect((screen.getByRole("button", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+});
+
+const glb = { path: "frog.glb", size: 5_300_000, sha256: "c".repeat(64), valid: true, too_large: false, reason: null };
+const doc = { ...glb, path: "assets/other.glb", sha256: "d".repeat(64) };
+function withAssets(fixtures: Parameters<typeof fake>[2] = {}) {
+  const calls = fake([], false, { findings: [{ severity: "blocking", path: "frog.glb", line: null, rule: "GP-ASSET-1", evidence: "3D asset" }], approval: binding,
+    ...fixtures,
+    extra: (target, method) => target === "/api/projects/synthetic/changes/session/assets"
+      ? { ok: true, json: async () => ({ read_only: true, branch_available: true, max_bytes: 52428800, assets: [glb, doc] }) } as Response : undefined });
+  return calls;
+}
+function renderWithQuery() {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  render(<QueryClientProvider client={new QueryClient()}><Workbench projectId="synthetic" onBack={() => {}} /></QueryClientProvider>);
+}
+
+test("the session diff panel sits outside the header with reachable Approve and Merge buttons", async () => {
+  withAssets({ outcome: "blocked", approval: { ...binding, state: "approved", approved: true } });
+  renderWithQuery();
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  const panel = await screen.findByRole("region", { name: "Session diff" });
+  expect(panel.closest("header")).toBeNull();
+  expect(panel.closest(".wb-panels")).toBeTruthy();
+  await within(panel).findByText(/^Approval:/);
+  expect(within(panel).getByRole("button", { name: "Merge" }).hasAttribute("disabled")).toBe(false);
+  expect(within(panel).getAllByRole("button", { name: /Approve|Revoke/ }).length).toBeGreaterThan(0);
+});
+
+test("a blocked kept session mounts the 3D asset preview and flags only the GP-ASSET-1 path", async () => {
+  withAssets({ outcome: "blocked" });
+  renderWithQuery();
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  const panel = await screen.findByRole("region", { name: "Session diff" });
+  const frog = (await within(panel).findByRole("button", { name: "Preview frog.glb" })).closest("li");
+  expect(within(panel).getByRole("button", { name: "Preview assets/other.glb" }).closest("li")?.textContent).not.toContain("GP-ASSET-1");
+  expect(within(panel).getAllByText(/review before merging \(finding GP-ASSET-1\)/)).toHaveLength(1);
+  expect(frog?.textContent).toContain("GP-ASSET-1");
+});
+
+test.each([["discarded"], ["keep_failed"]])("a %s session does not mount the asset preview", async outcome => {
+  const calls = withAssets({ outcome });
+  renderWithQuery();
+  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await screen.findByRole("region", { name: "Session diff" });
+  await waitFor(() => expect(calls.some(c => c.path === path + "/review")).toBe(true));
+  expect(calls.some(c => c.path.endsWith("/assets"))).toBe(false);
+  expect(screen.queryByText("Assets")).toBeNull();
+});
+
+test("a keep_failed poll during an in-flight Keep shows Checking, then reason not recorded once settled", async () => {
+  vi.spyOn(window, "confirm").mockReturnValue(true);
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  fake([], false, { end: async row => {
+    row.outcome = "keep_failed";
+    await gate;
+    Object.assign(row, { state: "ended", error: "" });
+    return row;
+  } });
+  renderWithQuery();
+  fireEvent.click(await screen.findByRole("button", { name: "Keep branch" }));
+  await screen.findByText("Checking the branch…", {}, { timeout: 4000 });
+  expect(screen.queryByRole("alert")).toBeNull();
+  release();
+  const alert = await screen.findByRole("alert", {}, { timeout: 4000 });
+  expect(alert.textContent).toContain("reason not recorded");
+  expect(alert.textContent).not.toContain("()");
+  expect(screen.queryByText("Checking the branch…")).toBeNull();
 });
