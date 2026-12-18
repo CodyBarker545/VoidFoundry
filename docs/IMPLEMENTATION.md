@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-23 reusable project templates
+
+`backend/templates/*.json` holds three onboarding presets (python-library, web-frontend, godot-game). `onboarding.read_template` accepts only marker, description, technologies, specialties, sections and execution limits, rejects any authority field (permissions, providers, best_of_two, write classes, validation and so on) with a clear error, and builds a probe `ProjectSpec` so the real models validate every template at load. `Registration` gained optional `template`; `register` applies the template defaults, then explicit operator fields win, an unknown template is a 422, and the response reports the template name and file hash. `GET /api/projects/templates` lists them. The Projects registration form has a template select (None default) with a preview. The origin is not stored (needs a migration). Checks: test_templates, test_onboard, test_intelligence 35 passed; vitest templates, projects, config-panel, app 15 passed; `npm run build` built.
+
 ## December 17, 2026 - T-BE-18 audit log page, audit flush deprecation
 
 `audit.py` appends with a Core `insert(AuditLog)` executed under the writer slot and process lock instead of the deprecated `Session.flush([row])`, so seq and prev_hash stay race-free and no unrelated pending objects flush; test_audit.py is clean under `-W error::sqlalchemy.exc.SADeprecationWarning`. Settings gains an "Audit log" section (`settings/AuditLog.tsx`): newest-first table of time, action label, project, subject, data pairs (values cut at 200 chars) and short hash, an action filter, "Older" paging by `before_seq` (50 per page) and "Verify chain". settings.test.tsx now allows exactly one select (the filter) and the buttons Refresh, Verify chain, Older. Not done: `providers-settings.test.tsx` still asserts no select and needs the same one-line update (outside this ticket's files).

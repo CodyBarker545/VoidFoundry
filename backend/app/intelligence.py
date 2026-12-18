@@ -67,6 +67,10 @@ def router(engine):
         with operation(request.app.state), Session(engine) as s:
             return onboarding.register(s, request.app.state, data)
 
+    @api.get("/templates")
+    def templates():
+        return onboarding.describe_templates()
+
     def active(request: Request, pid: str):
         state = request.app.state
         if pid not in state.active:

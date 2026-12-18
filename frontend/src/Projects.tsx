@@ -33,7 +33,14 @@ async function api(path:string, body?:object) {
   return data;
 }
 
+type Template = {name:string; description:string; hash:string; sets:Record<string,unknown>};
+const show=(v:unknown)=>Array.isArray(v)?v.join(", "):typeof v==="object"&&v?Object.entries(v).map(([k,x])=>k+" "+x).join(", "):String(v);
+
 function Intake({submit}:{submit:Submit}) {
+  const templates=useQuery<Template[]>({queryKey:["project-templates"],queryFn:()=>api("templates"),retry:false});
+  const [template,setTemplate] = useState("");
+  const list=Array.isArray(templates.data)?templates.data:[];
+  const chosen=list.find(t=>t.name===template);
   const [mode,setMode] = useState("register");
   const [kind,setKind] = useState("concept");
   const [name,setName] = useState("");
@@ -44,14 +51,25 @@ function Intake({submit}:{submit:Submit}) {
         e.preventDefault();
         const data = new FormData(e.currentTarget);
         void submit("register",{mode,name:data.get("name"),folder:data.get("folder"),
-          marker:data.get("marker") || "README.md",confirmed:data.has("confirm")});
+          marker:data.get("marker") || (chosen ? undefined : "README.md"),
+          ...(chosen ? {template:chosen.name} : {}),confirmed:data.has("confirm")});
       }}>
         <select aria-label="Registration mode" value={mode} onChange={e=>setMode(e.target.value)}>
           <option value="register">Existing Git checkout</option><option value="create">New empty folder</option>
         </select>
+        <select aria-label="Project template" value={template} onChange={e=>setTemplate(e.target.value)}>
+          <option value="">None</option>
+          {list.map(t=><option key={t.name} value={t.name}>{t.name}</option>)}
+        </select>
+        {chosen && <section aria-label="Template preview">
+          <p>{chosen.description}</p>
+          <ul>{Object.entries(chosen.sets).map(([k,v])=><li key={k}>{k}: {show(v)}</li>)}</ul>
+          <small>Templates never grant permissions. Your fields below override template values.</small>
+        </section>}
         <input name="name" required placeholder="Project name"/>
         <input name="folder" required placeholder="Folder under VF_PROJECTS_PARENT"/>
-        {mode==="register" && <input name="marker" defaultValue="README.md" aria-label="Repository marker"/>}
+        {mode==="register" && <input name="marker" defaultValue={chosen ? "" : "README.md"} key={template}
+          placeholder={chosen ? String(chosen.sets.marker ?? "README.md") : undefined} aria-label="Repository marker"/>}
         <label><input required type="checkbox" name="confirm"/> Confirm {mode === "create" ? "folder creation and " : ""}registration with all permissions off</label>
         <button>Confirm registration</button>
       </form>

@@ -32,7 +32,7 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 | `[ ]` | Recovery procedures (documented and tested) |
 | `[ ]` | Controlled concurrency beyond 1 only when measured safe |
 | `[ ]` | Reusable workflow management (templates of plan shapes) |
-| `[ ]` | Reusable project templates (onboarding presets) |
+| `[ ]` | Reusable project templates (onboarding presets) 2026-12-17: three built-in presets (python-library, web-frontend, godot-game) in backend/templates, GET /api/projects/templates, optional `template` on register, and a template select with preview on the registration form (T-BE-23). Templates set only marker, description, technologies, specialties, sections and execution limits; any authority field is rejected at load. Not done: the template origin is returned by register but not stored (the catalog model forbids extra fields and the project table has no column, so it needs a migration); templates carry no validation commands (they need absolute local program paths). |
 | `[ ]` | Documentation maintenance |
 | `[ ]` | Packaging and startup improvements |
 
