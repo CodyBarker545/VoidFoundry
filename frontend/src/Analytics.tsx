@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { BenchmarksSection } from "./analytics/Benchmarks";
 import { type AnalyticsSession, type Metric, type SortKey, type Summary, aggregate, sessionTokens, sortSessions } from "./analytics/aggregate";
 
 /* Read-only analytics from the existing session listing. Text-only; no prompt text is requested or shown. */
@@ -126,5 +127,6 @@ export function AnalyticsPage({ projectId }: { projectId: string }) {
       </table>
     </section>
     <TokenUsageSection projectId={projectId} />
+    <BenchmarksSection />
   </>;
 }
