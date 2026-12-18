@@ -168,3 +168,15 @@ def test_integrations_migrations_round_trip_with_rows(engine):
     assert "integrations" in set(inspect(engine).get_table_names())
     assert "revert_reason" in {c["name"] for c in inspect(engine).get_columns("integrations")}
     assert {c["name"]: c for c in inspect(engine).get_columns("validation_runs")}["execution_id"]["nullable"] is True
+
+
+def test_validation_overrides_migration_round_trip(engine):
+    """t660: the overrides table exists at head, downgrade removes it, upgrade restores it."""
+    config = Config(str(db.ROOT / "alembic.ini"))
+    config.attributes["engine"] = engine
+    columns = {c["name"] for c in inspect(engine).get_columns("validation_overrides")}
+    assert columns == {"id", "created_at", "updated_at", "session_id", "project_id", "revision", "decided_by", "reason"}
+    command.downgrade(config, "s650")
+    assert "validation_overrides" not in set(inspect(engine).get_table_names())
+    command.upgrade(config, "head")
+    assert "validation_overrides" in set(inspect(engine).get_table_names())

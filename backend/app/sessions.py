@@ -33,7 +33,7 @@ import time
 import uuid
 from collections.abc import Callable
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from . import database as db
@@ -148,6 +148,8 @@ class SessionManager:
         self.merge_lock = threading.RLock()
         # Manual review workers by review id (daemon threads owned by the manager, T-BE-9).
         self.manual_workers: dict[str, threading.Thread] = {}
+        # "Validate this branch" workers of workbench sessions, by (session id, revision) (T-BE-34).
+        self.validating: dict[tuple[str, str], threading.Thread] = {}
 
     def worker_for(self, spec) -> Worker:
         """execution.mode picks the worker. Without a local worker everything uses `worker`."""
@@ -799,8 +801,8 @@ class SessionManager:
 
     def _require_cross_provider(self, sid, spec, binding):
         row = self.row(sid)
-        if spec.validation is None or row.driver != "task":
-            return
+        if spec.validation is None:
+            return  # T-BE-34: workbench rows now need the review too (no driver exemption)
         policy = spec.validation.review_policy()
         if policy.mode == "off":
             return
@@ -830,7 +832,10 @@ class SessionManager:
 
     def _require_validation_evidence(self, sid, spec, binding):
         row = self.row(sid)
-        if spec.validation is None or row.driver != "task":
+        if spec.validation is None:
+            return
+        if row.driver != "task":
+            self._require_workbench_validation(sid, row, spec, binding["revision"])
             return
         with Session(self.engine) as s:
             profile = spec.validation.profile.digest()
@@ -842,6 +847,151 @@ class SessionManager:
             if baselines.acceptance_required(s, row.project_id, sid, binding["revision"],
                                             profile):
                 raise SessionError("regression_review_required", "Current passing validation and any regression acceptance are required")
+
+    # ------------------------------------------------------------ workbench validation (T-BE-34)
+    def workbench_validation(self, sid: str, spec, revision: str) -> dict:
+        """Evidence for one exact commit of a workbench branch: running | passed | regression |
+        failed | overridden | missing. A failed or running validation is never replaced by an
+        override; `moved_from` names the older commit evidence or an override was recorded for."""
+        profile = spec.validation.profile.digest()
+        runs = dict(session_id=sid, profile=profile, integration_id=None, execution_id=None)
+        with Session(self.engine) as s:
+            run = s.scalar(select(db.ValidationRun).filter_by(revision=revision, **runs)
+                           .order_by(db.ValidationRun.attempt.desc()).limit(1))
+            override = s.scalar(select(db.ValidationOverride).filter_by(session_id=sid, revision=revision)
+                                .order_by(db.ValidationOverride.created_at.desc()).limit(1))
+            other = s.scalar(select(db.ValidationRun.revision).filter_by(**runs)
+                             .where(db.ValidationRun.revision != revision)
+                             .order_by(db.ValidationRun.created_at.desc()).limit(1))
+            other_override = s.scalar(select(db.ValidationOverride.revision).filter_by(session_id=sid)
+                                      .where(db.ValidationOverride.revision != revision)
+                                      .order_by(db.ValidationOverride.created_at.desc()).limit(1))
+            regress = bool(run is not None and run.passed
+                           and baselines.acceptance_required(s, self.row(sid).project_id, sid, revision, profile))
+            thread = self.validating.get((sid, revision))
+            if thread is not None and thread.is_alive():
+                state = "running"
+            elif run is not None:
+                state = "failed" if not run.passed else "regression" if regress else "passed"
+            elif override is not None:
+                state = "overridden"
+            else:
+                state = "missing"
+            return dict(state=state, revision=revision, attempt=run.attempt if run else None,
+                        moved_from=other or other_override,
+                        override=dict(id=override.id, revision=override.revision, decided_by=override.decided_by,
+                                      reason=override.reason, created_at=override.created_at) if override else None)
+
+    def _require_workbench_validation(self, sid, row, spec, revision: str) -> None:
+        """The default for a workbench branch: a passing validation of this exact commit, or an
+        override recorded for this exact commit when validation is missing. Never for failed or
+        running validation, and never for another commit."""
+        found = self.workbench_validation(sid, spec, revision)
+        short = revision[:12]
+        if found["state"] in ("passed", "overridden"):
+            return
+        if found["state"] == "running":
+            raise SessionError("validation_running", f"validation is still running for {short}")
+        if found["state"] == "failed":
+            raise SessionError("validation_failed", f"validation failed for {short}; an override cannot bypass a failed check")
+        if found["state"] == "regression":
+            raise SessionError("regression_review_required", "Current passing validation and any regression acceptance are required")
+        if found["moved_from"]:
+            raise SessionError("validation_stale", f"the evidence or override was for {found['moved_from'][:12]}; the branch is now at "
+                                                   f"{short}; validate it again or record a new override")
+        raise SessionError("validation_missing", f"this workbench branch has no passing validation for {short}; "
+                                                 "run validation or record an override")
+
+    def _workbench_branch(self, sid: str, project_id: str, spec, revision: str):
+        spec = self.projects.get(project_id, spec)
+        row, ref = self.kept(sid, project_id)
+        if row.driver == "task":
+            raise SessionError("state", "only a workbench session branch is validated here")
+        if spec.validation is None:
+            raise SessionError("no_profile", "this project has no validation profile")
+        try:
+            tip = localmode.branch_tip(spec.root, ref.branch)
+        except (GitError, ValueError):
+            tip = None
+        if tip != revision:
+            raise SessionError("branch_changed", f"the branch is now at {(tip or 'unknown')[:12]}; reload it")
+        return spec, row, ref
+
+    def start_workbench_validation(self, sid: str, project_id: str, spec, revision: str) -> dict:
+        """"Validate this branch": run the project's profile on the exact current tip in a fresh
+        checkout (validation.validate, as task runs do), in the background. The result is a
+        ValidationRun (execution_id null, session_id set, attempt = per-session count)."""
+        with self.merge_lock:
+            spec, row, ref = self._workbench_branch(sid, project_id, spec, revision)
+            if any(t.is_alive() for (owner, _), t in self.validating.items() if owner == sid):
+                raise SessionError("validation_running", f"validation is still running for {revision[:12]}")
+            thread = threading.Thread(target=self._workbench_validate, args=(sid, spec, row.base_revision, revision),
+                                      daemon=True, name=f"vf-validate-{sid[:8]}")
+            self.validating[(sid, revision)] = thread
+            thread.start()
+        return dict(session_id=sid, revision=revision, state="running")
+
+    def _workbench_validate(self, sid, spec, base_revision, revision) -> None:
+        from pathlib import Path
+        from . import validation
+        from .integration import _patch_lines
+        from .validation_loop import _checks  # lazy: validation_loop imports this module
+
+        setup, root = spec.validation, Path(spec.root)
+        try:
+            try:
+                report = validation.validate(root, revision, setup.profile, base_revision=base_revision)
+                # Parity with task evidence: compare with the latest approved baseline of this
+                # profile; any regression finding fails the run (regression acceptance is
+                # still checked at approval and merge, as for task branches).
+                regression = baselines.assess(self.engine, self.row(sid).project_id, report)
+                passed = report.passed and not (regression and regression.findings)
+                values = dict(profile=report.profile, passed=passed, checks=_checks(report),
+                              failures=[dict(f.model_dump(), signature=f.signature) for f in report.failures],
+                              regression=regression.model_dump(mode="json") if regression else None,
+                              seconds=round(report.seconds))
+            except (GitError, OSError, PermissionError, ValueError):
+                # An environment problem is never a pass.
+                values = dict(profile=setup.profile.digest(), passed=False, checks=[], regression=None, seconds=0,
+                              failures=[dict(check="platform", cls="environment", detail="validation_error",
+                                             route="operator", test=None,
+                                             signature="environment|platform||validation_error")])
+            with self.merge_lock, Session(self.engine) as s, s.begin():
+                attempt = (s.scalar(select(func.count()).select_from(db.ValidationRun).filter_by(
+                    session_id=sid, integration_id=None, execution_id=None)) or 0) + 1
+                s.add(db.ValidationRun(execution_id=None, session_id=sid, integration_id=None, attempt=attempt,
+                                       revision=revision, base_revision=base_revision, integrity=[], gate=[],
+                                       patch_lines=_patch_lines(root, base_revision, revision), **values))
+        except Exception:
+            log.exception("workbench validation of %s could not be recorded", sid)
+        finally:
+            self.validating.pop((sid, revision), None)
+
+    def record_validation_override(self, sid: str, project_id: str, spec, revision: str, reason: str) -> dict:
+        """The operator merges without validation, bound to this exact commit. Only for MISSING
+        validation: refused while it is running and when it failed for this commit."""
+        reason = (reason or "").strip()
+        if not 1 <= len(reason) <= 500:
+            raise SessionError("reason", "give a reason of 1 to 500 characters")
+        if find_secret(reason):
+            raise SessionError("secret", "the reason contains a credential value")
+        with self.merge_lock:
+            spec, row, ref = self._workbench_branch(sid, project_id, spec, revision)
+            state = self.workbench_validation(sid, spec, revision)["state"]
+            short = revision[:12]
+            if state == "running":
+                raise SessionError("validation_running", f"validation is still running for {short}")
+            if state in ("failed", "regression"):
+                raise SessionError("validation_failed", f"validation failed for {short}; an override cannot bypass a failed check")
+            with Session(self.engine) as s, s.begin():
+                record = db.ValidationOverride(session_id=sid, project_id=project_id, revision=revision,
+                                               decided_by=OPERATOR, reason=reason)
+                s.add(record)
+                s.flush()
+                out = dict(id=record.id, session_id=sid, revision=revision, decided_by=OPERATOR,
+                           created_at=record.created_at, reason_length=len(reason))
+        self._record(sid, event("session.warning", code="validation_override", revision=revision))
+        return out
 
     def revoke_change(self, sid: str, project_id: str) -> int:
         self.kept(sid, project_id)
@@ -860,6 +1010,10 @@ class SessionManager:
             return None
         state = self.approval_state(sid, project_id, spec, profiles, target, integration=integration)
         if state["state"] != "approved":
+            row = self.row(sid)
+            if row is not None and row.driver != "task" and "revision" in state["stale"]:
+                # A moved workbench tip: say which evidence or override expired, not just "stale".
+                self._require_validation_evidence(sid, spec, state["current"])
             raise SessionError(f"approval_{state['state']}", ",".join(state["stale"]))
         self._require_cross_provider(sid, spec, state["current"])
         self._require_validation_evidence(sid, spec, state["current"])
