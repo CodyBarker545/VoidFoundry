@@ -52,3 +52,11 @@ test("a malformed or failed response shows unavailable", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Show token usage" }));
   await waitFor(() => expect(screen.getByText(/Token usage unavailable/)).toBeTruthy());
 });
+
+test("the loading text uses a real ellipsis", async () => {
+  vi.stubGlobal("fetch", vi.fn((url: string) => url.endsWith("/sessions")
+    ? Promise.resolve({ ok: true, json: async () => ({ sessions: [session] }) }) : new Promise(() => {})));
+  render(<QueryClientProvider client={new QueryClient()}><AnalyticsPage projectId="p" /></QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Show token usage" }));
+  expect((await screen.findByText(/Loading token usage/)).textContent).toBe("Loading token usage…");
+});

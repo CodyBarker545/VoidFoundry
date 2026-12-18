@@ -2,6 +2,10 @@
 
 Dated verification evidence. Milestone definitions and status are in [MILESTONE.md](MILESTONE.md) and [milestones/](milestones/).
 
+## December 17, 2026 - T-BE-21 benchmark results page
+
+`frontend/src/analytics/Benchmarks.tsx` adds a read-only "Benchmarks" section to the Analytics page, loaded on click like Token usage: a paged runs table (started, suite, provider/model, strategy, state with stop reason such as "stopped: budget (model calls)", verified rate, median seconds, repetitions, budget used/limit), a run detail (configuration with "profile not injected (label only)", results grouped by task with outcome, checks, seconds and usage, "not reported" when absent), and a side-by-side comparison of two or more runs that refuses different suite hashes. Empty state names the operator command; no control starts, stops or changes a run. Verified with mocked fetch only (`tests/benchmarks.test.tsx` 7 passed, existing analytics tests 9 passed, `npm run build` ok); not run against a live backend or a browser, and no benchmark results exist yet.
+
 ## December 17, 2026 - T-BE-18 audit log page, audit flush deprecation
 
 `audit.py` appends with a Core `insert(AuditLog)` executed under the writer slot and process lock instead of the deprecated `Session.flush([row])`, so seq and prev_hash stay race-free and no unrelated pending objects flush; test_audit.py is clean under `-W error::sqlalchemy.exc.SADeprecationWarning`. Settings gains an "Audit log" section (`settings/AuditLog.tsx`): newest-first table of time, action label, project, subject, data pairs (values cut at 200 chars) and short hash, an action filter, "Older" paging by `before_seq` (50 per page) and "Verify chain". settings.test.tsx now allows exactly one select (the filter) and the buttons Refresh, Verify chain, Older. Not done: `providers-settings.test.tsx` still asserts no select and needs the same one-line update (outside this ticket's files).

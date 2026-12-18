@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { BenchmarksSection } from "./analytics/Benchmarks";
 import { type AnalyticsSession, type Metric, type SortKey, type Summary, aggregate, sessionTokens, sortSessions } from "./analytics/aggregate";
 
 /* Read-only analytics from the existing session listing. Text-only; no prompt text is requested or shown. */
@@ -64,7 +65,7 @@ function TokenUsage({ projectId }: { projectId: string }) {
     <label>Group by <select aria-label="Group by" value={groupBy} onChange={e => setGroupBy(e.target.value)}>
       {GROUPS.map(g => <option key={g} value={g}>{g}</option>)}</select></label>
     {query.isError ? <p role="alert">Token usage unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>
-      : !report ? <p role="status">Loading token usage…</p>
+      : !report ? <p role="status">Loading token usageâ€¦</p>
       : !report.rows.length ? <p>No recorded model calls yet.</p>
       : <>
         <table aria-label="Token usage">
@@ -126,5 +127,6 @@ export function AnalyticsPage({ projectId }: { projectId: string }) {
       </table>
     </section>
     <TokenUsageSection projectId={projectId} />
+    <BenchmarksSection />
   </>;
 }
