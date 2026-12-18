@@ -56,11 +56,16 @@ test("hides secret-like fields and has no edit controls", async () => {
   expect(container.textContent).not.toContain("sk-live-123");
   expect(container.textContent).not.toContain("abc");
   expect(container.textContent).toContain("plain: visible");
-  expect(container.querySelectorAll("input, select, textarea, form").length).toBe(0);
-  // The only button is the Resources section's Refresh (a read; it changes nothing on the server).
+  // The only select is the Audit log's action filter; there are no other inputs or forms.
+  expect(container.querySelectorAll("input, textarea, form").length).toBe(0);
+  const audit = screen.getByRole("region", { name: "Audit log" });
+  expect(container.querySelectorAll("select").length).toBe(1);
+  expect(audit.querySelectorAll("select").length).toBe(1);
+  // Buttons are reads only: Resources' Refresh and the Audit log's Verify chain (and Older when paging).
   const buttons = Array.from(container.querySelectorAll("button"));
-  expect(buttons.map(b => b.textContent)).toEqual(["Refresh"]);
+  expect(buttons.map(b => b.textContent)).toEqual(["Refresh", "Verify chain"]);
   expect(within(screen.getByRole("region", { name: "Resources" })).getByRole("button", { name: "Refresh" })).toBe(buttons[0]);
+  expect(Array.from(audit.querySelectorAll("button")).every(b => ["Verify chain", "Older"].includes(b.textContent ?? ""))).toBe(true);
   expect(screen.getByText(/changes them in the catalog files/)).toBeTruthy();
 });
 

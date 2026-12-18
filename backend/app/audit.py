@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import JsonValue
-from sqlalchemy import Engine, String, cast, select, text
+from sqlalchemy import Engine, String, cast, insert, select, text
 from sqlalchemy.orm import Session
 from typing_extensions import TypedDict
 
@@ -101,9 +101,10 @@ def record(session_or_engine: Session | Engine, *, action: str, actor: str, proj
             actor=actor, action=action, subject_type=subject_type, subject_id=subject_id,
             data=screened, prev_hash=tail.hash if tail else GENESIS,
         )
-        row = AuditLog(**{**payload, "created_at": created}, hash=_digest(payload))
-        session.add(row)
-        session.flush([row])
+        # A Core INSERT executes immediately on the session's connection while the lock is held,
+        # exactly what the old Session.flush([row]) did for this one row (flush(objects) is
+        # deprecated). It also avoids flushing unrelated pending caller objects.
+        session.execute(insert(AuditLog).values(**{**payload, "created_at": created}, hash=_digest(payload)))
 
 
 def verify(engine: Engine) -> Verification:

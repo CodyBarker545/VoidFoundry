@@ -28,7 +28,7 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 | `[ ]` | Agent and model comparison: cloud agents, ACP agents and local models on the same benchmark tasks (verified-task rate, time, tokens); decides defaults per task type and whether direct adapters can be retired for ACP |
 | `[ ]` | Context efficiency evaluation (including summarization vs trimming, OD5, and provider compaction in agent sessions) |
 | `[ ]` | Agent assignment accuracy (task-level selector vs human judgment) |
-| `[ ]` | Security auditing (tamper-evident audit log) 2026-12-17: hash-chained append-only audit log of operator actions with list and verify routes (T-BE-17). Not done: audit UI, external anchoring of the chain head, auditing configuration and permission changes. |
+| `[ ]` | Security auditing (tamper-evident audit log) 2026-12-17: hash-chained append-only audit log of operator actions with list and verify routes (T-BE-17). Settings now has an Audit log section (list, action filter, Older paging, Verify chain; T-BE-18). Not done: external anchoring of the chain head, auditing configuration and permission changes. |
 | `[ ]` | Recovery procedures (documented and tested) |
 | `[ ]` | Controlled concurrency beyond 1 only when measured safe |
 | `[ ]` | Reusable workflow management (templates of plan shapes) |
