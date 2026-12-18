@@ -37,7 +37,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import database as db
-from . import exitgate
+from . import assets, exitgate
 from .adapters.acp import AcpAdapter
 from .adapters.base import EFFORTS, Adapter, SessionContext
 from .events import event
@@ -537,10 +537,14 @@ class SessionManager:
         raw, numstat, diff = live.ctx.worker.changes(live.ctx.ref, row.start_tree)
         allow, task, deny = self._scope(live)
         limits = live.contract.limits if live.contract else live.spec.execution
+        glb_check = None
+        if live.ctx.local:  # local branches wait for the operator, so a valid .glb is a finding, not a refusal
+            root = live.ctx.ref.path
+            glb_check = lambda oid: assets.glb_blob_check(root, oid)  # noqa: E731
         return exitgate.review(raw, numstat, diff, allow=allow, task=task, deny=deny,
                                max_files=limits.max_files, max_file_bytes=limits.max_file_bytes,
                                claimed=claimed, base_revision=row.base_revision,
-                               start_tree=row.start_tree), numstat
+                               start_tree=row.start_tree, glb_check=glb_check), numstat
 
     # ------------------------------------------------------------ validation checkpoints (D)
     def checkpoint(self, sid: str) -> dict:

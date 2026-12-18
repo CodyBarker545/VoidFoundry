@@ -117,3 +117,15 @@ test("the Changes card shows the Assets area for a change with a kept branch", a
   expect(await screen.findByText("models/new.glb")).toBeTruthy();
   expect(screen.getByText("Assets")).toBeTruthy();
 });
+
+test("the GP-ASSET-1 review note shows only for a path the change flags, never for other or invalid assets", async () => {
+  stubList();
+  wrap(<ChangeAssets projectId="p" changeId="c1" createViewer={fakeViewer().factory}
+    findings={[{ rule: "GP-ASSET-1 binary 3D asset: review required", path: "models/new.glb" }, { rule: "GP-FS-6 binary content", path: "models/bad.glb" }]} />);
+  await screen.findByText("models/new.glb");
+  expect(screen.getAllByText(/3D asset: review before merging/)).toHaveLength(1);
+  cleanup();
+  wrap(<ChangeAssets projectId="p" changeId="c1" createViewer={fakeViewer().factory} />);
+  await screen.findByText("models/new.glb");
+  expect(screen.queryByText(/3D asset: review before merging/)).toBeNull();
+});

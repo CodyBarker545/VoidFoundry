@@ -27,6 +27,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from . import baselines, correction, integrity, review, validation
+from .exitgate import ASSET_FINDING
 from . import database as db
 from .scope import writable
 from .execution import Cancelled, Failed
@@ -73,23 +74,28 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
             raise Cancelled
         number = len(history) + 1
         point = manager.checkpoint(sid)
+        # GP-ASSET-1 is a finding for the operator at merge time, not a failed check (T-BE-36).
+        hard = [v for v in point["violations"] if v["rule"] != ASSET_FINDING]
         report = validation.validate(root, point["revision"], setup.profile, base_revision=point["base_revision"])
         regression = baselines.assess(executor.engine, contract.project_id, report)
         findings = integrity.review(root, point["base_revision"], point["revision"], listed=set(listed))
+        # The gate already judged a flagged .glb; the text analyser cannot read a binary over its size limit.
+        flagged = {v["path"] for v in point["violations"] if v["rule"] == ASSET_FINDING}
+        findings = [f for f in findings if not (f.get("path") in flagged and f.get("detail") == "file too large to analyse")]
         findings += integrity.count_floor(_base_count(root, point["base_revision"], setup.profile),
                                           report.test_count())
         _record(executor.engine, db.ValidationRun(
             execution_id=execution_id, session_id=sid, attempt=number, revision=point["revision"],
             base_revision=point["base_revision"], profile=report.profile,
-            passed=report.passed and not findings and not point["violations"], checks=_checks(report),
+            passed=report.passed and not findings and not hard, checks=_checks(report),
             failures=[dict(f.model_dump(), signature=f.signature) for f in report.failures],
-            integrity=findings, gate=point["violations"][:50], patch_lines=point["patch_lines"],
+            integrity=findings, gate=hard[:50], patch_lines=point["patch_lines"],
             regression=regression.model_dump(mode="json") if regression else None,
             seconds=round(report.seconds)))
         reviewed = None
         needs_review = policy.mode == "on" and (setup.review is not None or
             review.needs_cross_provider(policy, point["paths"], point["patch_lines"]))
-        if needs_review and report.passed and not findings and not point["violations"]:
+        if needs_review and report.passed and not findings and not hard:
             reviewed = review.run(manager, spec, contract, policy=policy, task_sid=sid,
                                   branch=manager.live[sid].ctx.ref.branch, revision=point["revision"],
                                   base=point["base_revision"], implementer=implementer.provider,
@@ -99,7 +105,7 @@ def run(executor, manager: SessionManager, spec, contract, execution_id: str, si
         blocking = reviewed.blocking if reviewed else ()
         attempt = correction.Attempt(
             number=number, patch=point["patch_sha256"], patch_lines=point["patch_lines"], failures=report.failures,
-            integrity=tuple(findings), gate=tuple(point["violations"]), denied=point["denials"] - denials,
+            integrity=tuple(findings), gate=tuple(hard), denied=point["denials"] - denials,
             corrected=corrected, review=tuple(sorted({review.signature(f) for f in blocking})))
         denials = point["denials"]
         history.append(attempt)

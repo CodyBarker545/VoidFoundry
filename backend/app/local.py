@@ -306,9 +306,11 @@ class LocalWorker:
         tip = self.commit_all(ref)
         common = ["--no-renames", "--no-textconv", "--no-ext-diff", start_tree, tip]
         path = Path(ref.path)
-        raw = git_bytes(["diff", "--raw", "-z", *common], cwd=path).decode("utf-8", "replace")
+        raw = git_bytes(["diff", "--raw", "--no-abbrev", "-z", *common], cwd=path).decode("utf-8", "replace")
         numstat = git_bytes(["diff", "--numstat", "-z", *common], cwd=path).decode("utf-8", "replace")
-        diff = git_bytes(["diff", "--binary", "--full-index", *common], cwd=path).decode("utf-8", "replace")
+        # No --binary: a binary file shows only its full blob ids ("index <old>..<new>") and "Binary
+        # files differ", so the diff stays small and still binds the exact bytes by blob id.
+        diff = git_bytes(["diff", "--full-index", *common], cwd=path).decode("utf-8", "replace")
         return raw, numstat, diff
 
     def agent_write(self, ref, rel, text):
@@ -738,6 +740,8 @@ def revision_patch(root: Path, base: str, revision: str) -> str:
     """sha256 of the platform diff from `base` to `revision` (the same diff branch_patch hashes)."""
     if not REV.fullmatch(base) or not REV.fullmatch(revision):
         raise ValueError("invalid revision")
-    diff = git_bytes(["diff", "--binary", "--full-index", "--no-renames", "--no-textconv", "--no-ext-diff",
+    # No --binary: binary content never enters the hashed text (a 5 MiB .glb would exceed the Git
+    # output limit); the full blob ids on each "index" line bind the exact bytes instead.
+    diff = git_bytes(["diff", "--full-index", "--no-renames", "--no-textconv", "--no-ext-diff",
                       base, revision], cwd=Path(root))
     return hashlib.sha256(diff).hexdigest()

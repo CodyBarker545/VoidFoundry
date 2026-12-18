@@ -49,6 +49,17 @@ def glb_problem(data: bytes) -> str | None:
     return None
 
 
+def glb_blob_check(root, oid: str) -> tuple[int, str | None]:
+    """(size, reason) for a blob id: reason is None when it is a valid GLB within the asset limit."""
+    if not REVISION.fullmatch(oid):
+        return 0, "invalid blob id"
+    size = int(git(["cat-file", "-s", oid], cwd=root, timeout=10).strip())
+    if size > MAX_ASSET_BYTES:
+        return size, "larger than the 50 MiB asset limit"
+    data = git_bytes(["cat-file", "blob", oid], cwd=root, timeout=30, limit=MAX_ASSET_BYTES + 1)
+    return size, glb_problem(data)
+
+
 def valid_path(path: str) -> bool:
     if not path or len(path) > 400 or path.startswith("/") or "\\" in path or "\x00" in path or ":" in path:
         return False
@@ -79,10 +90,16 @@ def router(engine):
             raise HTTPException(404)
         with Session(engine) as s:
             patch = s.get(db.Patch, change_id)
-            if patch is None or patch.project_id != project_id:
-                raise HTTPException(404)
-            branch = (patch.manifest or {}).get("branch")
-            base = patch.base_revision
+            if patch is not None and patch.project_id == project_id:
+                branch = (patch.manifest or {}).get("branch")
+                base = patch.base_revision
+            else:  # a kept workbench session (no Patch row): the branch and base come from the session
+                row = s.get(db.AgentSession, change_id)
+                if (row is None or row.project_id != project_id or row.state != "ended"
+                        or row.outcome not in ("proposed", "blocked")):
+                    raise HTTPException(404)
+                branch = (row.workspace or {}).get("branch")
+                base = row.base_revision
         return spec.root, branch, base
 
     def listing(root, branch, base, only=None):

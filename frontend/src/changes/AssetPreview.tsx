@@ -168,8 +168,8 @@ function PreviewPane({ asset, url, makeViewer, onClose }: {
   </div>;
 }
 
-export function ChangeAssets({ projectId, changeId, createViewer = createThreeViewer }: {
-  projectId: string; changeId: string; createViewer?: ViewerFactory;
+export function ChangeAssets({ projectId, changeId, findings = [], createViewer = createThreeViewer }: {
+  projectId: string; changeId: string; findings?: { rule: string; path?: string | null }[]; createViewer?: ViewerFactory;
 }) {
   const base = `/api/projects/${projectId}/changes/${changeId}/assets`;
   const [open, setOpen] = useState<string | null>(null);
@@ -179,12 +179,14 @@ export function ChangeAssets({ projectId, changeId, createViewer = createThreeVi
     return response.json() as Promise<AssetList>;
   } });
   if (!list.data?.assets.length) return null;
+  const flagged = new Set(findings.filter(f => f.rule.startsWith("GP-ASSET-1")).map(f => f.path));
   const current = list.data.assets.find(a => a.path === open && a.valid);
   return <div className="change-assets">
     <b>Assets</b> <small>(.glb files this change adds or modifies, read from the kept branch)</small>
     <ul className="files">{list.data.assets.map(a => <li key={a.path}>
       <code>{a.path}</code> <small>{formatSize(a.size)}{a.sha256 && <> · sha256 <code>{a.sha256.slice(0, 12)}</code></>}</small>{" "}
-      {a.valid ? <span className="tag">valid</span> : <span className="tag" role="note">invalid: {a.reason ?? "unknown"}</span>}{" "}
+      {a.valid ? <><span className="tag">valid</span>{" "}{flagged.has(a.path) && <span className="tag" role="note">3D asset: review before merging (finding GP-ASSET-1)</span>}</>
+        : <span className="tag" role="note">invalid: {a.reason ?? "unknown"}</span>}{" "}
       {a.valid && <button type="button" className="ghost" aria-label={`Preview ${a.path}`}
         onClick={() => setOpen(open === a.path ? null : a.path)}>Preview</button>}
     </li>)}</ul>

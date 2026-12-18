@@ -291,6 +291,8 @@ The sections below describe isolated mode in full; in local `copy` mode, "In" is
 * Assets a task needs are provided as a **read-only asset overlay**: the platform copies the operator-approved asset folders (or the files a task's read set names) into the workspace, records their hashes and marks them read-only. Large overlays are cached per project and revision in the worker so they are not copied every time.
 * Git LFS files are materialized into the overlay by the platform; the agent never needs LFS credentials.
 
+Interim rule for local branches (T-BE-36, 2026-12-18): until the asset exit exists, an agent's branch may carry a `.glb` (valid glTF 2.0 binary, at most 50 MiB). The exit gate flags it as `GP-ASSET-1 binary 3D asset: review required` (outcome `blocked`, merge needs `confirm`); every other binary stays `GP-FS-6 binary content`, and a malformed or oversized `.glb` is `GP-FS-6 invalid 3D asset`. The branch diff is read without `--binary`, so it holds blob ids, not content, and stays under the Git output limit.
+
 ### Out (asset exit)
 
 1. Agents write new or changed assets only under a declared output folder in the workspace (default `vf-out/assets/`, configurable per project), with the intended project destination in a small manifest (`vf-out/assets.json`: path, destination, source, tool used, prompt or script).
