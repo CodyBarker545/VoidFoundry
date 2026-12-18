@@ -187,11 +187,13 @@ def test_acceptance_workflow(setup):
         assert plan["approvals"]["slam_animation"] == "approved"
         v2 = {t["key"]: t for t in plan["versions"][1]["body"]["tasks"]}
         assert v2["shockwave_vfx"]["acceptance"] == ["Shockwave reads as red and black"]
-        # write_scope and read_hints were added to PlanTask in Milestone C. The v1 fixture predates
-        # them, so they must default to empty; every other field must match the fixture exactly.
+        # write_scope and read_hints were added to PlanTask in Milestone C, requirement_ids and
+        # roadmap_ids in T-BE-32. The v1 fixture predates them, so they must default to empty;
+        # every other field must match the fixture exactly.
         stored = plan["versions"][0]["body"]["tasks"]
         assert all(t["write_scope"] == [] and t["read_hints"] == [] for t in stored)
-        defaulted = ("write_scope", "read_hints")
+        assert all(t["requirement_ids"] == [] and t["roadmap_ids"] == [] for t in stored)
+        defaulted = ("write_scope", "read_hints", "requirement_ids", "roadmap_ids")
         assert [{k: v for k, v in t.items() if k not in defaulted} for t in stored] == PLAN["tasks"]
     assert tree(root) == before
 

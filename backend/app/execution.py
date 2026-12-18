@@ -35,6 +35,7 @@ from .context import esc, instruction_files
 from .gitsafe import GitError, git, head
 from .planning import Key, Strict
 from .plans import Line, PlanBody, digest, fingerprints
+from .teams import approved_team_version
 from .policy import WORKSPACES, checked
 from .providers import Request as ProviderRequest
 from .scope import normalize, scopes_overlap, writable
@@ -90,6 +91,9 @@ class Limits(Strict):
     timeout: int
 
 
+TRACE_FIELDS = ("team_version", "profile_hash", "requirement_ids", "roadmap_ids")
+
+
 class TaskContract(Strict):
     """Immutable snapshot of an approved task plus control-plane fields."""
     schema_version: Literal["1"] = "1"
@@ -115,6 +119,13 @@ class TaskContract(Strict):
     fingerprint: str
     limits: Limits
     permission_mode: Literal["ask", "auto"] = "ask"  # older contracts were always Ask
+    # Traceability (C12, C14). Contracts stored before these fields existed validate with the
+    # defaults, which mean "unknown" (None) or "none declared" (empty). schema_version stays "1":
+    # the change is additive and old rows must keep loading and keep their contract_sha.
+    team_version: int | None = None    # newest operator-approved project team version at dispatch
+    profile_hash: str | None = None    # sha256 of the whole role profile snapshot used at dispatch
+    requirement_ids: tuple[str, ...] = ()
+    roadmap_ids: tuple[str, ...] = ()
 
 
 # LEGACY RESTRICTED MODE (2026-12-15, Milestone C0). Part of the tool-less vf-edits path:
@@ -274,7 +285,11 @@ def approval_stale_reason(target: str, fingerprint: str, approvals: Sequence[db.
     return ""
 
 
-def build_contract(spec, profiles, plan, version, task, base, fingerprint) -> TaskContract:
+def profile_hash(profile) -> str:
+    return digest(profile.model_dump(mode="json"))
+
+
+def build_contract(spec, profiles, plan, version, task, base, fingerprint, team_version=None) -> TaskContract:
     pol = spec.execution
     allow, deny = pol.globs(task.role)
     return TaskContract(
@@ -287,7 +302,9 @@ def build_contract(spec, profiles, plan, version, task, base, fingerprint) -> Ta
         profile_version=profiles[task.role].version, fingerprint=fingerprint,
         limits=Limits(max_files=pol.max_files, max_file_bytes=pol.max_file_bytes,
                       max_prompt_chars=pol.max_prompt_chars, timeout=pol.timeout),
-        permission_mode=pol.task_mode)
+        permission_mode=pol.task_mode, team_version=team_version,
+        profile_hash=profile_hash(profiles[task.role]),
+        requirement_ids=task.requirement_ids, roadmap_ids=task.roadmap_ids)
 
 
 # ---------------------------------------------------------------- workspaces
@@ -807,11 +824,25 @@ class Executor:
         for task in body.tasks:
             if task.key in pinned:
                 current = build_contract(spec, self.app.state.profiles, plan, source.plan_version,
-                                         task, base, prints[task.key]).model_dump(mode="json")
+                                         task, base, prints[task.key],
+                                         approved_team_version(s, source.project_id)).model_dump(mode="json")
+                # A contract stored before the traceability fields existed is compared without them.
+                for name in TRACE_FIELDS:
+                    if name not in attempts[task.key].contract:
+                        current.pop(name, None)
                 if digest(current) != pinned[task.key]:
                     old_hash = attempts[task.key].contract.get("policy_hash")
                     if old_hash is not None and old_hash != current["policy_hash"]:
                         raise reexecution.ReexecutionError("stale_run", CONTRACT_POLICY_CHANGED)
+                    stored = attempts[task.key].contract
+                    if "team_version" in stored and stored["team_version"] != current["team_version"]:
+                        was = stored["team_version"] if stored["team_version"] is not None else "none"
+                        now = current["team_version"] if current["team_version"] is not None else "none"
+                        raise reexecution.ReexecutionError("stale_run", (
+                            f"The approved team version changed from {was} to {now} since this task ran"))
+                    if "profile_hash" in stored and stored["profile_hash"] != current["profile_hash"]:
+                        raise reexecution.ReexecutionError("stale_run", (
+                            "The role's profile changed since this task ran"))
                     raise reexecution.ReexecutionError("stale_run", "The original task contract is no longer current")
         retained = {key: execution_id for key, execution_id in source.selection.get("retained_executions", {}).items()
                     if key not in keys}
@@ -997,7 +1028,8 @@ class Executor:
                     first = (s.scalar(select(func.max(db.TaskExecution.attempt)).filter_by(
                         plan_id=plan.id, plan_version=run.plan_version, task_key=key)) or 0) + 1
                     contract = build_contract(spec, self.app.state.profiles, plan, run.plan_version, task,
-                                              run.selection["base_revision"], prints[key])
+                                              run.selection["base_revision"], prints[key],
+                                              approved_team_version(s, run.project_id))
                     # Best of two: both attempts share this one contract and take consecutive attempt
                     # numbers (the table keys on them); max_attempts counts such pairs, not rows.
                     chosen = (pair_assignments if spec.execution.best_of_two else self._single)(

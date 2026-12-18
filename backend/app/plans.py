@@ -41,6 +41,10 @@ class PlanTask(Strict):
     # Proposed by the model, narrowed by operator policy at execution. Never widens it.
     write_scope: tuple[str, ...] = Field(default=(), max_length=12)
     read_hints: tuple[str, ...] = Field(default=(), max_length=24)
+    # Traceability (C14): IDs of this project's requirements and roadmap items this task serves.
+    # Checked against the project when a plan version is saved; never widen any scope or authority.
+    requirement_ids: tuple[Annotated[str, StringConstraints(max_length=64)], ...] = Field(default=(), max_length=24)
+    roadmap_ids: tuple[Annotated[str, StringConstraints(max_length=64)], ...] = Field(default=(), max_length=24)
 
     @model_validator(mode="after")
     def paths(self):
@@ -95,6 +99,25 @@ def check_assignments(body: PlanBody, team: dict) -> PlanBody:
         if task.role in UNASSIGNABLE:
             raise PlanRejected(f"task {task.key}: the orchestrator cannot be assigned work")
     return body
+
+
+def check_trace_ids(session, project_id, body: PlanBody, before: PlanBody | None = None) -> None:
+    """Refuse requirement and roadmap IDs that do not exist in this project. Tasks unchanged from
+    the prior version are not re-checked, so an old plan stays editable if a requirement later goes."""
+    old = {t.key: t for t in before.tasks} if before else {}
+    wanted = [t for t in body.tasks if (t.requirement_ids or t.roadmap_ids) and old.get(t.key) != t]
+    if not wanted:
+        return
+    known = {}
+    for name, table in (("requirement", db.RequirementVersion), ("roadmap item", db.RoadmapVersion)):
+        row = session.scalar(select(table).filter_by(project_id=project_id).order_by(table.version.desc()).limit(1))
+        known[name] = {i.get("key") for i in (row.body.get("items", ()) if row else ())}
+    for task in wanted:
+        for name, ids in (("requirement", task.requirement_ids), ("roadmap item", task.roadmap_ids)):
+            missing = [i for i in ids if i not in known[name]]
+            if missing:
+                raise PlanRejected(f"task {task.key}: unknown {name} ID(s) for this project: "
+                                   + ", ".join(missing[:5]))
 
 
 def patch_items(current, upsert, remove):
@@ -175,6 +198,7 @@ def save_plan(session, project_id, conversation_id, body, message_id):
         before = PlanBody.model_validate(current.body)
     if before == body:
         return None
+    check_trace_ids(session, project_id, body, before)  # before anything is added
     if plan is None:
         plan = db.Plan(project_id=project_id, conversation_id=conversation_id, current_version=0)
         session.add(plan)
@@ -199,7 +223,7 @@ def task_content(task: PlanTask) -> dict:
     """Fingerprinted content. Empty scope fields are omitted so approvals recorded
     before they existed keep their fingerprints."""
     data = task.model_dump(mode="json")
-    for name in ("write_scope", "read_hints"):
+    for name in ("write_scope", "read_hints", "requirement_ids", "roadmap_ids"):
         if not data[name]:
             del data[name]
     return data

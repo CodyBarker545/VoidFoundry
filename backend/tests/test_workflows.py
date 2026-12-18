@@ -224,6 +224,29 @@ def test_audit_entry_written_without_values(rig):
     assert c.get("/api/audit/verify").json()["ok"] is True
 
 
+def test_trace_ids_refused_in_templates_at_load(tmp_path):
+    for field in ("requirement_ids", "roadmap_ids"):
+        data = json.loads((workflows.WORKFLOWS / "fix-with-test.json").read_text())
+        data["tasks"][0][field] = ["R-one"]
+        with pytest.raises(ValueError, match=f"authority.*{field}"):
+            workflows.read_workflow(write(tmp_path, tasks=data["tasks"]))
+
+
+def test_rejected_plan_gives_422_and_writes_nothing(rig, monkeypatch):
+    c, _, engine, pid, cid = rig
+
+    def refuse(*args):
+        raise workflows.PlanRejected("task x: unknown requirement ID(s) for this project: R-nope")
+
+    monkeypatch.setattr(workflows, "save_plan", refuse)
+    r = start(c, pid, cid)
+    assert r.status_code == 422 and "unknown requirement ID" in r.json()["detail"]
+    with Session(engine) as s:
+        assert not s.scalars(select(db.Plan)).all() and not s.scalars(select(db.PlanVersion)).all()
+        assert not s.scalars(select(db.Message).filter_by(route="workflow")).all()
+        assert not s.scalars(select(db.AuditLog).filter_by(action="plan.from_workflow")).all()
+
+
 def test_race_with_another_plan_gives_409_and_writes_nothing(rig, monkeypatch):
     c, _, engine, pid, cid = rig
 
