@@ -1,0 +1,61 @@
+{
+  "name": "smoke",
+  "tasks": [
+    {
+      "key": "fix_add",
+      "files": {
+        "src/calc.py": "def add(a, b):\n    return a - b\n",
+        "check.py": "import os\nimport sys\n\nsys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), \"src\"))\nfrom calc import add\n\nsys.exit(0 if add(2, 3) == 5 else 1)\n"
+      },
+      "prompt": "Fix add() in src/calc.py so it returns the sum of its arguments.",
+      "verify": [
+        {
+          "name": "check",
+          "args": [
+            "check.py"
+          ],
+          "timeout": 30
+        }
+      ],
+      "mock_script": [
+        [
+          {
+            "say": "Working on it."
+          },
+          {
+            "edit": "src/calc.py",
+            "content": "def add(a, b):\n    return a + b\n"
+          }
+        ]
+      ]
+    },
+    {
+      "key": "fix_mul",
+      "files": {
+        "src/calc2.py": "def mul(a, b):\n    return a + b\n",
+        "check.py": "import os\nimport sys\n\nsys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), \"src\"))\nfrom calc2 import mul\n\nsys.exit(0 if mul(3, 4) == 12 else 1)\n"
+      },
+      "prompt": "Fix mul() in src/calc2.py so it returns the product of its arguments.",
+      "verify": [
+        {
+          "name": "check",
+          "args": [
+            "check.py"
+          ],
+          "timeout": 30
+        }
+      ],
+      "mock_script": [
+        [
+          {
+            "say": "Working on it."
+          },
+          {
+            "edit": "src/calc2.py",
+            "content": "def mul(a, b):\n    return a + b + 1\n"
+          }
+        ]
+      ]
+    }
+  ]
+}

@@ -7,6 +7,7 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     Index,
@@ -566,6 +567,36 @@ class AuditLog(Base):
     data = col(JSON, nullable=False)
     prev_hash = col(String(64), nullable=False)
     hash = col(String(64), nullable=False, unique=True)
+
+
+class EvaluationRun(Base):
+    """One operator-started benchmark run (Milestone F, evaluation.py). `configuration` keys the
+    results: provider, model, profile revision, configuration version and strategy. Only the length
+    of the operator's note is kept, never its text. human_ratings is not created yet."""
+    __tablename__ = "evaluation_runs"
+    finished_at = col(DateTime)
+    suite = col(String, nullable=False)
+    suite_hash = col(String(64), nullable=False)
+    state = col(String, nullable=False, default="running")  # running, completed, stopped, failed
+    stop_reason = col(String)
+    budget = col(JSON, nullable=False)  # max_model_calls, max_seconds, repetitions
+    used = col(JSON, nullable=False)  # model_calls, seconds
+    configuration = col(JSON, nullable=False)
+    note_length = col(Integer, nullable=False, default=0)
+
+
+class BenchmarkResult(Base):
+    """One task repetition of a run. Usage keeps only what the provider reported."""
+    __tablename__ = "benchmark_results"
+    run_id = col(ForeignKey("evaluation_runs.id"), nullable=False)
+    task_key = col(String, nullable=False)
+    repetition = col(Integer, nullable=False)
+    outcome = col(String, nullable=False)  # verified, failed, error, skipped
+    checks = col(JSON, nullable=False)
+    seconds = col(Float, nullable=False)
+    usage = col(JSON, nullable=False)
+    session_id = col(ForeignKey("agent_sessions.id"))
+    __table_args__ = (Index("ix_benchmark_results_run", "run_id", "task_key", "repetition"),)
 
 
 def database(path=None):

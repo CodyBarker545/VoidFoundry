@@ -21,9 +21,9 @@ D for evaluation of verified tasks; E for tool management pages. Read `agent-des
 | `[ ]` | Provider management, including Codex real streaming verification 2026-12-17: read-only overview built (T-BE-16): status, CLI fixture verification, allowlists, 7-day failure reasons, budget, in Settings. Not done: provider configuration controls, real Codex streaming verification. |
 | `[ ]` | Resource monitoring (disk use of workspaces, running processes) 2026-12-17: read-only slice built (T-BE-13): `GET /api/resources` sizes the worktree and workspace folders (bounded), links them to sessions, marks orphans, lists the platform's tracked processes, and Settings shows it with a Refresh button. Not done: cleanup (manual for now), pid and start times for adapter processes, WSL worker workspaces, history. Row stays open pending review and the `settings.test.tsx` no-button assertion. |
 | `[ ]` | Token usage analytics per call, task, project, provider and role 2026-12-16: first frontend slice only (sessions per project, provider and model from the existing listing, mock-tested); per call, task and role analytics and the backend `analytics.py` remain open. 2026-12-17: `analytics.py` and `GET /api/projects/{pid}/analytics/usage` (group by provider, model, role, task, kind, day; since/until; chat, analysis, task, session, review and manual review calls) and a "Token usage" section in `Analytics.tsx` built and tested on synthetic data. Open: per-call listing, cross-project view, role from non-task sessions, and a real-provider check; row stays `[ ]` until then. |
-| `[ ]` | Agent performance evaluation |
+| `[ ]` | Agent performance evaluation 2026-12-17: foundation only (T-BE-20): `evaluation_runs` and `benchmark_results`, a suite format with a two-task synthetic smoke suite, an operator command that runs one single-agent session per task and repetition and runs the suite's verification commands, and read-only `GET /api/evaluation/runs[/{id}]`. Mock adapter only; no benchmark results exist yet and no real provider has run. |
 | `[ ]` | Workflow performance evaluation |
-| `[ ]` | Single-agent versus multi-agent benchmarking, starting from D's single-agent baseline; decides whether B.5's deferred team features return |
+| `[ ]` | Single-agent versus multi-agent benchmarking, starting from D's single-agent baseline; decides whether B.5's deferred team features return 2026-12-17: the runner records strategy `single-agent` (T-BE-20, mock-tested); no multi-agent strategy, no real run and no comparison yet. |
 | `[ ]` | Tool loop versus legacy tool-less mode: cost and quality per verified task |
 | `[ ]` | Agent and model comparison: cloud agents, ACP agents and local models on the same benchmark tasks (verified-task rate, time, tokens); decides defaults per task type and whether direct adapters can be retired for ACP |
 | `[ ]` | Context efficiency evaluation (including summarization vs trimming, OD5, and provider compaction in agent sessions) |
@@ -51,7 +51,7 @@ Analytics, Knowledge, Settings and management pages.
 Sprint 1 verified that Analytics displays session tool calls and denials in totals, provider and model breakdowns, and individual rows when the listing includes them. Live counter display awaits the backend addition.
 
 ## Database requirements
-`evaluation_runs`, `benchmark_results`, `human_ratings`, `audit_log`, usage aggregation views.
+`evaluation_runs`, `benchmark_results`, `human_ratings`, `audit_log`, usage aggregation views. 2026-12-17: `evaluation_runs` and `benchmark_results` exist (migration `s650`); `human_ratings` is not created yet (no feature uses it).
 
 ## Agent responsibilities
 None new. Measured as subjects.
