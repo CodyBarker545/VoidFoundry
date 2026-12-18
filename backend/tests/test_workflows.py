@@ -222,3 +222,30 @@ def test_audit_entry_written_without_values(rig):
     assert rows[0]["data"]["workflow"] == "fix-with-test" and rows[0]["data"]["tasks"] == 3
     assert "Login fails" not in json.dumps(rows[0]["data"])
     assert c.get("/api/audit/verify").json()["ok"] is True
+
+
+def test_race_with_another_plan_gives_409_and_writes_nothing(rig, monkeypatch):
+    c, _, engine, pid, cid = rig
+
+    def racing(s, project_id, conversation_id, body, message_id):
+        # Another request created the plan after the check: the unique constraint fires.
+        s.add(db.Plan(project_id=project_id, conversation_id=conversation_id, current_version=0))
+        s.add(db.Plan(project_id=project_id, conversation_id=conversation_id, current_version=0))
+        s.flush()
+
+    monkeypatch.setattr(workflows, "save_plan", racing)
+    lost = start(c, pid, cid)
+    assert lost.status_code == 409 and lost.json()["detail"] == "This conversation already has a plan"
+    with Session(engine) as s:
+        assert not s.scalars(select(db.Plan)).all() and not s.scalars(select(db.PlanVersion)).all()
+        assert not s.scalars(select(db.Message).filter_by(route="workflow")).all()
+        assert not s.scalars(select(db.AuditLog).filter_by(action="plan.from_workflow")).all()
+
+
+def test_streaming_conversation_refused(rig, monkeypatch):
+    c, app, engine, pid, cid = rig
+    monkeypatch.setattr(app.state.runs, "busy", lambda conversation: conversation == cid)
+    refused = start(c, pid, cid)
+    assert refused.status_code == 409 and "streaming" in refused.json()["detail"]
+    with Session(engine) as s:
+        assert not s.scalars(select(db.Plan)).all()

@@ -187,24 +187,31 @@ def router(engine):
             # existing plan counts as pending: a workflow only seeds a conversation that has none.
             if s.scalar(select(db.Plan.id).filter_by(conversation_id=cid)) is not None:
                 raise HTTPException(409, "This conversation already has a plan")
-            row.updated_at = db.now()
-            number = (s.scalar(select(func.max(db.Message.revision)).filter_by(conversation_id=cid)) or 0) + 1
-            reply = db.Message(conversation_id=cid, revision=number, role="system", route="workflow",
-                               content="", request={}, meta=dict(route="workflow", workflow=workflow.name))
-            s.add(reply)
-            s.flush()
-            saved = save_plan(s, project_id, cid, body, reply.id)
-            version, changes = saved
-            reply.content = (f"Started a plan from the **{workflow.name}** workflow. It awaits your approval; "
-                             "nothing runs until you approve it.")
-            reply.meta = dict(route="workflow", workflow=workflow.name, plan=dict(version=version.version, changes=changes))
-            audit.record(s, action="plan.from_workflow", actor=OPERATOR, project_id=project_id,
-                         subject_type="plan", subject_id=version.plan_id,
-                         data=dict(workflow=workflow.name, hash=digest, version=version.version,
-                                   tasks=len(body.tasks)))
             try:
+                row.updated_at = db.now()
+                number = (s.scalar(select(func.max(db.Message.revision)).filter_by(conversation_id=cid)) or 0) + 1
+                reply = db.Message(conversation_id=cid, revision=number, role="system", route="workflow",
+                                   content="", request={}, meta=dict(route="workflow", workflow=workflow.name))
+                s.add(reply)
+                s.flush()
+                saved = save_plan(s, project_id, cid, body, reply.id)
+                assert saved is not None  # the conversation had no plan, so a version is always stored
+                version, changes = saved
+                reply.content = (f"Started a plan from the **{workflow.name}** workflow. It awaits your approval; "
+                                 "nothing runs until you approve it.")
+                reply.meta = dict(route="workflow", workflow=workflow.name,
+                                  plan=dict(version=version.version, changes=changes))
+                audit.record(s, action="plan.from_workflow", actor=OPERATOR, project_id=project_id,
+                             subject_type="plan", subject_id=version.plan_id,
+                             data=dict(workflow=workflow.name, hash=digest, version=version.version,
+                                       tasks=len(body.tasks)))
                 s.commit()
-            except (StaleDataError, IntegrityError):
+            except IntegrityError:
+                # A concurrent request created the plan between the check and the insert.
+                s.rollback()
+                raise HTTPException(409, "This conversation already has a plan") from None
+            except StaleDataError:
+                s.rollback()
                 raise HTTPException(409, "Conversation changed") from None
             return dict(version=version.version, changes=changes, message_id=reply.id)
 

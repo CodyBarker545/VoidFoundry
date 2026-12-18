@@ -13,7 +13,6 @@ from pydantic import Field, StringConstraints, ValidationError, model_validator
 from sqlalchemy import select
 
 from . import database as db
-
 from .planning import Key, Label, Strict
 from .scope import normalize, protected, valid_glob
 
