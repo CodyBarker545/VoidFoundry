@@ -834,6 +834,15 @@ class Executor:
                     old_hash = attempts[task.key].contract.get("policy_hash")
                     if old_hash is not None and old_hash != current["policy_hash"]:
                         raise reexecution.ReexecutionError("stale_run", CONTRACT_POLICY_CHANGED)
+                    stored = attempts[task.key].contract
+                    if "team_version" in stored and stored["team_version"] != current["team_version"]:
+                        was = stored["team_version"] if stored["team_version"] is not None else "none"
+                        now = current["team_version"] if current["team_version"] is not None else "none"
+                        raise reexecution.ReexecutionError("stale_run", (
+                            f"The approved team version changed from {was} to {now} since this task ran"))
+                    if "profile_hash" in stored and stored["profile_hash"] != current["profile_hash"]:
+                        raise reexecution.ReexecutionError("stale_run", (
+                            "The role's profile changed since this task ran"))
                     raise reexecution.ReexecutionError("stale_run", "The original task contract is no longer current")
         retained = {key: execution_id for key, execution_id in source.selection.get("retained_executions", {}).items()
                     if key not in keys}

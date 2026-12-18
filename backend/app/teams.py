@@ -71,10 +71,13 @@ def impact(items, changed, kind):
 def approved_team_version(session, project_id) -> int | None:
     """Newest team version the operator approved (the same rule the team versions API shows as
     current), or None when no team version has been approved. Read only."""
-    approved = {d.fingerprint for d in session.scalars(select(db.ConfigurationApproval).filter_by(
-        project_id=project_id, target="team", decision="approved"))}
+    # The latest decision per fingerprint wins, as in the team versions API: a version approved
+    # and later rejected does not count.
+    latest = {d.fingerprint: d.decision for d in session.scalars(select(db.ConfigurationApproval).filter_by(
+        project_id=project_id, target="team").order_by(db.ConfigurationApproval.created_at,
+                                                       db.ConfigurationApproval.id))}
     for row in session.scalars(select(db.TeamVersion).filter_by(project_id=project_id).order_by(
             db.TeamVersion.version.desc())):
-        if digest([project_id, "team", row.body, row.fingerprints]) in approved:
+        if latest.get(digest([project_id, "team", row.body, row.fingerprints])) == "approved":
             return row.version
     return None

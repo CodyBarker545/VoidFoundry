@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app import database as db
@@ -182,3 +183,68 @@ def test_approved_team_version_follows_operator_approval(schema_engine):
                                        fingerprint=plans.digest([pid, "team", rows[2].body, rows[2].fingerprints])))
         s.flush()
         assert teams.approved_team_version(s, pid) == 2
+
+
+def test_latest_team_decision_wins(schema_engine):
+    from datetime import datetime, timedelta
+    pid, _ = project_with(schema_engine)
+    t0 = datetime(2026, 1, 1)
+    with Session(schema_engine) as s:
+        s.add(db.TeamVersion(project_id=pid, version=1, changes=[], fingerprints={"k": "1"},
+                             body=dict(items=[dict(key="orchestrator")])))
+        s.flush()
+        row = s.query(db.TeamVersion).one()
+        fp = plans.digest([pid, "team", row.body, row.fingerprints])
+        s.add(db.ConfigurationApproval(project_id=pid, target="team", decision="approved", fingerprint=fp,
+                                       created_at=t0))
+        s.flush()
+        assert teams.approved_team_version(s, pid) == 1
+        s.add(db.ConfigurationApproval(project_id=pid, target="team", decision="rejected", fingerprint=fp,
+                                       created_at=t0 + timedelta(seconds=1)))
+        s.flush()
+        assert teams.approved_team_version(s, pid) is None  # approved, then rejected: does not count
+
+
+# ---- re-execution pinning (C12): the refusal names what changed
+from backend.tests.test_execution_core import rig  # noqa: E402,F401
+from backend.tests.test_reexecute_preview import source_run  # noqa: E402,F401
+
+
+def rewrite_contracts(engine, run_id, change):
+    with Session(engine) as s, s.begin():
+        for row in s.scalars(
+                select(db.TaskExecution).filter_by(run_id=run_id)):
+            contract = change(dict(row.contract))
+            row.contract = contract
+            row.contract_sha = plans.digest(contract)
+
+
+def preview(c, pid, run_id):
+    return c.get(f"/api/projects/{pid}/runs/{run_id}/reexecute-preview")
+
+
+def test_reexecution_ignores_trace_fields_missing_from_an_old_contract(rig, source_run):
+    c, pid, run_id = source_run
+    rewrite_contracts(rig.engine, run_id, lambda d: {k: v for k, v in d.items() if k not in ex.TRACE_FIELDS})
+    assert preview(c, pid, run_id).status_code == 200
+
+
+def test_reexecution_refused_when_the_approved_team_version_changed(rig, source_run):
+    c, pid, run_id = source_run
+    assert preview(c, pid, run_id).status_code == 200  # stored contracts say team_version None
+    with Session(rig.engine) as s, s.begin():
+        body, prints = dict(items=[dict(key="orchestrator")]), {"k": "1"}
+        s.add(db.TeamVersion(project_id=pid, version=1, changes=[], fingerprints=prints, body=body))
+        s.add(db.ConfigurationApproval(project_id=pid, target="team", decision="approved",
+                                       fingerprint=plans.digest([pid, "team", body, prints])))
+    refused = preview(c, pid, run_id)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["detail"] == "The approved team version changed from none to 1 since this task ran"
+
+
+def test_reexecution_refused_when_the_profile_changed(rig, source_run):
+    c, pid, run_id = source_run
+    rewrite_contracts(rig.engine, run_id, lambda d: dict(d, profile_hash="0" * 64))
+    refused = preview(c, pid, run_id)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["detail"] == "The role's profile changed since this task ran"
