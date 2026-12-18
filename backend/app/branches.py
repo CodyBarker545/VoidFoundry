@@ -144,9 +144,17 @@ def router(engine):
         if row is None or row.project_id != project_id:
             raise HTTPException(404)
         try:
-            return manager.start_manual_review(session_id, project_id, spec, data.revision)
+            started = manager.start_manual_review(session_id, project_id, spec, data.revision)
         except (SessionError, GitError, OSError, ValueError) as exc:
             fail(exc)
+        with Session(engine) as s:
+            review_row = s.get(db.ManualReview, started["review_id"])
+            provider, same_provider = (review_row.provider, review_row.same_provider) if review_row else (None, None)
+        # Metadata only: the reviewer's output is never recorded.
+        return dict(started, **record_after_commit(
+            action="review.request", project_id=project_id, subject_type="session", subject_id=session_id,
+            data=dict(review_id=started["review_id"], revision=data.revision, reviewer_provider=provider,
+                      same_provider=same_provider)))
 
     @api.get("/sessions/{session_id}/reviews/{review_id}")
     def review_state(request: Request, project_id: str, session_id: str, review_id: str, spec=Depends(project)):

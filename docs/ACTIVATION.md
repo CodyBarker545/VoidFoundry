@@ -14,14 +14,14 @@ Derived from the rehearsal in `backend/tests/test_g_rehearsal.py` (T-BE-26, 2026
 6. Post-merge validation settles to `validated` with `can_revert` true.
 7. Rollback through `POST .../integrations/{id}/revert`: a new commit on top of the merge commit whose tree equals the pre-merge tree; file contents return; the first-parent history is revert, merge, previous tip; the working tree is clean.
 8. A second rollback of the same merge is refused with 409 `state` and changes nothing.
-9. The audit chain lists exactly `plan.approve`, `plan.approve`, `change.approve`, `branch.merge` in order and `GET /api/audit/verify` is ok.
+9. The audit chain lists exactly `plan.approve`, `plan.approve`, `run.create`, `review.request`, `change.approve`, `branch.merge`, `integration.revert` in order and `GET /api/audit/verify` is ok.
 10. No command line containing `git ... push` was started (a spy on `subprocess.Popen`), no remote exists, and a sentinel folder beside the repository is byte-identical.
 
 `test_a_project_without_agent_execution_cannot_run_dispatch_or_start_a_session` proves the execution-disabled refusals (section 4). `test_recover_continues_when_one_workspace_cannot_be_deleted` proves the startup fix (RECOVERY.md section 1).
 
 Findings from the rehearsal, not fixed here:
-* The revert route, manual reviews, run creation and discard of a merged branch write no audit row (`audit.record` is called only from `chat.py:610,650`, `branches.py:220,237,277,285`, `candidates.py:262`, `baselines.py:183`). The revert is recorded on its integration row (`reverted_by`, `revert_commit`) instead. If the operator needs the revert in the audit log, that is a code change in `integration.py`.
-* The scheduler's `Executor._dispatch` (`execution.py:980`) has no execution check of its own. The refusal is at run creation and resume; a run created while a project was enabled and then disabled in the catalog is not stopped by `advance`/`dispatch`. The catalog is read at server start, so disabling needs a restart; this was reasoned from code and not tested.
+* Fixed by T-BE-27: the human revert (`integration.revert`), the automatic revert after failed post-merge validation (`integration.auto_revert`, actor `platform`), the manual review request (`review.request`) and run create, cancel, resume and reexecute (`run.create`, `run.cancel`, `run.resume`, `run.reexecute`) now write audit rows, with `audit_record_failed` on the response if the append fails after the action committed. `test_audit_coverage.py`. Still unaudited: task cancel and a refused action (nothing changed).
+* Fixed by T-BE-27: `Executor._dispatch` now checks `permissions.agent_execution` first (`_execution_enabled`). A disabled project queues nothing; the run becomes `interrupted` with a visible detail and `resume` works once execution is re-enabled. Note `advance` already fails a run whose approvals went stale (the policy hash covers permissions), so the dispatch check covers the window between `advance` and dispatch; tested by calling `dispatch` directly.
 
 ## 2. Rules for the first real project
 

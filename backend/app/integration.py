@@ -20,6 +20,7 @@ operator's explicit action.
 """
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -30,11 +31,12 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from . import database as db
+from . import audit, database as db
 from . import local as localmode
 from . import baselines, validation
 from .gitsafe import GitError, git
 
+log = logging.getLogger(__name__)
 State = Literal["merged", "validated", "validation_failed", "reverted", "revert_failed"]
 REVERTIBLE = ("merged", "validated", "validation_failed", "revert_failed")
 PLATFORM = "platform"  # reverted_by for revert_on_failure; human reverts record the operator
@@ -268,6 +270,7 @@ class Integrations:
                 if row.state not in REVERTIBLE:
                     raise IntegrationError("state", f"the integration is {row.state}")
                 kind, target, commit, sid = row.kind, row.target, row.merge_commit, row.session_id
+                earlier = row.reason
             try:
                 if kind == "merge":
                     result = localmode.revert(root, target, commit)
@@ -298,6 +301,17 @@ class Integrations:
                         reason=result["reason"], by=by, conflicts=result["conflicts"][:100])
         if not result["reverted"]:
             raise IntegrationError(result["reason"], conflicts=result["conflicts"][:100])
+        # Post-commit audit (T-BE-17 rule): a failed append keeps the success and is flagged.
+        auto = by == PLATFORM
+        try:
+            audit.record(self.engine, action="integration.auto_revert" if auto else "integration.revert",
+                         actor=by, project_id=project_id, subject_type="integration", subject_id=iid,
+                         data=dict(integration_id=iid, kind=kind, merge_commit=commit,
+                                   revert_commit=result["commit"], reason=earlier))
+        except Exception as exc:
+            log.error("audit record failed after commit: action=integration.revert project_id=%s subject_id=%s (%s)",
+                      project_id, iid, type(exc).__name__)
+            result = dict(result, audit_record_failed=True)
         return result
 
 
@@ -349,6 +363,7 @@ def router(engine):
             raise HTTPException(409, dict(code=exc.code, detail=exc.detail, **exc.extra)) from None
         with Session(engine) as s:
             out = view(s, own(s, project_id, integration_id), spec)
-        return RevertOut(reverted=True, commit=result["commit"], integration=out).model_dump(mode="json")
+        body = RevertOut(reverted=True, commit=result["commit"], integration=out).model_dump(mode="json")
+        return dict(body, audit_record_failed=True) if result.get("audit_record_failed") else body
 
     return api
