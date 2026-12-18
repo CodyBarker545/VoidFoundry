@@ -65,7 +65,7 @@ function TokenUsage({ projectId }: { projectId: string }) {
     <label>Group by <select aria-label="Group by" value={groupBy} onChange={e => setGroupBy(e.target.value)}>
       {GROUPS.map(g => <option key={g} value={g}>{g}</option>)}</select></label>
     {query.isError ? <p role="alert">Token usage unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>
-      : !report ? <p role="status">Loading token usage…</p>
+      : !report ? <p role="status">Loading token usageâ€¦</p>
       : !report.rows.length ? <p>No recorded model calls yet.</p>
       : <>
         <table aria-label="Token usage">
