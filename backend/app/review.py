@@ -211,6 +211,9 @@ def branch_diff(root: Path, base: str, revision: str) -> tuple[str, list[str], i
     return diff, files, lines
 
 
+MAX_BINARY_NOTES = 50
+
+
 def binary_notes(root: Path, base: str, revision: str, binary: set[str]) -> str:
     """Path, size and blob id of each binary file: all a reviewer gets of its content, never the bytes."""
     if not binary:
@@ -218,15 +221,22 @@ def binary_notes(root: Path, base: str, revision: str, binary: set[str]) -> str:
     items = git_bytes(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", base, revision],
                       cwd=root).decode("utf-8", "replace").split("\0")
     notes = []
+    shown = 0
     for meta, name in zip(items[0::2], items[1::2]):
         if name not in binary:
             continue
+        if shown == MAX_BINARY_NOTES:
+            break
+        shown += 1
+        quoted = json.dumps(name)  # escapes newlines and control characters: a path cannot forge a line
         blob = meta.split(" ")[3] if meta.startswith(":") and len(meta.split(" ")) > 3 else ""
         if blob and set(blob) != {"0"}:
             size = git(["cat-file", "-s", blob], cwd=root, timeout=10).strip()
-            notes.append(f"binary file {name}: {size} bytes, blob {blob} (content not shown)")
+            notes.append(f"binary file {quoted}: {size} bytes, blob {blob} (content not shown)")
         else:
-            notes.append(f"binary file {name}: deleted (content not shown)")
+            notes.append(f"binary file {quoted}: deleted (content not shown)")
+    if len(binary) > shown:
+        notes.append(f"and {len(binary) - shown} more binary files (not listed)")
     return "\n" + "\n".join(notes) if notes else ""
 
 
