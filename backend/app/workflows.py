@@ -33,8 +33,9 @@ SLOT = re.compile(r"\{([a-z][a-z0-9_]{0,31})\}")
 AUTHORITY = {"permissions", "providers", "agent_execution", "execution", "execution_enabled", "roles",
              "role_write", "path_classes", "agent_bindings", "allow_full_access", "mode_ceiling",
              "task_mode", "validation_commands", "validation_profile", "approved", "approvals",
-             "apply_changes", "run", "assignment", "provider", "model", "required_approvals"}
-TASK_FIELDS = set(PlanTask.model_fields)
+             "apply_changes", "run", "assignment", "provider", "model", "required_approvals",
+             "requirement_ids", "roadmap_ids"}  # traceability IDs name project data a template cannot know
+TASK_FIELDS = set(PlanTask.model_fields) - {"requirement_ids", "roadmap_ids"}
 
 
 class Placeholder(Strict):
@@ -206,6 +207,9 @@ def router(engine):
                              data=dict(workflow=workflow.name, hash=digest, version=version.version,
                                        tasks=len(body.tasks)))
                 s.commit()
+            except PlanRejected as exc:
+                s.rollback()  # save_plan refuses before adding anything; nothing is written
+                raise HTTPException(422, str(exc)) from None
             except IntegrityError:
                 # A concurrent request created the plan between the check and the insert.
                 s.rollback()

@@ -74,15 +74,11 @@ def test_plan_task_caps_trace_ids():
         PlanTask.model_validate(dict(base, roadmap_ids=["x" * 65]))
 
 
-def test_templates_are_not_treated_as_authority_for_trace_ids():
-    # TASK_FIELDS derives from PlanTask, so refuse_authority accepts the new fields as plain task fields
-    # and does not call them authority. A template that sets them is validated like any plan in save_plan
-    # (unknown IDs are refused there); workflows.py still needs a follow-up to turn that into a 422.
+def test_templates_cannot_set_trace_ids():
     data = dict(name="t", description="d", objective="o", placeholders={}, tasks=[
-        dict(key="a", role="gameplay_engineer", title="A", description="d", deliverables=["x"],
-             acceptance=["y"], validation=["z"], requirement_ids=["R-one"])])
-    workflows.refuse_authority(data)
-    assert "requirement_ids" not in workflows.AUTHORITY and "roadmap_ids" not in workflows.AUTHORITY
+        dict(key="a", role="gameplay_engineer", title="A", description="d", requirement_ids=["R-one"])])
+    with pytest.raises(ValueError, match="authority.*requirement_ids"):
+        workflows.refuse_authority(data)
 
 
 def project_with(engine, requirements=("R-one",), roadmap=("m1",)):
