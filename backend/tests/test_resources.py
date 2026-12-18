@@ -54,15 +54,17 @@ def test_items_states_sizes_and_labels(rig, world):
     worktrees, spaces = world
     with rig.client(Fake()) as client:
         pid, = client.app.state.active
-        ids = {k: str(uuid4()) for k in ("active", "kept", "gone", "ghost")}
+        ids = {k: str(uuid4()) for k in ("active", "kept", "gone", "ghost", "unchecked")}
         with Session(rig.engine) as s, s.begin():
             session(s, pid, ids["active"], "active")
             session(s, pid, ids["kept"], "ended", "proposed")
             session(s, pid, ids["gone"], "ended", "discarded")
+            session(s, pid, ids["unchecked"], "failed", "keep_failed")
         write(worktrees / pid / ids["active"] / "a.txt", 100)
         write(worktrees / pid / ids["active"] / "sub" / "b.txt", 50)
         write(worktrees / pid / ids["kept"] / "k.txt", 10)
         write(worktrees / pid / ids["gone"] / "g.txt", 5)
+        write(worktrees / pid / ids["unchecked"] / "u.txt", 5)
         write(worktrees / pid / ids["ghost"] / "x.txt", 7)  # no session row
         write(worktrees / "_merge" / "m.txt", 3)
         own = client.app.state.executor.root
@@ -75,12 +77,13 @@ def test_items_states_sizes_and_labels(rig, world):
         "worktree", "active", 150, 2, ids["active"], pid)
     assert by[f"wt/{pid}/{ids['kept']}"]["state"] == "kept"
     assert by[f"wt/{pid}/{ids['gone']}"]["state"] == "orphaned"
+    assert by[f"wt/{pid}/{ids['unchecked']}"]["state"] == "kept"  # a failed Keep is saved work (T-BE-35)
     ghost = by[f"wt/{pid}/{ids['ghost']}"]
     assert ghost["state"] == "orphaned" and ghost["session_id"] is None
     assert by["wt/_merge"]["kind"] == "other" and by["wt/_merge"]["state"] == "unknown"
     assert by[f"ws/{own.name}/exec1"]["kind"] == "workspace" and by[f"ws/{own.name}/exec1"]["state"] == "orphaned"
     assert by["ws/otherhash/exec2"]["state"] == "unknown"
-    assert body["workspaces"]["total_bytes"] == 150 + 10 + 5 + 7 + 3 + 20 + 4
+    assert body["workspaces"]["total_bytes"] == 150 + 10 + 5 + 5 + 7 + 3 + 20 + 4
     assert body["workspaces"]["truncated"] is False
     assert body["disk"]["total_bytes"] >= body["disk"]["free_bytes"] > 0
     assert body["measured_at"] and body["seconds"] >= 0

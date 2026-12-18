@@ -63,7 +63,7 @@ Never delete `VoidFoundryWorkspaces` as a whole, and never delete a folder in it
 
 ## 2a. A Keep that failed (outcome keep_failed)
 
-If Keep errors (for example `git output limit`), the worktree and `vf/<id>` branch are kept and the session shows `keep_failed` with the reason. It cannot be approved or merged. Inspect the branch in Git if you want the work, then discard it from the session view. Startup recovery leaves it alone until you do. Known gap: Settings, Resources still labels it `orphaned` (resources.py was out of scope for T-BE-35); it is not removed by that listing.
+If Keep errors (for example `git output limit`), the worktree and `vf/<id>` branch are kept and the session shows `keep_failed` with the reason. It cannot be approved or merged. Inspect the branch in Git if you want the work, then discard it from the session view. Startup recovery leaves it alone until you do. Settings, Resources lists it as `kept`.
 
 ## 3. A failed or half-done integration (merge) or revert
 
