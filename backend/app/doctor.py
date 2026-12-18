@@ -136,6 +136,23 @@ def newest(folder: Path) -> float:
     return max(times, default=0.0)
 
 
+def node_modules_stale(frontend: Path) -> bool:
+    """True when the installed tree (npm's hidden lockfile) does not match package-lock.json.
+    Cheap: two JSON reads and an mtime compare, no npm call. No package-lock.json: nothing to compare."""
+    lock = frontend / "package-lock.json"
+    hidden = frontend / "node_modules" / ".package-lock.json"
+    if not lock.is_file():
+        return False
+    try:
+        if not hidden.is_file() or hidden.stat().st_mtime < lock.stat().st_mtime:
+            return True
+        wanted = {k for k in json.loads(lock.read_text(encoding="utf-8"))["packages"] if k}
+        have = {k for k in json.loads(hidden.read_text(encoding="utf-8"))["packages"] if k}
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+    return wanted != have
+
+
 def check_frontend(production: bool) -> list[Check]:
     out = []
     for tool in ("node", "npm"):
@@ -148,7 +165,10 @@ def check_frontend(production: bool) -> list[Check]:
                              "install Node 20.17 or newer (includes npm)"))
     frontend = ROOT / "frontend"
     dist = frontend / "dist"
-    if (frontend / "node_modules").is_dir():
+    if (frontend / "node_modules").is_dir() and node_modules_stale(frontend):
+        out.append(check("node_modules", WARN, "node_modules does not match package-lock.json",
+                         "npm ci --prefix frontend"))
+    elif (frontend / "node_modules").is_dir():
         out.append(check("node_modules", OK, "frontend/node_modules present"))
     else:
         status = WARN if production and dist.is_dir() else FAIL

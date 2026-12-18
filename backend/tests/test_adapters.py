@@ -413,3 +413,49 @@ def test_effort_reaches_the_cli(cls):
     adapter, ctx, worker, _ = setup(cls)
     events(adapter, ctx)
     assert "--effort" not in worker.argv and all("effort" not in m.get("params", {}) for m in worker.sent)
+
+
+# ---- T-BE-37: Bash permission requests that carry blocked_path, and unsupported tools
+
+def ask(tool, data, answer="allow", **extra):
+    adapter, ctx, _, _ = setup(ClaudeAdapter)
+    seen, sent = [], []
+    ctx.decide = lambda kind, details: seen.append((kind, details)) or answer
+    adapter.write = sent.append
+    msg = dict(request_id="r1", request=dict(subtype="can_use_tool", tool_name=tool, input=data,
+                                             tool_use_id="toolu_1", **extra))
+    adapter.permission(ctx, msg)
+    return seen[0], sent[0]["response"]["response"]
+
+
+HEREDOC = "cat > Docs/FrogAssets.md <<'EOF'\n# Frog Assets\n\nsynthetic body\nEOF"
+
+
+def test_heredoc_bash_with_blocked_path_is_a_command_and_allow_works():
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, blocked_path="/work/fixture/Docs/FrogAssets.md")
+    assert kind == "command" and details["command"] == HEREDOC
+    assert result == dict(behavior="allow", updatedInput={"command": HEREDOC})
+    (_, details), result = ask("Bash", {"command": HEREDOC}, answer="deny", blocked_path="/x")
+    assert result["behavior"] == "deny"
+
+
+def test_push_is_still_refused_with_blocked_path():
+    (kind, details), result = ask("Bash", {"command": "git push origin main"}, blocked_path="/x")
+    assert kind == "command" and details["push"] is True and result["behavior"] == "deny"
+
+
+def test_over_limit_command_is_refused_with_a_reason():
+    (kind, details), result = ask("Bash", {"command": "echo " + "x" * 4000}, blocked_path="/x")
+    assert kind == "command" and details["command"] == "[unavailable]"
+    assert details["reason"] == "command too long to review"
+    assert result["behavior"] == "deny" and "too long to review" in result["message"]
+    (_, details), result = ask("Bash", {"command": "ls", "dangerouslyDisableSandbox": True})
+    assert result["behavior"] == "deny" and "sandbox bypass" in result["message"]
+
+
+def test_unknown_tool_denial_names_the_tool(caplog):
+    with caplog.at_level("WARNING"):
+        (kind, details), result = ask("SomethingNew", {"secret": "do-not-log"})
+    assert kind == "other" and details["tool"] == "SomethingNew"
+    assert result["behavior"] == "deny" and "SomethingNew is not supported for approval" in result["message"]
+    assert "SomethingNew" in caplog.text and "do-not-log" not in caplog.text

@@ -244,3 +244,32 @@ def test_origin_not_widened_when_off(schema_engine, tmp_path, monkeypatch):
         pid = next(iter(c.app.state.active))
         headers = {"origin": "http://127.0.0.1:8000", "x-void-foundry": "local"}
         assert c.get(f"/api/projects/{pid}/chat", headers=headers).status_code == 403
+
+
+# ---- T-BE-37: node_modules must match package-lock.json
+
+def lock_tree(root, lock_keys, installed_keys=None, installed_older=False):
+    front = root / "frontend"
+    (front / "node_modules").mkdir(parents=True)
+    (front / "package-lock.json").write_text(json.dumps({"packages": {k: {} for k in lock_keys}}))
+    if installed_keys is not None:
+        hidden = front / "node_modules/.package-lock.json"
+        hidden.write_text(json.dumps({"packages": {k: {} for k in installed_keys}}))
+        if installed_older:
+            os.utime(hidden, (1, 1))
+
+
+@pytest.mark.parametrize("lock,installed,older,status", [
+    (["", "node_modules/three"], ["node_modules/three"], False, "OK"),
+    (["", "node_modules/three"], [], False, "WARN"),            # three missing
+    (["", "node_modules/three"], None, False, "WARN"),          # no hidden lockfile
+    (["", "node_modules/three"], ["node_modules/three"], True, "WARN"),  # older than the lockfile
+])
+def test_node_modules_must_match_the_lockfile(tmp_path, monkeypatch, lock, installed, older, status):
+    monkeypatch.setattr(doctor, "ROOT", tmp_path)
+    monkeypatch.setattr(doctor.shutil, "which", lambda tool: None)
+    lock_tree(tmp_path, lock, installed, older)
+    result = by_name(doctor.check_frontend(production=False))["node_modules"]
+    assert result.status == getattr(doctor, status)
+    if status == "WARN":
+        assert "does not match package-lock.json" in result.detail and "npm ci --prefix frontend" in result.fix
