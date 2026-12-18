@@ -77,75 +77,11 @@ function Intake({submit}:{submit:Submit}) {
   </>;
 }
 
-function Panel<T extends {key:string}>({name,part,children,submit,dirty=false}:{name:string;part:Part<T>;children:ReactNode;submit:Submit;dirty?:boolean}) {
-  const [error,fail]=useState(false);
-  const [editing,setEditing]=useState(false);
+function Panel({name,part,children}:{name:string;part:{version:number;state:string};children:ReactNode}) {
   return <section>
     <h3>{name} · v{part.version} <span>{part.state}</span></h3>
     {children}
-    <details><summary>Version history</summary>{part.history.map(h=><details key={h.version}>
-      <summary>v{h.version} · {h.changes.join(", ") || "Metadata revision"}</summary>
-      <pre>{JSON.stringify(h.body,null,2)}</pre></details>)}</details>
-    {name!=="team" && <details><summary>Edit proposal JSON</summary>
-      <form onSubmit={e=>{
-        e.preventDefault();
-        try {
-          const {items,...fields}=JSON.parse(String(new FormData(e.currentTarget).get("body")));
-          const remove=part.body.items.filter(t=>!items.some((i:T)=>i.key===t.key)).map(t=>t.key);
-          fail(false);
-          void submit("edit",{...fields,part:name,version:part.version,upsert:items,remove});
-        } catch {fail(true);}
-      }}>
-        <textarea name="body" rows={14} defaultValue={JSON.stringify(part.body,null,2)}
-          onChange={e=>setEditing(e.target.value!==JSON.stringify(part.body,null,2))}/>
-        <button type="reset" onClick={()=>{setEditing(false);fail(false);}}>Discard edits</button>
-        <button>Save revision</button>{error && <span>Invalid JSON</span>}
-      </form>
-    </details>}
-    <Decisions target={name} part={part} submit={submit} disabled={editing || dirty}/>
   </section>;
-}
-
-function Decisions({target,part,submit,disabled=false}:{target:string;part:{fingerprint:string;outdated:boolean};submit:Submit;disabled?:boolean}) {
-  return <div className="actions">
-    {["approved","rejected"].map(decision=><button key={decision} disabled={disabled || part.outdated}
-      onClick={()=>void submit("decisions",{target,fingerprint:part.fingerprint,decision})}>
-      {decision==="approved"?"Approve":"Reject"} {target}</button>)}
-    {part.outdated && <span>Refresh or revise before deciding</span>}
-  </div>;
-}
-
-function TeamEditor({view,submit}:{view:Review;submit:Submit}) {
-  const team=view.parts.team!;
-  const [members,set]=useState(team.body.items);
-  function change(key:string, edits:Partial<Member>){
-    set(members.map(m=>m.key===key?{...m,...edits}:m));
-  }
-  return <Panel name="team" part={team} submit={submit} dirty={JSON.stringify(members)!==JSON.stringify(team.body.items)}>
-    <p>Suggested · {view.suggestion.map(k=>view.roles[k]).join(", ")}</p>
-    {!!view.affected_roles.length && <p className="notice">Review roles · {view.affected_roles.join(", ")}</p>}
-    <div className="gridRoles">{Object.entries(view.roles).map(([key,name])=>{
-      const m=members.find(m=>m.key===key);
-      return <div key={key}>
-        <label><input type="checkbox" checked={!!m} disabled={key==="orchestrator"}
-          onChange={()=>set(m?members.filter(i=>i.key!==key):[...members,view.inventory.addenda?.[key]??{key}])}/> {name}</label>
-        {m && <details><summary>Responsibilities and addendum</summary>
-          <textarea aria-label={name+" responsibilities"} placeholder="Responsibilities" maxLength={500}
-            value={m.responsibilities??""} onChange={e=>change(key,{responsibilities:e.target.value})}/>
-          <textarea aria-label={name+" addendum"} placeholder="Project guidance" maxLength={1000}
-            value={m.addendum??""} onChange={e=>change(key,{addendum:e.target.value})}/>
-          <select aria-label={name+" provider class"} value={m.preference??""} onChange={e=>change(key,{preference:e.target.value||null})}>
-            <option value="">Default provider class</option>
-            {["coding","reviewing","reasoning","vision","mock"].map(p=><option key={p}>{p}</option>)}
-          </select>
-        </details>}
-      </div>;
-    })}</div>
-    <button onClick={()=>void submit("edit",{part:"team",version:team.version,upsert:members,
-      remove:team.body.items.filter(m=>!members.some(i=>i.key===m.key)).map(m=>m.key)})}>Save team revision</button>
-    <button onClick={()=>set(team.body.items)}>Discard team edits</button>
-    <small>Approval applies to the saved version only. Save changes first.</small>
-  </Panel>;
 }
 
 export default function Projects({project,select}:{project:{id:string;name:string};select:(id:string)=>void}) {
@@ -164,7 +100,7 @@ export default function Projects({project,select}:{project:{id:string;name:strin
     finally {await query.refetch();setBusy(false);}
   };
   if(!view) return <p>{query.isError?"Project review unavailable":"Loading project…"}</p>;
-  const {requirements:req,roadmap:map,team,configuration}=view.parts;
+  const {requirements:req,roadmap:map}=view.parts;
   const {inventory,advice}=view;
   return <fieldset className="studio" disabled={busy}>
     <h2>{project.name}</h2>
@@ -198,7 +134,7 @@ export default function Projects({project,select}:{project:{id:string;name:strin
       <p>{req?.body.recommendation}</p>
       {view.questions.map((q,i)=><p key={i} className="notice">{q.kind} · {q.question} {q.references.join(", ")}</p>)}
     </section>}
-    {req && <Panel key={"r"+req.version} name="requirements" part={req} submit={submit}>
+    {req && <Panel key={"r"+req.version} name="requirements" part={req}>
       {Array.from(new Set(req.body.items.map(i=>i.category))).map(category=><div key={category}><h4>{category}</h4>
         {req.body.items.filter(i=>i.category===category).map(i=><div className="record" key={i.key}>
           <strong>{i.key} · {i.summary}</strong><small>{i.owner} · {i.status} {view.stale.includes(i.key)?"· Stale":""}</small>
@@ -207,8 +143,7 @@ export default function Projects({project,select}:{project:{id:string;name:strin
             upsert:[{...i,status:"confirmed"}]})}>Confirm {i.key}</button>}
         </div>)}</div>)}
     </Panel>}
-    {team && <TeamEditor key={"t"+team.version} view={view} submit={submit}/>}
-    {map && <Panel key={"m"+map.version} name="roadmap" part={map} submit={submit}>
+    {map && <Panel key={"m"+map.version} name="roadmap" part={map}>
       {!!view.uncovered.length && <p className="notice">Missing roadmap links · {view.uncovered.join(", ")}</p>}
       {map.body.items.map(i=><div className="record" key={i.key}>
         <strong>{i.kind} · {i.key} · {i.title}</strong> {view.affected.includes(i.key) && <span className="notice">Affected</span>}
@@ -222,11 +157,6 @@ export default function Projects({project,select}:{project:{id:string;name:strin
       </div>)}
       {view.affected_tasks.map(t=><p className="notice" key={t.plan_version+t.task}>Affected task · {t.task}</p>)}
     </Panel>}
-    {configuration && <section><h3>Configuration · {configuration.state}</h3>
-      <p>Review requirements, team and roadmap above. Each saved part needs approval first.</p>
-      <Decisions target="configuration" part={configuration} submit={submit}
-        disabled={[req,team,map].some(p=>p?.state!=="approved")}/>
-    </section>}
     <ConfigPanel projectId={project.id} view={view} refresh={()=>query.refetch()}/>
   </fieldset>;
 }

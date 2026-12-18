@@ -96,16 +96,33 @@ test("edit posts the exact edit body", async () => {
     part: "requirements", version: 2, remove: [], upsert: [{ ...requirement, summary: "Users sign in with email" }] } }]));
 });
 
-test("permission and provider fields are locked with no inputs", async () => {
+test("the provider allowlist is locked with no inputs", async () => {
   mount();
   const p = await panel();
   expect(p.getByText("Changed in the permissions workflow")).toBeTruthy();
   expect(p.getByText(/Allowed providers · mock/)).toBeTruthy();
-  const list = p.getByRole("list", { name: "Provider class preferences" });
-  expect(within(list).getByText(/provider class reasoning · Locked/)).toBeTruthy();
-  expect(within(list).queryAllByRole("textbox").length + within(list).queryAllByRole("combobox").length).toBe(0);
   const lockedHeading = p.getByText(/Permissions and providers/).closest("h4")!;
   expect(lockedHeading.nextElementSibling!.querySelector("input,select,textarea")).toBeNull();
+  expect(p.queryByText(/provider class reasoning · Locked/)).toBeNull();
+});
+
+test("a member's provider class stays editable and posts the team edit", async () => {
+  const view = mount();
+  const p = await panel();
+  fireEvent.change(p.getByLabelText("Director provider class"), { target: { value: "coding" } });
+  fireEvent.click(p.getByText("Save team revision"));
+  await waitFor(() => expect(view.calls).toEqual([{ path: "/api/projects/sample/edit", data: {
+    part: "team", version: 1, remove: [], upsert: [{ ...member, preference: "coding" }] } }]));
+});
+
+test("advanced JSON editing posts fields, upsert and remove as before", async () => {
+  const view = mount();
+  const p = await panel();
+  const body = { items: [{ ...requirement, summary: "Changed" }], recommendation: "Ship small" };
+  fireEvent.change(p.getByLabelText("requirements proposal JSON"), { target: { value: JSON.stringify(body) } });
+  fireEvent.click(p.getByText("Save requirements JSON revision"));
+  await waitFor(() => expect(view.calls).toEqual([{ path: "/api/projects/sample/edit", data: {
+    recommendation: "Ship small", part: "requirements", version: 2, upsert: body.items, remove: [] } }]));
 });
 
 test("a backend conflict is shown verbatim and bounded", async () => {

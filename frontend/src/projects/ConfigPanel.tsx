@@ -17,6 +17,10 @@ export type ConfigView = {
   affected?: string[];
   stale?: string[];
   uncovered?: string[];
+  roles?: Record<string, string>;
+  suggestion?: string[];
+  affected_roles?: string[];
+  inventory?: { addenda?: Record<string, Entry> };
   affected_tasks?: { plan_version: string; task: string }[];
 };
 type Target = PartName | "configuration";
@@ -51,12 +55,12 @@ export function impactText(source: ConfigView, target: Target): string {
 }
 
 function EditItem({ name, part, save, disabled }: {
-  name: PartName; part: Part; save: (body: object) => void; disabled: boolean;
+  name: "requirements" | "roadmap"; part: Part; save: (body: object) => void; disabled: boolean;
 }) {
   const [key, setKey] = useState(part.body.items[0]?.key ?? "");
   const item = part.body.items.find(i => i.key === key);
   const [draft, setDraft] = useState<Record<string, string>>({});
-  const editable = name === "requirements" ? ["summary", "status"] : name === "team" ? ["responsibilities", "addendum"] : ["title"];
+  const editable = name === "requirements" ? ["summary", "status"] : ["title"];
   const value = (field: string) => draft[field] ?? String(item?.[field] ?? "");
   if (!item) return null;
   return <form onSubmit={event => {
@@ -81,12 +85,76 @@ function EditItem({ name, part, save, disabled }: {
   </form>;
 }
 
+const CLASSES = ["coding", "reviewing", "reasoning", "vision", "mock"];
+
+function TeamEditor({ view, part, members, set, save, disabled }: {
+  view: ConfigView; part: Part; members: Entry[]; set: (m: Entry[]) => void;
+  save: (body: object) => void; disabled: boolean;
+}) {
+  const change = (key: string, edits: Entry | Record<string, unknown>) =>
+    set(members.map(m => m.key === key ? { ...m, ...edits } : m));
+  const roles = view.roles ?? {};
+  return <div>
+    <p>Suggested · {(view.suggestion ?? []).map(k => roles[k]).join(", ")}</p>
+    {!!view.affected_roles?.length && <p className="notice">Review roles · {view.affected_roles.join(", ")}</p>}
+    <div className="gridRoles">{Object.entries(roles).map(([key, name]) => {
+      const m = members.find(i => i.key === key);
+      return <div key={key}>
+        <label><input type="checkbox" checked={!!m} disabled={key === "orchestrator"}
+          onChange={() => set(m ? members.filter(i => i.key !== key) : [...members, view.inventory?.addenda?.[key] ?? { key }])} /> {name}</label>
+        {m && <details><summary>Responsibilities and addendum</summary>
+          <textarea aria-label={name + " responsibilities"} placeholder="Responsibilities" maxLength={500}
+            value={String(m.responsibilities ?? "")} onChange={e => change(key, { responsibilities: e.target.value })} />
+          <textarea aria-label={name + " addendum"} placeholder="Project guidance" maxLength={1000}
+            value={String(m.addendum ?? "")} onChange={e => change(key, { addendum: e.target.value })} />
+          <select aria-label={name + " provider class"} value={String(m.preference ?? "")}
+            onChange={e => change(key, { preference: e.target.value || null })}>
+            <option value="">Default provider class</option>
+            {CLASSES.map(p => <option key={p}>{p}</option>)}
+          </select>
+        </details>}
+      </div>;
+    })}</div>
+    <button disabled={disabled} onClick={() => save({ part: "team", version: part.version, upsert: members,
+      remove: part.body.items.filter(m => !members.some(i => i.key === m.key)).map(m => m.key) })}>Save team revision</button>
+    <button onClick={() => set(part.body.items)}>Discard team edits</button>
+    <small>Approval applies to the saved version only. Save changes first.</small>
+  </div>;
+}
+
+function JsonEditor({ name, part, save, disabled, changed }: {
+  name: "requirements" | "roadmap"; part: Part; save: (body: object) => void; disabled: boolean;
+  changed: (edited: boolean) => void;
+}) {
+  const [invalid, setInvalid] = useState(false);
+  const original = JSON.stringify(part.body, null, 2);
+  return <form onSubmit={event => {
+    event.preventDefault();
+    try {
+      const { items, ...fields } = JSON.parse(String(new FormData(event.currentTarget).get("body")));
+      const remove = part.body.items.filter(t => !items.some((i: Entry) => i.key === t.key)).map(t => t.key);
+      setInvalid(false);
+      save({ ...fields, part: name, version: part.version, upsert: items, remove });
+    } catch { setInvalid(true); }
+  }}>
+    <textarea name="body" aria-label={name + " proposal JSON"} rows={14} defaultValue={original}
+      onChange={event => changed(event.target.value !== original)} />
+    <button type="reset" onClick={() => { changed(false); setInvalid(false); }}>Discard {name} JSON edits</button>
+    <button disabled={disabled}>Save {name} JSON revision</button>{invalid && <span>Invalid JSON</span>}
+  </form>;
+}
+
 export function ConfigPanel({ projectId, view, refresh }: {
   projectId: string; view: ConfigView; refresh: () => Promise<unknown> | void;
 }) {
   const base = `/api/projects/${encodeURIComponent(projectId)}`;
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const teamPart = view.parts.team;
+  const [members, setMembers] = useState<Entry[]>(teamPart?.body.items ?? []);
+  const [json, setJson] = useState<Record<string, boolean>>({});
+  const teamDirty = !!teamPart && JSON.stringify(members) !== JSON.stringify(teamPart.body.items);
+  const editing = (name: PartName) => (name === "team" ? teamDirty : !!json[name]);
   async function run(path: string, body: object) {
     setBusy(true); setError("");
     try { await post(base + path, body); } catch (e) { setError(e instanceof Error ? e.message : "Request failed"); }
@@ -103,7 +171,7 @@ export function ConfigPanel({ projectId, view, refresh }: {
     const part = view.parts[name];
     if (part && part.state !== "approved" && part.state !== "rejected") {
       pending.push({ target: name, label: `${name} v${part.version}`, fingerprint: part.fingerprint,
-        version: part.version, outdated: part.outdated });
+        version: part.version, outdated: part.outdated || editing(name) });
     }
   }
   const whole = view.parts.configuration;
@@ -124,10 +192,21 @@ export function ConfigPanel({ projectId, view, refresh }: {
         <details><summary>{name} version history</summary>
           <ul>{part.history.map(h => <li key={h.version}>v{h.version} · {h.changes.join(", ") || "Metadata revision"}</li>)}</ul>
         </details>
-        <details><summary>Edit {name}</summary>
-          <EditItem key={name + part.version} name={name} part={part} disabled={busy}
-            save={body => void run("/edit", body)} />
-        </details>
+        {name === "team"
+          ? <details open><summary>Edit {name}</summary>
+            <TeamEditor key={part.version} view={view} part={part} members={members} set={setMembers}
+              disabled={busy} save={body => void run("/edit", body)} /></details>
+          : <>
+            <details><summary>Edit {name}</summary>
+              <EditItem key={name + part.version} name={name} part={part} disabled={busy}
+                save={body => void run("/edit", body)} />
+            </details>
+            <details><summary>Advanced: edit {name} proposal JSON</summary>
+              <JsonEditor key={name + part.version} name={name} part={part} disabled={busy}
+                changed={edited => setJson({ ...json, [name]: edited })}
+                save={body => void run("/edit", body)} />
+            </details>
+          </>}
       </li>;
     })}</ul>
     <small>Decision time and approver are not shown here: the overview reports only each part's current state.</small>
@@ -135,7 +214,7 @@ export function ConfigPanel({ projectId, view, refresh }: {
     {pending.length === 0 ? <p>No changes awaiting a decision.</p> : <ul>{pending.map(p => <li key={p.target} className="record">
       <strong>{p.label} awaits a decision</strong>
       <p>Impact: {impactText(view, p.target)}</p>
-      {p.outdated && <p className="notice">Revise or refresh before deciding</p>}
+      {p.outdated && <p className="notice">Refresh or revise before deciding</p>}
       <button disabled={busy || p.outdated} onClick={() => decide(p.target, p.fingerprint, "approved", p.version)}>
         Review and approve {p.target}</button>
       <button disabled={busy || p.outdated} onClick={() => decide(p.target, p.fingerprint, "rejected", p.version)}>
@@ -144,8 +223,5 @@ export function ConfigPanel({ projectId, view, refresh }: {
     <h4><Lock aria-hidden="true" size={14} /> Permissions and providers · Locked</h4>
     <p>Changed in the permissions workflow</p>
     <p>Allowed providers · {(view.providers ?? []).join(", ") || "None"}</p>
-    {view.parts.team && <ul aria-label="Provider class preferences">
-      {view.parts.team.body.items.map(m => <li key={m.key}>{m.key} · provider class {String(m.preference ?? "default")} · Locked</li>)}
-    </ul>}
   </section>;
 }
