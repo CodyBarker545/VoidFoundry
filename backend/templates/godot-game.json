@@ -1,6 +1,6 @@
 {
   "name": "godot-game",
-  "description": "A Godot game project. Sets descriptive metadata and conservative execution limits only.",
+  "description": "A Godot game project. Sets descriptive metadata and execution limits only.",
   "sets": {
     "marker": "project.godot",
     "description": "Godot game project",

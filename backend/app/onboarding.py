@@ -5,7 +5,7 @@ import os
 import re
 import tempfile
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from pydantic import Field, StrictBool
@@ -19,6 +19,7 @@ from .policy import checked
 from .secretscan import find_secret
 
 
+TEMPLATE_MAX = 65536
 TEMPLATES = Path(__file__).resolve().parent.parent / "templates"
 # Non-authority spec fields a template may set. Everything else is refused, and the fields that
 # would grant permissions or execution are named so the error is unambiguous.
@@ -44,12 +45,27 @@ def refuse_authority(sets):
         raise ValueError(f"template sets {kind} field(s): {', '.join(bad)}")
 
 
+def relative_path(value):
+    """Same rules as projects.verify_root sections and policy.checked: relative, inside the repo."""
+    if not isinstance(value, str):
+        raise ValueError("template path must be a string")
+    name = PureWindowsPath(value)
+    if (not value.strip("./\\") or name.anchor or name.drive
+            or ".." in name.parts or "\0" in value or find_secret(value)):
+        raise ValueError(f"template path is not a plain relative path: {value!r}")
+
+
 def read_template(path):
-    raw = Path(path).read_bytes()
+    with Path(path).open("rb") as f:
+        raw = f.read(TEMPLATE_MAX + 1)
+    if len(raw) > TEMPLATE_MAX:
+        raise ValueError("template file too large")
     template = Template.model_validate_json(raw)
     if template.name != Path(path).stem:
         raise ValueError("template name must match its file name")
     refuse_authority(template.sets)
+    for value in (*template.sets.get("sections", ()), *([template.sets["marker"]] if "marker" in template.sets else [])):
+        relative_path(value)
     # The real models decide validity; a probe spec must build from the defaults.
     projects.ProjectSpec(root=Path("."), name="probe", **{**dict(marker=None), **template.sets})
     return template, hashlib.sha256(raw).hexdigest()
@@ -96,6 +112,8 @@ def register(session, state, data):
     defaults = dict(chosen[0].sets) if chosen else {}
     marker = data.marker or defaults.pop("marker", None) or "README.md"
     defaults.pop("marker", None)
+    if find_secret(marker):
+        raise ValueError("invalid registration")
     spec = projects.ProjectSpec(root=root, name=data.name, marker=None if create else marker, **defaults)
     if create:
         root.mkdir()

@@ -1,6 +1,6 @@
 {
   "name": "web-frontend",
-  "description": "A TypeScript and React web frontend. Sets descriptive metadata and conservative execution limits only.",
+  "description": "A TypeScript and React web frontend. Sets descriptive metadata and execution limits only.",
   "sets": {
     "marker": "package.json",
     "description": "Web frontend project",

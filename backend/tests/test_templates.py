@@ -83,3 +83,48 @@ def test_list_route_and_guard(fixture):
         item = next(t for t in listed.json() if t["name"] == "godot-game")
         assert item["description"] and item["sets"]["marker"] == "project.godot" and len(item["hash"]) == 64
         assert c.get("/api/projects/templates", headers={"origin": "http://evil"}).status_code == 403
+
+
+@pytest.mark.parametrize("sets", [
+    {"sections": ["../x"]}, {"marker": "../x"}, {"sections": ["C:/x"]}, {"marker": "/etc/x"},
+    {"sections": ["a/../../x"]}, {"marker": "ghp_" + "a" * 30},
+])
+def test_unsafe_paths_and_secret_markers_refused_at_load(tmp_path, sets):
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(dict(name="bad", description="x", sets=sets)))
+    with pytest.raises(ValueError, match="relative path"):
+        onboarding.read_template(path)
+
+
+def test_oversized_template_refused(tmp_path):
+    path = tmp_path / "big.json"
+    path.write_text(json.dumps(dict(name="big", description="x", sets={"description": "y" * 70000})))
+    with pytest.raises(ValueError, match="too large"):
+        onboarding.read_template(path)
+
+
+def test_effective_secret_marker_refused(fixture):
+    root, _, client = fixture
+    make_repo(root)
+    with client(Script([])) as c:
+        data = dict(name="New", folder="existing", confirmed=True, mode="register", template="godot-game")
+        assert c.post("/api/projects/register", json={**data, "marker": "ghp_" + "a" * 30}).status_code == 422
+
+
+def test_template_name_traversal_is_422(fixture):
+    root, _, client = fixture
+    make_repo(root)
+    with client(Script([])) as c:
+        data = dict(name="New", folder="existing", confirmed=True, mode="register")
+        assert c.post("/api/projects/register", json={**data, "template": "../x"}).status_code == 422
+
+
+def test_list_route_malformed_template_is_422(fixture, tmp_path, monkeypatch):
+    _, _, client = fixture
+    broken = tmp_path / "templates"
+    broken.mkdir()
+    (broken / "bad.json").write_text("{not json")
+    monkeypatch.setattr(onboarding, "TEMPLATES", broken)
+    with client(Script([])) as c:
+        r = c.get("/api/projects/templates")
+        assert r.status_code == 422 and "template" in r.json()["detail"]

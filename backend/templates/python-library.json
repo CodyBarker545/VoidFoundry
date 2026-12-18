@@ -1,6 +1,6 @@
 {
   "name": "python-library",
-  "description": "A Python package with pytest tests. Sets descriptive metadata and conservative execution limits only.",
+  "description": "A Python package with pytest tests. Sets descriptive metadata and execution limits only.",
   "sets": {
     "marker": "pyproject.toml",
     "description": "Python library project",

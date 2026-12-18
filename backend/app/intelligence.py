@@ -69,7 +69,10 @@ def router(engine):
 
     @api.get("/templates")
     def templates():
-        return onboarding.describe_templates()
+        try:
+            return onboarding.describe_templates()
+        except (OSError, ValueError):
+            raise HTTPException(422, "A project template file is invalid.") from None
 
     def active(request: Request, pid: str):
         state = request.app.state
