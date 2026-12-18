@@ -314,12 +314,21 @@ def create_workspace(project_root: Path, base: str, name: str, root: Path) -> Pa
     return path
 
 
-def discard_workspace(path: Path | None, root: Path):
+def discard_workspace(path: Path | None, root: Path) -> bool:
+    """Delete one workspace folder. A folder that cannot be deleted (on Windows an editor, indexer or
+    antivirus may hold a file) is logged by name and error code only and left for the resources page
+    to show as orphaned, so one stuck folder never stops recover() at startup. True when nothing is left."""
     if path and path.parent == root and path.name and path.exists():
         def unlock(func_, target, _):
             Path(target).chmod(0o700)
             func_(target)
-        shutil.rmtree(path, onexc=unlock)
+        try:
+            shutil.rmtree(path, onexc=unlock)
+        except OSError as exc:
+            log.warning("workspace %s could not be deleted (%s, errno %s); left for the resources page",
+                        path.name, type(exc).__name__, exc.errno)
+            return False
+    return True
 
 
 def safe_target(ws: Path, rel: str) -> Path:
