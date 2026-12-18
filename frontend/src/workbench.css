@@ -10,6 +10,8 @@
 .wb-settings select, .wb-composer textarea { background:#18181b; color:inherit; border:1px solid #52525b; border-radius:.4rem; padding:.5rem; }
 .wb-composer { align-items:end; margin-top:1rem; }
 .wb-composer label { flex:1 1 14rem; }
+.wb-panels { display:grid; gap:.75rem; margin:.75rem 0; max-height:min(70vh, 56rem); overflow:auto; }
+.wb-panels:empty { display:none; }
 .wb-log { display:grid; gap:.75rem; max-height:min(68vh, 48rem); overflow:auto; padding-right:.45rem; }
 .wb-turn, .wb-card { border:1px solid #3f3f46; border-radius:.55rem; padding:.7rem; min-width:0; }
 .wb-turn { display:grid; gap:.65rem; }

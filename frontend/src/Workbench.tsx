@@ -2,6 +2,7 @@ import { EscalationPanel } from "./escalation/EscalationPanel";
 import { IntegrationLink } from "./integrations/Integrations";
 import { ApprovalError, ChangeApproval, type MergeResult, OPERATOR_PREFIX, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
 import { ContextMeter } from "./workbench/ContextMeter";
+import { ChangeAssets } from "./changes/AssetPreview";
 import { ReviewPanel, type ReviewRequest } from "./workbench/ReviewPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -29,7 +30,7 @@ type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "collapsed"; key: number; label: string; data: Record<string, unknown> };
 type Turn = { key: number; number?: number; items: Item[]; outcome?: string };
 
-function DiffApproval({ url, refreshVersion, refreshSession }: { url: string; refreshVersion: number; refreshSession: () => void }) {
+function DiffApproval({ url, refreshVersion, refreshSession, assets }: { url: string; refreshVersion: number; refreshSession: () => void; assets?: { projectId: string; changeId: string } }) {
   const approval = useChangeApproval(url, refreshVersion);
   const { review } = approval;
   const reason = approvalReason(review);
@@ -57,6 +58,8 @@ function DiffApproval({ url, refreshVersion, refreshSession }: { url: string; re
   const disabled = merging || approval.busy || !!reason;
   const base = url.replace(/\/sessions\/[^/]+$/, "");
   return <>
+    {assets && <ChangeAssets projectId={assets.projectId} changeId={assets.changeId}
+      findings={(review?.findings ?? []).flatMap(f => f.rule ? [{ rule: f.rule, path: f.path }] : [])} />}
     {review && <><p>{review.outcome ? (review.findings ?? []).length + " review findings" : "Review pending"}</p>
       <ChangeApproval review={review} onApprove={() => void approval.approve()} onRevoke={approval.revoke} busy={merging || approval.busy} /></>}
     {review?.escalation && <EscalationPanel base={base} escalation={review.escalation}
@@ -548,7 +551,8 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           <h3>{selected.provider}{selected.model ? " · " + selected.model : ""}</h3>
           <p className="wb-meta">{MODE_NAMES[selected.mode]} · {selected.effort ? selected.effort + " effort · " : ""}
             {selected.outcome || selected.state} · {selected.turns} turns {selected.branch && " · " + selected.branch}</p>
-          {selected.outcome === "keep_failed" && <p role="alert">The branch could not be checked ({selected.error?.replace("keep_failed: ", "").replace(/_/g, " ")}). Your work is kept on {selected.branch}; discard it when you are done.</p>}
+          {selected.outcome === "keep_failed" && ending && <p role="status">Checking the branch…</p>}
+          {selected.outcome === "keep_failed" && !ending && <p role="alert">The branch could not be checked ({selected.error?.replace("keep_failed: ", "").replace(/_/g, " ").trim() || "reason not recorded"}). Your work is kept on {selected.branch}; discard it when you are done.</p>}
           <ContextMeter events={entries} />
           <div className="wb-actions">
             {selected.state === "active" && <>
@@ -564,8 +568,11 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           <button onClick={openDiff} disabled={!selected.branch}>Session diff</button>
           <button onClick={() => startReview("")} disabled={!selected.branch || selected.state !== "ended" || (selected.outcome !== "proposed" && selected.outcome !== "blocked")}>Review branch</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
+        </header>
+        <div className="wb-panels">
           {panel[id] === "diff" && <section className="wb-card" aria-label="Session diff">
-            <DiffApproval key={url} url={url} refreshVersion={diffVersion} refreshSession={() => refresh(value => value + 1)} />
+            <DiffApproval key={url} url={url} refreshVersion={diffVersion} refreshSession={() => refresh(value => value + 1)}
+              assets={selected.state === "ended" && (selected.outcome === "proposed" || selected.outcome === "blocked") ? { projectId, changeId: id } : undefined} />
             {diff[id] ? <DiffFiles patch={diff[id]} /> : <p>No committed diff available.</p>}
           </section>}
           {panel[id] === "review" && reviews[id] && <ReviewPanel key={url} url={url} request={reviews[id]} openApproval={openDiff} />}
@@ -573,7 +580,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
             CLI cost (USD) {selected.telemetry.cli_cost_usd ?? "Unavailable"}
           </section>}
           {panel[id] === "help" && <p>/help · /diff · /review [claude|codex] · /cost · /clear. Ctrl+Enter sends, Esc interrupts, A or D acts on a focused approval.</p>}
-        </header>
+        </div>
         <div className="wb-log" aria-label="Session timeline" aria-live="polite">
           {turns.map(turn => <section className="wb-turn" key={turn.key}>
             {turn.number !== undefined && <h4>Turn {turn.number}{turn.outcome && " · " + turn.outcome}</h4>}

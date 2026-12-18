@@ -84,6 +84,8 @@ export function ReviewPanel({ url, request, openApproval }: { url: string; reque
         {state.sameProvider !== null && <> · same provider: {state.sameProvider ? "yes" : "no"}</>}</p>
       {state.revision && <p>Revision <code>{state.revision.slice(0, 12)}</code></p>}
       {state.reason && <p>{state.reason}</p>}
+      {state.provider === "mock" && (state.phase === "failed" || state.phase === "error") &&
+        <p role="note">The mock reviewer only returns scripted replies; use Claude or Codex for a real review.</p>}
       {state.findings.length > 0 && <ul aria-label="Review findings">{state.findings.map((f, i) => <li key={i}>
         {f.severity} · {f.path}{f.line != null && `:${f.line}`} · {f.rule} · {f.evidence}
       </li>)}</ul>}
