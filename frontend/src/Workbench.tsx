@@ -11,7 +11,7 @@ type Telemetry = Record<string, number | null | string[]>;
 type AgentSession = {
   id: string; provider: string; model: string | null; effort: string | null; mode: string;
   state: string; outcome: string | null; branch: string | null; turns: number;
-  running: boolean; interruptible: boolean; telemetry: Telemetry;
+  running: boolean; interruptible: boolean; telemetry: Telemetry; error?: string | null;
 };
 type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
 type Model = { id: string | null; modes: string[] };
@@ -548,6 +548,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           <h3>{selected.provider}{selected.model ? " · " + selected.model : ""}</h3>
           <p className="wb-meta">{MODE_NAMES[selected.mode]} · {selected.effort ? selected.effort + " effort · " : ""}
             {selected.outcome || selected.state} · {selected.turns} turns {selected.branch && " · " + selected.branch}</p>
+          {selected.outcome === "keep_failed" && <p role="alert">The branch could not be checked ({selected.error?.replace("keep_failed: ", "").replace(/_/g, " ")}). Your work is kept on {selected.branch}; discard it when you are done.</p>}
           <ContextMeter events={entries} />
           <div className="wb-actions">
             {selected.state === "active" && <>

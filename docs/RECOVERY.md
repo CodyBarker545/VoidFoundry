@@ -61,6 +61,10 @@ What lives in `D:\SoftwareEng\VoidFoundryWorkspaces` and what it is for (observe
 
 Never delete `VoidFoundryWorkspaces` as a whole, and never delete a folder in it that Resources does not call `orphaned` while a server is running. The folder is also the test workspace root (`policy.WORKSPACES`; `conftest.py` refuses a pytest temp folder outside it) and the guard that keeps agent runs away from real projects.
 
+## 2a. A Keep that failed (outcome keep_failed)
+
+If Keep errors (for example `git output limit`), the worktree and `vf/<id>` branch are kept and the session shows `keep_failed` with the reason. It cannot be approved or merged. Inspect the branch in Git if you want the work, then discard it from the session view. Startup recovery leaves it alone until you do. Settings, Resources lists it as `kept`.
+
 ## 3. A failed or half-done integration (merge) or revert
 
 Symptoms and what the application does:

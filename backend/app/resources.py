@@ -170,7 +170,8 @@ def collect(engine, own_root: Path | None, now: float | None = None) -> Workspac
             if row is not None and row.project_id == project_id:
                 session_id = row.id
                 state = ("active" if row.state in ACTIVE_SESSION
-                         else "kept" if row.state == "ended" and row.outcome in sessions.KEPT else "orphaned")
+                         else "kept" if (row.state == "ended" and row.outcome in sessions.KEPT)
+                         or row.outcome == sessions.UNCHECKED else "orphaned")
             else:
                 state = "orphaned"
         elif kind == "workspace" and owned:

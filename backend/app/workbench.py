@@ -19,7 +19,7 @@ from .scope import matches, normalize as normalize_path, protected
 from .secretscan import find_secret
 from .worker import REV, UUID
 from .planning import Key, Strict
-from .sessions import KEPT, MODES, SessionError, SessionManager
+from .sessions import KEPT, MODES, UNCHECKED, SessionError, SessionManager
 from .telemetry import accumulate, normalize
 
 
@@ -63,7 +63,7 @@ def owned(row, project_id):
 
 
 def view(row, operation=None):
-    branch = (row.workspace or {}).get("branch") if row.state == "active" or row.outcome in KEPT else None
+    branch = (row.workspace or {}).get("branch") if row.state == "active" or row.outcome in KEPT + (UNCHECKED,) else None
     return dict(id=row.id, provider=row.provider, model=row.model, effort=row.effort, mode=row.mode,
                 state=row.state, outcome=row.outcome, branch=branch, turns=row.turns, error=row.error,
                 tool_calls=row.tool_calls, denials=row.denials,
@@ -234,11 +234,18 @@ def router(engine):
                 if live is not None and live.failed_turn:
                     raise SessionError("failed_turn", "A failed turn prevents branch review. The session is still open.")
                 manager.end(sid, "propose")
-            elif row.outcome in KEPT:
+            elif row.outcome in KEPT + (UNCHECKED,):
                 manager.discard_branch(sid, project_id)
             else:
                 manager.end(sid, "discard")
         except SessionError as exc:
+            after = manager.row(sid)
+            if data.outcome == "keep" and after is not None and after.outcome == UNCHECKED:
+                # The gate did not complete: the work is kept, never deleted.
+                why = (after.error or "").removeprefix("keep_failed: ").replace("_", " ") or exc.code
+                raise HTTPException(409, dict(code="keep_failed", detail=(
+                    f"The branch could not be checked ({why}). Your work is kept on branch "
+                    f"{(after.workspace or {}).get('branch')}; discard it when you are done."))) from None
             fail(exc)
         except (OSError, GitError):
             raise HTTPException(409, dict(code="git", detail="The branch operation failed")) from None

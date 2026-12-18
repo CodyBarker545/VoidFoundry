@@ -14,9 +14,9 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; merge?: () => Response; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; merge?: () => Response; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
-  const row = { id: "session", state: fixtures.ended ? "ended" : "active", outcome: null, branch: "vf/session",
+  const row = { id: "session", state: fixtures.failedKeep ? "failed" : fixtures.ended ? "ended" : "active", outcome: fixtures.failedKeep ? "keep_failed" : null, error: fixtures.failedKeep ? "keep_failed: git output limit" : null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
     running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 } } };
   const result = (data: unknown) => ({ ok: true, json: async () => data });
@@ -376,4 +376,14 @@ test.each([
   expect((await panel.findByRole("alert")).textContent).toContain(message);
   expect(panel.getByRole("alert").textContent).toContain(detail);
   expect(panel.queryByRole("button", { name: /view integration/i })).toBeNull();
+});
+
+test("a Keep that could not be checked says the work is kept and offers discard, not review", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([], false, { failedKeep: true });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText(/The branch could not be checked \(git output limit\)/);
+  expect(screen.getByText(/Your work is kept on vf\/session/)).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
 });

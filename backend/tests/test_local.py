@@ -221,9 +221,17 @@ def test_branch_switch_in_the_worktree_fails_closed(lo):
     m.send(sid, "go")
     path = Path(m.row(sid).workspace["path"])
     git(["checkout", "-q", "-b", "elsewhere"], cwd=path)
-    with pytest.raises(GitError, match="own branch"):
+    with pytest.raises(SessionError) as info:
         m.end(sid, "propose")
-    assert m.row(sid).outcome == "discarded" and not path.exists() and f"vf/{sid}" not in branches(lo.repo)
+    assert info.value.code == "keep_failed"
+    row = m.row(sid)
+    assert row.outcome == "keep_failed" and row.state == "failed" and row.error == "keep_failed: git"
+    # T-BE-35: the work is retained, but the branch can never be reviewed or merged.
+    assert path.exists() and f"vf/{sid}" in branches(lo.repo)
+    with pytest.raises(SessionError):
+        m.kept(sid, lo.pid)
+    assert "a.py" not in git(["ls-tree", "-r", "--name-only", "main"], cwd=lo.repo)
+    m.discard_branch(sid, lo.pid)
     git(["branch", "-D", "elsewhere"], cwd=lo.repo)
 
 
