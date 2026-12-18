@@ -31,6 +31,7 @@ The operator accepts that agents run on Windows with their own tools and the ope
 
 * Each session or task works in its own `git worktree` on its own branch (`vf/<id>`), created from a committed base, outside the repository folder. Parallel agents never share a checkout.
 * Agents may commit to their own branch but never push; `git push` is denied in Claude Code permission rules and needs approval in Codex. Merging into a real branch is a human click or a manual merge.
+* Bash `blocked_path` (T-BE-37): the Claude adapter allows a shell command that carries `blocked_path` only when that one path resolves inside the session workspace and is not protected or secret-looking. The check is advisory: it names one path, not everything the command touches, so the operator must read the whole command before allowing it.
 * Codex runs with its native Windows `workspace-write` sandbox rooted at the worktree. Claude Code has no OS sandbox on native Windows; its commands follow permission prompts and the project's allow-list.
 * Full-access modes (`bypassPermissions`, `danger-full-access`) exist only when the project catalog sets `allow_full_access: true`, and those sessions are marked.
 * The review gate checks every branch diff (scope, protected files, credentials, size, links) and shows its findings before merge.

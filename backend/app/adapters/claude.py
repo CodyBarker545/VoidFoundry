@@ -7,7 +7,7 @@ from hashlib import sha256
 
 from ..events import event
 from ..local import is_push
-from ..scope import normalize
+from ..scope import normalize, protected
 from ..secretscan import find_secret
 from .base import EFFORTS
 from .wire import ProtocolError, Wire, counts, identifier, model_name, relative, require, string
@@ -128,7 +128,7 @@ class ClaudeAdapter(Wire):
         message = "Denied by platform policy"
         if req.get("blocked_path") is not None and tool != "Bash":
             kind, eligible = "other", False
-            details["tool"] = tool
+            details["tool"] = tool[:80]
         elif tool in ("Edit", "Write", "MultiEdit"):
             kind = "file_change"
             path = relative(ctx, data["file_path"])
@@ -147,10 +147,23 @@ class ClaudeAdapter(Wire):
                       "sandbox bypass is refused" if data.get("dangerouslyDisableSandbox") else None)
             if req.get("blocked_path") is not None and reason is None:
                 # The path must stay inside the session workspace, resolved like the Write tool's.
+                raw = req["blocked_path"]
                 try:
-                    details["paths"] = [normalize(relative(ctx, req["blocked_path"]))]
+                    if not isinstance(raw, str) or "\x00" in raw:
+                        raise ValueError("not a path")
+                    inside = normalize(relative(ctx, raw))
+                    if find_secret(raw):
+                        reason = "path withheld (looks like a secret)"
+                        message = "Denied: path withheld (looks like a secret)"
+                    elif protected(inside):
+                        reason = f"protected path: {inside[:200]}"
+                        message = "Denied: protected path"
+                    else:
+                        details["paths"] = [inside]
                 except (ValueError, KeyError, TypeError, ProtocolError):
-                    reason = f"path outside the session workspace: {str(req['blocked_path'])[:200]}"
+                    shown = ("path withheld (looks like a secret)" if isinstance(raw, str) and find_secret(raw)
+                             else f"path outside the session workspace: {str(raw)[:200]}")
+                    reason = shown
                     message = "Denied: path outside the session workspace"
             eligible = eligible and reason is None and not is_push(command)
             details["command"] = command if eligible or is_push(command) else "[unavailable]"
@@ -158,7 +171,7 @@ class ClaudeAdapter(Wire):
                 details["push"] = True
             elif reason:
                 details["reason"] = reason
-                if not reason.startswith("path outside"):
+                if reason in ("command too long to review", "sandbox bypass is refused"):
                     message = f"Denied: {reason}"
         elif ctx.local and tool.startswith("mcp__"):
             # Your own MCP servers (Blender, Godot) in local mode: the approver decides (C22).
@@ -170,7 +183,7 @@ class ClaudeAdapter(Wire):
                     else "other")
             eligible = False
             if kind == "other":
-                details["tool"] = tool
+                details["tool"] = tool[:80]
         if kind == "other" and req.get("blocked_path") is not None and tool != "Bash":
             message = f"Denied: {tool[:80]} wants a path outside the session's allowed paths"
         elif kind == "other":

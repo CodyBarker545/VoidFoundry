@@ -9,6 +9,7 @@ import argparse
 import importlib
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -136,21 +137,44 @@ def newest(folder: Path) -> float:
     return max(times, default=0.0)
 
 
-def node_modules_stale(frontend: Path) -> bool:
-    """True when the installed tree (npm's hidden lockfile) does not match package-lock.json.
-    Cheap: two JSON reads and an mtime compare, no npm call. No package-lock.json: nothing to compare."""
+NPM_CPU = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64", "x86": "ia32", "i386": "ia32"}
+
+
+def skipped_here(entry: dict) -> bool:
+    """npm does not install optional packages, or ones whose os/cpu list excludes this machine."""
+    if entry.get("optional"):
+        return True
+    cpu = NPM_CPU.get(platform.machine().lower(), platform.machine().lower())
+    for key, mine in (("os", sys.platform), ("cpu", cpu)):
+        allowed = entry.get(key)
+        if isinstance(allowed, list) and allowed:
+            yes = [x for x in allowed if not x.startswith("!")]
+            if f"!{mine}" in allowed or (yes and mine not in yes):
+                return True
+    return False
+
+
+def node_modules_state(frontend: Path) -> str:
+    """"stale", "ok" or "unchecked". Compares npm's hidden lockfile with package-lock.json: a wanted
+    (non-optional, installable here) package that is missing or at another version is stale. Cheap:
+    two JSON reads and an mtime compare, no npm call."""
     lock = frontend / "package-lock.json"
     hidden = frontend / "node_modules" / ".package-lock.json"
     if not lock.is_file():
-        return False
+        return "unchecked"
     try:
+        wanted = json.loads(lock.read_text(encoding="utf-8")).get("packages")
+        if wanted is None:
+            return "unchecked"  # lockfileVersion 1 has no `packages`
         if not hidden.is_file() or hidden.stat().st_mtime < lock.stat().st_mtime:
-            return True
-        wanted = {k for k in json.loads(lock.read_text(encoding="utf-8"))["packages"] if k}
-        have = {k for k in json.loads(hidden.read_text(encoding="utf-8"))["packages"] if k}
-    except (OSError, ValueError, KeyError, TypeError):
-        return True
-    return wanted != have
+            return "stale"
+        have = json.loads(hidden.read_text(encoding="utf-8"))["packages"]
+        for key, entry in wanted.items():
+            if key and not skipped_here(entry) and (key not in have or have[key].get("version") != entry.get("version")):
+                return "stale"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "stale"
+    return "ok"
 
 
 def check_frontend(production: bool) -> list[Check]:
@@ -165,11 +189,13 @@ def check_frontend(production: bool) -> list[Check]:
                              "install Node 20.17 or newer (includes npm)"))
     frontend = ROOT / "frontend"
     dist = frontend / "dist"
-    if (frontend / "node_modules").is_dir() and node_modules_stale(frontend):
+    state = node_modules_state(frontend) if (frontend / "node_modules").is_dir() else "ok"
+    if state == "stale":
         out.append(check("node_modules", WARN, "node_modules does not match package-lock.json",
                          "npm ci --prefix frontend"))
     elif (frontend / "node_modules").is_dir():
-        out.append(check("node_modules", OK, "frontend/node_modules present"))
+        out.append(check("node_modules", OK, "frontend/node_modules present" + (
+            "" if state == "ok" else " (not checked against package-lock.json: no lockfile packages list)")))
     else:
         status = WARN if production and dist.is_dir() else FAIL
         out.append(check("node_modules", status, "frontend/node_modules missing", "npm ci --prefix frontend"))

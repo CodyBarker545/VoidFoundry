@@ -83,15 +83,15 @@ Known gap: if the server dies between the Git ref move and the integration recor
 
 ## 4. Database: backup, restore and migration failure
 
-Where: `var/foundry.db` (or `VF_DATABASE`). The default journal mode is SQLite's rollback journal (`database.py:606-612` sets only foreign keys), so a stopped server leaves one file. If a `foundry.db-journal`, `-wal` or `-shm` file is present next to it the server did not stop cleanly: copy them together with the main file, or start and stop the server once to let SQLite settle it. (Untested; `test_recovery.py` only proves no side file remains after a clean close, in a test configuration that keeps the journal in memory.)
+Where: `var/foundry.db` (or `VF_DATABASE`). The database runs in SQLite WAL mode with a 10 s busy timeout (`database.py`, T-BE-37), so while the server runs there are also `foundry.db-wal` and `foundry.db-shm` beside it, and a copy of `foundry.db` alone can miss committed data. A cleanly stopped server checkpoints and removes them; if they are still present the server did not stop cleanly: copy all three together, or start and stop the server once to let SQLite settle it. `test_recovery.py` proves no side file remains after a clean close.
 
 Backup, with the server stopped (also before every upgrade, `docs/ARCHITECTURE.md:13`):
 1. Stop both servers.
-2. `Copy-Item var\foundry.db var\backup\foundry-<date>-<revision>.db` and record the revision: `.\.venv\Scripts\python.exe -m alembic current`.
+2. Copy `var\foundry.db` together with any `var\foundry.db-wal` and `var\foundry.db-shm` (for example `Copy-Item var\foundry.db* var\backup\`), name the main copy `foundry-<date>-<revision>.db`, and record the revision: `.\.venv\Scripts\python.exe -m alembic current`.
 
 Restore, with the server stopped:
 1. Move the damaged file aside (do not delete it): `Move-Item var\foundry.db var\foundry.db.bad`, and move any `-journal`, `-wal`, `-shm` file with it.
-2. `Copy-Item <backup> var\foundry.db`.
+2. Remove any stale `var\foundry.db-wal` and `var\foundry.db-shm` left beside the target (they belong to the damaged file and would corrupt the restored one), then `Copy-Item <backup> var\foundry.db`.
 3. `.\.venv\Scripts\python.exe -m alembic upgrade head` (a backup from an older build is migrated; one already at head is a no-op).
 4. Start the server, then check `GET /api/health` and `GET /api/audit/verify`.
 Test: `test_recovery.py::test_file_copy_backup_restores_migrates_to_head_and_audit_verifies` (copy while stopped, restore, upgrade from an older revision to head, data kept, audit chain verifies, the application starts on the restored file).

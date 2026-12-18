@@ -611,7 +611,9 @@ class BenchmarkResult(Base):
     __table_args__ = (Index("ix_benchmark_results_run", "run_id", "task_key", "repetition"),)
 
 
-BUSY_SECONDS = 30
+# 10 s: a busy wait blocks the calling thread, and a sync Session inside an async handler blocks the
+# event loop for the whole wait, so a long timeout trades fewer lock errors for a frozen server.
+BUSY_SECONDS = 10
 
 
 def database(path=None):

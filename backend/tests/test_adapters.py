@@ -488,3 +488,28 @@ def test_blocked_path_outside_the_workspace_is_denied_even_after_allow(path):
 def test_push_with_an_in_workspace_blocked_path_is_still_refused():
     (kind, details), result = ask("Bash", {"command": "git push"}, blocked_path="Docs/x.md")
     assert details["push"] is True and result["behavior"] == "deny"
+
+
+@pytest.mark.parametrize("path", [".git/hooks/x", "AGENTS.md", ".claude/settings.json", ".env", "tools/run.ps1"])
+def test_protected_blocked_path_is_denied_even_after_allow(path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, blocked_path=path)
+    assert details["reason"].startswith("protected path") and "paths" not in details
+    assert result == dict(behavior="deny", message="Denied: protected path")
+
+
+def test_secret_in_blocked_path_is_withheld():
+    secret = "Docs/sk-" + "a1B2c3D4" * 5 + ".md"
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, blocked_path=secret)
+    assert result["behavior"] == "deny" and "sk-" not in json.dumps(details)
+    assert details.get("reason", "path withheld (looks like a secret)") == "path withheld (looks like a secret)"
+
+
+@pytest.mark.parametrize("path", ["//srv/share/x", "\\\\?\\D:\\x", "Docs/x\x00.md", 42, ["Docs/x.md"], ""])
+def test_odd_blocked_paths_are_denied(path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, root="D:\\Work\\WT", blocked_path=path)
+    assert result["behavior"] == "deny" and "paths" not in details
+
+
+def test_tool_name_in_details_is_capped():
+    (kind, details), _ = ask("T" * 300, {})
+    assert kind == "other" and len(details["tool"]) == 80
