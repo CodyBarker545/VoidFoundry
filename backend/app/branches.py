@@ -25,6 +25,7 @@ from . import audit, database as db
 from .chat import guard
 from .execution import OPERATOR, resolve_rows
 from .gitsafe import GitError, git
+from . import local as localmode
 from .local import NotRestored
 from .planning import Strict
 from .plans import PlanBody
@@ -53,6 +54,15 @@ class ManualReviewRequest(Strict):
     revision: str = Field(pattern=r"^[0-9a-f]{40}$")
     # Optional reviewer choice; it must be a permitted, available provider (checked in the manager).
     provider: Literal["claude", "codex"] | None = None
+
+
+class ValidateBranch(Strict):
+    revision: str = Field(pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+class ValidationOverrideRequest(Strict):
+    revision: str = Field(pattern=r"^([0-9a-f]{40}|[0-9a-f]{64})$")
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class ApproveChange(Strict):
@@ -114,6 +124,19 @@ def router(engine):
                     patch_sha256=current["patch_sha256"], revision=current["revision"], target=current["target"],
                     approved=state["approved"])
 
+    def validation_view(request, session_id, spec):
+        """Additive (T-BE-34): evidence for the workbench branch's current tip; None otherwise."""
+        manager = request.app.state.sessions
+        row = manager.row(session_id)
+        if spec.validation is None or row is None or row.driver == "task":
+            return None
+        try:
+            _, ref = manager.kept(session_id, row.project_id)
+            tip = localmode.branch_tip(spec.root, ref.branch)
+            return manager.workbench_validation(session_id, spec, tip)
+        except (SessionError, GitError, ValueError, OSError):
+            return None
+
     def review_view(s, session_id):
         runs = s.scalars(select(db.ReviewRun).filter_by(session_id=session_id)
                          .order_by(db.ReviewRun.attempt)).all()
@@ -158,6 +181,40 @@ def router(engine):
             data=dict(review_id=started["review_id"], revision=data.revision, reviewer_provider=provider,
                       same_provider=same_provider, **({} if row.execution_id else dict(workbench=True)))))
 
+    @api.post("/sessions/{session_id}/validate", status_code=202)
+    def validate_branch(request: Request, project_id: str, session_id: str, data: ValidateBranch, spec=Depends(project)):
+        """Human only: validate a kept workbench branch at its exact tip, in the background."""
+        manager = request.app.state.sessions
+        row = manager.row(session_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(404)
+        try:
+            started = manager.start_workbench_validation(session_id, project_id, spec, data.revision)
+        except (SessionError, GitError, OSError, ValueError) as exc:
+            fail(exc)
+        return dict(started, **record_after_commit(
+            action="branch.validate", project_id=project_id, subject_type="session", subject_id=session_id,
+            data=dict(revision=data.revision)))
+
+    @api.post("/sessions/{session_id}/validation-override", status_code=201)
+    def validation_override(request: Request, project_id: str, session_id: str, data: ValidationOverrideRequest,
+                            spec=Depends(project)):
+        """Human only: merge this exact commit without validation. Never replaces a failed or
+        running validation, a required review, change approval or the merge confirmation."""
+        manager = request.app.state.sessions
+        row = manager.row(session_id)
+        if row is None or row.project_id != project_id:
+            raise HTTPException(404)
+        try:
+            made = manager.record_validation_override(session_id, project_id, spec, data.revision, data.reason)
+        except (SessionError, GitError, OSError, ValueError) as exc:
+            fail(exc)
+        # The reason text is not copied to the audit log (it is free text); its length is.
+        return dict(made, **record_after_commit(
+            action="merge.validation_override", project_id=project_id, subject_type="session",
+            subject_id=session_id, data=dict(revision=data.revision, reason_length=made["reason_length"],
+                                             override_id=made["id"])))
+
     @api.get("/sessions/{session_id}/reviews/{review_id}")
     def review_state(request: Request, project_id: str, session_id: str, review_id: str, spec=Depends(project)):
         row = request.app.state.sessions.row(session_id)
@@ -198,6 +255,7 @@ def router(engine):
                     findings=last.data.get("violations", []) if last else [],
                     provider=row.provider, telemetry=normalize(row.provider, row.usage),
                     reviews=reviews, approval=approval_view(request, project_id, session_id, spec),
+                    workbench_validation=validation_view(request, session_id, spec),
                     escalation=escalation_view(request, session_id))
 
     def escalation_view(request, session_id):

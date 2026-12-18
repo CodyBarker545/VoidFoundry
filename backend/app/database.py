@@ -386,6 +386,18 @@ class ChangeApproval(Base):
     revoked_at = col(DateTime)
 
 
+class ValidationOverride(Base):
+    """An operator's explicit decision to merge a workbench branch without validation (T-BE-34),
+    bound to one commit: it counts only while the branch tip still equals `revision`."""
+    __tablename__ = "validation_overrides"
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False)
+    project_id = col(ForeignKey("projects.id"), nullable=False)
+    revision = col(String, nullable=False)
+    decided_by = col(String, nullable=False)
+    reason = col(String(500), nullable=False)
+    __table_args__ = (Index("ix_validation_overrides_session", "session_id", "revision"),)
+
+
 class Integration(Base):
     """A merge into a project branch or a run's integration branch, and what happened to it
     afterwards (Milestone D: post-integration validation and rollback). kind: merge, integrate.

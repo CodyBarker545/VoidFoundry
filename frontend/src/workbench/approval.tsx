@@ -1,5 +1,6 @@
 ﻿import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HttpError, jsonCall } from "../integrations/http";
+import { ValidationStatus, type WorkbenchValidation } from "./ValidationOverride";
 
 export type ReviewFinding = { severity: string; path: string | null; line: number | null; rule: string | null; evidence: string | null };
 type ReviewIdentity = {
@@ -20,10 +21,11 @@ type ReviewAttempt = {
 export type Review = {
   escalation?: import("../escalation/EscalationPanel").Escalation | null;
   outcome: string | null; findings?: ReviewFinding[]; reviews: ReviewAttempt[] | null;
+  workbench_validation?: WorkbenchValidation | null;
   approval: { required: boolean; state: string; stale: boolean | string[]; patch_sha256: string;
     revision: string; target: string; approved: boolean } | null;
 };
-type ApprovalView = Review & { manualReview?: { url: string; refresh: () => Promise<void> } };
+type ApprovalView = Review & { manualReview?: { url: string; refresh: () => Promise<void> }; validationActions?: { url: string; refresh: () => Promise<void> } };
 export type Conflict = { code: string; detail: unknown };
 const messages: Record<string, string> = { approval_missing: "Approval is required before merging.", approval_stale: "Approval is stale. Review the updated change and approve it again.", approval_revoked: "Approval was revoked. Approve the change again.", changed: "The change has changed. Refresh the review.", target: "The target branch is invalid or has changed.", state: "The session is not ready for this action.", findings: "Confirm the review findings first.", empty: "There are no changes to integrate.", dirty_target: "The target branch has uncommitted changes.", exists: "The integration branch already exists.", git: "Git refused the operation.", integration_record_failed: "Operator action needed. The change was written to the repository, but no integration record was saved, so post-merge validation and Revert are unavailable here. Inspect the target branch in the repository." };
 export const OPERATOR_PREFIX = "Operator action needed.";
@@ -165,6 +167,8 @@ export function ChangeApproval({ review, onApprove, onRevoke, busy, detail }: {
     </section>)}
     {review.manualReview && a?.revision && <ManualReview key={review.manualReview.url}
       {...review.manualReview} revision={a.revision} busy={busy} />}
+    {review.workbench_validation && review.validationActions && <ValidationStatus {...review.validationActions}
+      validation={review.workbench_validation} busy={busy} />}
     <p>Approval: {approvalLabel(a)}</p>
     {Array.isArray(a?.stale) && a.stale.length > 0 && <p>Changed fields: {a.stale.join(", ")}</p>}
     {detail && <p role="alert">{detail}</p>}
@@ -205,6 +209,7 @@ export function useChangeApproval(url: string, refreshVersion?: number) {
   const view = useMemo<ApprovalView | null>(() => {
     // Task branch actions use the unversioned call. Workbench diffs pass their refresh version.
     const keptTask = refreshVersion === undefined && (review?.outcome === "proposed" || review?.outcome === "blocked");
+    if (refreshVersion !== undefined && review?.workbench_validation) return { ...review, validationActions: { url, refresh } };
     return keptTask && review ? { ...review, manualReview: { url, refresh } } : review;
   }, [refreshVersion, review, url, refresh]);
   useEffect(() => { void refresh(); }, [refresh, refreshVersion]);

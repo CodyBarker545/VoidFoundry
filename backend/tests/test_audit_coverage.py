@@ -16,6 +16,8 @@ from backend.tests.test_execution_core import (  # noqa: F401 (fixtures)
 from backend.tests.test_integration import move_target_with_guard, revert, settled
 from backend.tests.test_manual_review import finish, gated, post
 from backend.tests.test_review import passing_checks, reply, review_rig  # noqa: F401
+from backend.tests.test_local import lo  # noqa: F401 (fixture used by gate)
+from backend.tests.test_workbench_merge_gate import gate  # noqa: F401 (fixture)
 
 
 def fail_audit_record(*args, **kwargs):
@@ -188,3 +190,27 @@ def test_dispatch_refuses_when_execution_was_disabled_and_resumes_after_re_enabl
         assert only(c, "run.resume")["data"] == dict(run_id=run_id, plan_version=1)
         assert drive(c, run_id).state == "completed"
         assert fake.executed == ["rules"]
+
+
+# ---------------------------------------------------------------- branch.validate, merge.validation_override (T-BE-34)
+
+def test_workbench_validation_actions_write_audit_rows(gate):
+    w = gate.start()
+    assert w.validate().status_code == 202
+    w.settle()
+    assert w.override(reason="by hand, no check available").status_code == 201
+    row = only(w.client, "merge.validation_override")
+    assert row["data"]["reason_length"] == len("by hand, no check available") and "by hand" not in json.dumps(row["data"])
+    assert (row["subject_type"], row["subject_id"]) == ("session", w.sid)
+    assert only(w.client, "branch.validate")["data"] == dict(revision=w.tip())
+    assert w.validate("0" * 40).status_code == 409
+    assert len(rows_of(w.client, "branch.validate")) == 1  # a refused request writes nothing
+
+
+def test_workbench_override_is_accepted_and_flagged_when_the_audit_fails(gate, monkeypatch):
+    w = gate.start()
+    monkeypatch.setattr(audit, "record", fail_audit_record)
+    made = w.override()
+    assert made.status_code == 201 and made.json()["audit_record_failed"] is True
+    monkeypatch.undo()
+    assert rows_of(w.client, "merge.validation_override") == []
