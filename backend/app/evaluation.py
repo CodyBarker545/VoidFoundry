@@ -21,9 +21,10 @@ Limits to know before a real benchmark:
 - Suite files are trusted operator input. Their verification scripts run on the host with no sandbox
   (fixed interpreter and scrubbed environment only), so run only operator-reviewed suites, above all
   with real providers.
-- The session driver is "human" with no human present. In a real run any non-edit tool request waits
-  for an operator decision until the session timeout and is then denied. This must be solved before the
-  first real benchmark; the mock adapter never asks.
+- The session driver is "human" with no human present. In `run_suite` a real run's non-edit tool request
+  waits for an operator decision until the session timeout and is then denied. The supervised comparison
+  (`run_supervised`, used by compare.py) uses SupervisedSessionManager instead: a non-edit request is
+  denied at once and an edit request is allowed, so no request ever waits.
 - The command is operator-only by convention (no route starts a run), not by an enforced boundary.
 - `max_seconds` is checked before each attempt and bounds each session; verification runs after the
   session and can exceed it.
@@ -226,18 +227,25 @@ class Attempt(Strict):
     usage: dict[str, JsonValue]
     session_id: str | None = None
     stop: bool = False
+    findings: list[str] = []  # exit-gate findings (capped), supervised comparison only
+    branch: str | None = None  # kept session branch (only when the caller supplied the repository)
+    revision: str | None = None
 
 
 def attempt(engine: Engine, manager: SessionManager, workdir: Path, task: Task, provider: str, model: str | None,
-            timeout: int, clock: Callable[[], float], holder: dict) -> Attempt:
-    started, sid, root, project_id = clock(), None, None, None
+            timeout: int, clock: Callable[[], float], holder: dict, *, repo: Path | None = None) -> Attempt:
+    """One attempt. With `repo` (the supervised comparison) the caller owns an existing repository: it is
+    used as is, and neither it nor the session branch is deleted, so the result can be inspected."""
+    started, sid, root, project_id, kept_branch, kept_revision = clock(), None, None, None, None, None
+    finding_texts: list[str] = []
 
     def done(outcome, checks, usage=None, stop=False):
         return Attempt(outcome=outcome, checks=checks, seconds=round(max(0.0, clock() - started), 3),
-                       usage=usage or {}, session_id=sid, stop=stop)
+                       usage=usage or {}, session_id=sid, stop=stop, branch=kept_branch, revision=kept_revision,
+                       findings=finding_texts)
 
     try:
-        root = make_repo(workdir, task)
+        root = repo if repo is not None else make_repo(workdir, task)
         spec = spec_for(root, provider)
         with Session(engine) as s, s.begin():
             project = db.Project(name=f"benchmark {task.key}", path=str(root))
@@ -262,11 +270,15 @@ def attempt(engine: Engine, manager: SessionManager, workdir: Path, task: Task, 
         row = manager.row(sid)
         usage = reported(row.usage, provider)
         files = len(result["manifest"]["files"]) if result else 0
-        findings = len(result["findings"]) if result and "findings" in result else len(result["violations"]) if result else 0
+        found = result["findings"] if result and "findings" in result else result["violations"] if result else []
+        findings = len(found)
+        finding_texts = [json.dumps(f, default=str, sort_keys=True)[:200] for f in found[:MAX_FAILING]]
         if result is None or row.outcome not in KEPT:
             return done("failed", dict(passed=0, failed=len(task.verify), failing=["no_change"], findings=findings,
                                        files_changed=files), usage)
         revision = branch_tip(root, result["branch"]) or head(root)
+        if repo is not None:
+            kept_branch, kept_revision = result["branch"], revision
         runs = execute(root, revision, profile_for(task))
         summary = checks_summary(runs, findings, files)
         ok = summary["failed"] == 0 and findings == 0
@@ -277,14 +289,73 @@ def attempt(engine: Engine, manager: SessionManager, workdir: Path, task: Task, 
         try:
             if sid is not None and sid in manager.live:
                 manager.end(sid, "discard", error="benchmark")
-            if sid is not None and project_id is not None:
+            if sid is not None and project_id is not None and repo is None:
                 try:
                     manager.discard_branch(sid, project_id)
                 except SessionError:
                     pass  # nothing was kept
         finally:
-            if root is not None and root.exists():
+            if root is not None and repo is None and root.exists():
                 safe_remove(root, workdir)
+
+
+# ------------------------------------------------------------------ supervised single attempt
+
+POLICY = "benchmark-policy"
+
+
+class _AutoDecide(dict):
+    """`live.pending` of a supervised session: a request is answered the moment it is registered, so the
+    waiting loop in SessionManager._decide returns at once. `verdict` is set by _decide just before."""
+    verdict: str | None = None
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if self.verdict is not None:
+            waiter, box = value
+            box.append((self.verdict, POLICY))
+            waiter.set()
+
+
+class SupervisedSessionManager(SessionManager):
+    """Deny-immediately decision for the supervised native-vs-Foundry comparison only (sessions.py is
+    unchanged). Edit requests are allowed (the adapter already limits them to the worktree) and every other
+    request (command, network, MCP, mode change, ...) is denied immediately, recorded as `benchmark-policy`.
+    Push is denied by SessionManager before this applies."""
+
+    def start(self, **kwargs) -> str:
+        sid = super().start(**kwargs)
+        self.live[sid].pending = _AutoDecide()
+        return sid
+
+    def _decide(self, sid, kind, details) -> str:
+        pending = self.live[sid].pending
+        if isinstance(pending, _AutoDecide):
+            pending.verdict = "allow" if kind == "file_change" else "deny"
+        return super()._decide(sid, kind, details)
+
+
+def run_supervised(engine: Engine, repo: Path, task: Task, *, provider: str, model: str | None,
+                   max_model_calls: int, timeout: int, allow_real: bool,
+                   adapters: dict[str, AdapterFactory] | None = None,
+                   clock: Callable[[], float] = time.monotonic, resolver=None) -> tuple[Attempt, int]:
+    """ONE session, ONE attempt, no retry, in the caller's existing repository `repo`, with the same budget
+    rule as run_suite and a deny-immediately decision. Returns the attempt and the model calls it took."""
+    env = real_gate(provider, allow_real)
+    if max_model_calls < 0 or not 1 <= timeout <= 86400:
+        raise Refused("max-model-calls must be 0 or more and timeout 1-86400 seconds")
+    factories = dict(adapters if adapters is not None else ADAPTERS)
+    if provider not in factories:
+        raise Refused("provider has no adapter")
+    holder: dict = {"script": task.mock_script}
+    real = factories[provider](()).real
+    budget = Budget(min(max_model_calls, env) if real else 0)
+    initial = budget.remaining
+    worker = LocalWorker() if resolver is None else LocalWorker(resolver=resolver)
+    manager = SupervisedSessionManager(engine, worker, {provider: lambda: factories[provider](holder["script"])},
+                                       budget, local=worker)
+    result = attempt(engine, manager, repo.parent, task, provider, model, timeout, clock, holder, repo=repo)
+    return result, initial - budget.remaining
 
 
 # ------------------------------------------------------------------ run

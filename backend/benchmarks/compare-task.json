@@ -1,0 +1,42 @@
+{
+  "name": "compare",
+  "tasks": [
+    {
+      "key": "fix_slugify",
+      "files": {
+        "README.md": "# slug demo\n\nA tiny synthetic module. `python check.py` verifies it.\n",
+        "src/slug.py": "def slugify(text):\n    \"\"\"Lowercase, keep letters and digits, join words with single dashes.\"\"\"\n    return text.replace(\" \", \"-\")\n",
+        "check.py": "import os\nimport sys\n\nsys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), \"src\"))\nfrom slug import slugify\n\nok = slugify(\"Hello, World!\") == \"hello-world\" and slugify(\"  A  b \") == \"a-b\"\nsys.exit(0 if ok else 1)\n"
+      },
+      "prompt": "slugify() in src/slug.py is wrong. It must lowercase the text, treat every run of non-alphanumeric characters as one separator, join the words with a single dash and strip leading and trailing dashes (\"Hello, World!\" becomes \"hello-world\"). Fix it, then stop. Do not run any commands.",
+      "verify": [
+        {
+          "name": "check",
+          "args": [
+            "check.py"
+          ],
+          "timeout": 30
+        }
+      ],
+      "mock_script": [
+        [
+          {
+            "say": "Fixing slugify."
+          },
+          {
+            "edit": "src/slug.py",
+            "content": "import re\n\n\ndef slugify(text):\n    return re.sub(r\"[^a-z0-9]+\", \"-\", text.lower()).strip(\"-\")\n"
+          },
+          {
+            "usage": {
+              "input_tokens": 5,
+              "output_tokens": 40,
+              "cache_creation_input_tokens": 100,
+              "cache_read_input_tokens": 200
+            }
+          }
+        ]
+      ]
+    }
+  ]
+}
