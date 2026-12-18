@@ -20,6 +20,8 @@ Use Refresh on Overview to recheck. If Codex later reports signed out, run codex
 
 Only explicitly approved disposable diagnostics can use the real entry point. See TESTING.md. Review installed help after upgrades. References include [OpenAI non-interactive mode](https://developers.openai.com/codex/noninteractive/) and [Anthropic CLI reference](https://code.claude.com/docs/en/cli-reference).
 
+Codex 0.178 is installed but the adapter is verified only against 0.130.0. Help-only evidence, what happens at startup and the human-approved re-verification command (`python -m backend.app.codex_reverify prepare` then `record`, one real session, no retries) are in [CODEX_0178_NOTES.md](CODEX_0178_NOTES.md).
+
 
 ## Phase 1 live verification, 2026-12-15
 
