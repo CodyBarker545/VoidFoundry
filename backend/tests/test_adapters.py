@@ -417,8 +417,10 @@ def test_effort_reaches_the_cli(cls):
 
 # ---- T-BE-37: Bash permission requests that carry blocked_path, and unsupported tools
 
-def ask(tool, data, answer="allow", **extra):
+def ask(tool, data, answer="allow", root=None, **extra):
     adapter, ctx, _, _ = setup(ClaudeAdapter)
+    if root:  # local mode on Windows: a drive-letter workspace
+        ctx.local, ctx.ref = True, SimpleNamespace(path=root)
     seen, sent = [], []
     ctx.decide = lambda kind, details: seen.append((kind, details)) or answer
     adapter.write = sent.append
@@ -459,3 +461,30 @@ def test_unknown_tool_denial_names_the_tool(caplog):
     assert kind == "other" and details["tool"] == "SomethingNew"
     assert result["behavior"] == "deny" and "SomethingNew is not supported for approval" in result["message"]
     assert "SomethingNew" in caplog.text and "do-not-log" not in caplog.text
+
+
+@pytest.mark.parametrize("root,path", [
+    (None, "/work/fixture/Docs/x.md"),
+    (None, "Docs/x.md"),
+    ("D:\\Work\\WT", "D:\\Work\\WT\\Docs\\x.md"),
+    ("D:\\Work\\WT", "d:/work/wt/Docs/x.md"),
+    ("D:\\Work\\WT", "Docs\\x.md"),
+])
+def test_blocked_path_inside_the_workspace_is_allowed_and_shown(root, path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, root=root, blocked_path=path)
+    assert kind == "command" and details["paths"] == ["Docs/x.md"]
+    assert result["behavior"] == "allow"
+
+
+@pytest.mark.parametrize("path", ["../x", "Docs/../../x", "/elsewhere/x.md", "E:\\Other\\x",
+                                  "D:/SoftwareEng/Game/x.gd", "D:\\Work\\WT2\\x"])
+def test_blocked_path_outside_the_workspace_is_denied_even_after_allow(path):
+    (kind, details), result = ask("Bash", {"command": HEREDOC}, root="D:\\Work\\WT", blocked_path=path)
+    assert kind == "command" and details["reason"].startswith("path outside the session workspace")
+    assert len(details["reason"]) <= 240 and "paths" not in details
+    assert result == dict(behavior="deny", message="Denied: path outside the session workspace")
+
+
+def test_push_with_an_in_workspace_blocked_path_is_still_refused():
+    (kind, details), result = ask("Bash", {"command": "git push"}, blocked_path="Docs/x.md")
+    assert details["push"] is True and result["behavior"] == "deny"

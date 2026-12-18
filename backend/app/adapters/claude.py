@@ -10,7 +10,7 @@ from ..local import is_push
 from ..scope import normalize
 from ..secretscan import find_secret
 from .base import EFFORTS
-from .wire import Wire, counts, identifier, model_name, relative, require, string
+from .wire import ProtocolError, Wire, counts, identifier, model_name, relative, require, string
 
 log = logging.getLogger(__name__)
 MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits", "full": "bypassPermissions"}
@@ -145,13 +145,21 @@ class ClaudeAdapter(Wire):
             # a command: the CLI only adds the path it wants to touch (T-BE-37).
             reason = ("command too long to review" if len(command) > 4000 else
                       "sandbox bypass is refused" if data.get("dangerouslyDisableSandbox") else None)
+            if req.get("blocked_path") is not None and reason is None:
+                # The path must stay inside the session workspace, resolved like the Write tool's.
+                try:
+                    details["paths"] = [normalize(relative(ctx, req["blocked_path"]))]
+                except (ValueError, KeyError, TypeError, ProtocolError):
+                    reason = f"path outside the session workspace: {str(req['blocked_path'])[:200]}"
+                    message = "Denied: path outside the session workspace"
             eligible = eligible and reason is None and not is_push(command)
             details["command"] = command if eligible or is_push(command) else "[unavailable]"
             if is_push(command):
                 details["push"] = True
             elif reason:
                 details["reason"] = reason
-                message = f"Denied: {reason}"
+                if not reason.startswith("path outside"):
+                    message = f"Denied: {reason}"
         elif ctx.local and tool.startswith("mcp__"):
             # Your own MCP servers (Blender, Godot) in local mode: the approver decides (C22).
             kind = "mcp"
