@@ -291,3 +291,65 @@ def test_migration_upgrade_downgrade_single_head(empty_engine):
     assert not {"evaluation_runs", "benchmark_results"} & set(inspect(empty_engine).get_table_names())
     command.upgrade(config, "head")
     command.downgrade(config, "base")
+
+
+# ------------------------------------------------------------ fix round
+
+def test_cli_database_option_and_unmigrated_refusal(rig, tmp_path, capsys):
+    engine, _ = rig
+    assert ev.main(["show", "nope", "--database", str(tmp_path / "ev.db")]) == 1
+    out = capsys.readouterr().out
+    assert f"database: {tmp_path / 'ev.db'}".replace("\\", "/") in out.replace("\\", "/")
+    bare = tmp_path / "bare.db"
+    db.database(bare).connect().close()  # an empty SQLite file, no tables
+    assert ev.main(["show", "x", "--database", str(bare)]) == 2
+    assert "not migrated to s650" in capsys.readouterr().out
+    assert ev.main(["run", "--suite", str(SMOKE), "--provider", "mock", "--model", "m", "--max-model-calls", "0",
+                    "--max-seconds", "5", "--database", str(bare)]) == 2
+    assert "alembic upgrade head" in capsys.readouterr().out
+    assert ev.main(["show", "x", "--database", str(tmp_path / "missing.db")]) == 2
+    assert "does not exist" in capsys.readouterr().out
+    assert not (tmp_path / "missing.db").exists()
+
+
+def test_safe_remove_only_deletes_runner_folders(tmp_path):
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "bench-outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("x")
+    with pytest.raises(PermissionError):
+        ev.safe_remove(outside, base)
+    nested = base / "bench-a" / "bench-b"
+    nested.mkdir(parents=True)
+    with pytest.raises(PermissionError):
+        ev.safe_remove(nested, base)
+    other = base / "other"
+    other.mkdir()
+    with pytest.raises(PermissionError):
+        ev.safe_remove(other, base)
+    assert (outside / "keep.txt").exists() and nested.exists() and other.exists()
+    mine = base / "bench-mine"
+    mine.mkdir()
+    ev.safe_remove(mine, base)
+    assert not mine.exists()
+
+
+def test_failure_path_cleans_up_and_marks_configuration(rig):
+    from backend.app import local
+
+    class Boom(MockAdapter):
+        def turn(self, ctx, text):
+            raise RuntimeError("adapter fault")
+            yield
+
+    engine, work = rig
+    run_id = ev.run_suite(engine, one_task(), provider="mock", model="m", repetitions=1, max_model_calls=0,
+                          max_seconds=120, workdir=work, adapters={"mock": lambda script: Boom(script)})
+    assert [r.outcome for r in rows(engine, run_id)] == ["error"]
+    assert not list(work.iterdir())
+    assert not any(local.WORKTREES.rglob("*")) if local.WORKTREES.exists() else True
+    with Session(engine) as s:
+        assert s.get(db.EvaluationRun, run_id).configuration["profile_injected"] is False
+        project = s.scalar(select(db.Project))
+        assert project.name.startswith("benchmark ") and not Path(project.path).exists()

@@ -14,6 +14,23 @@ never spend more than either limit. `max_seconds` is checked before each attempt
 session. A mock run spends no model call. A non-mock provider needs `--allow-real` and a positive
 VF_MODEL_CALL_BUDGET. Nothing here estimates usage: a field the provider did not report stays absent.
 No operator note text is stored, only its length.
+
+Limits to know before a real benchmark:
+- The call budget is a per-process counter: the CLI and the server each hold their own copy of
+  VF_MODEL_CALL_BUDGET, so running both can spend the budget twice.
+- Suite files are trusted operator input. Their verification scripts run on the host with no sandbox
+  (fixed interpreter and scrubbed environment only), so run only operator-reviewed suites, above all
+  with real providers.
+- The session driver is "human" with no human present. In a real run any non-edit tool request waits
+  for an operator decision until the session timeout and is then denied. This must be solved before the
+  first real benchmark; the mock adapter never asks.
+- The command is operator-only by convention (no route starts a run), not by an enforced boundary.
+- `max_seconds` is checked before each attempt and bounds each session; verification runs after the
+  session and can exceed it.
+- `profile_revision` is a label: the single-agent session does not inject that profile
+  (`profile_injected: false` in the configuration).
+- Each attempt leaves one `projects` row named "benchmark <task key>" (its path is a deleted repo),
+  because `agent_sessions` references it. Find them with `name LIKE 'benchmark %'`.
 """
 from __future__ import annotations
 
@@ -33,7 +50,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import Field, JsonValue, StringConstraints, field_validator, model_validator
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, func, inspect, select
 from sqlalchemy.orm import Session
 
 from . import database as db
@@ -144,10 +161,21 @@ def load_suite(path: Path | str) -> Suite:
 
 # ------------------------------------------------------------------ one attempt
 
+PREFIX = "bench-"
+
+
+def safe_remove(root: Path, base: Path) -> None:
+    """Delete `root` only when it is a direct child of `base` created by make_repo."""
+    resolved, parent = root.resolve(), base.resolve()
+    if resolved.parent != parent or not resolved.name.startswith(PREFIX):
+        raise PermissionError("refusing to delete a folder this runner did not create")
+    _remove(resolved)
+
+
 def make_repo(base: Path, task: Task) -> Path:
     """A fresh Git repository holding exactly the task's files, in its own folder under `base`."""
     base.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix="bench-", dir=base))
+    root = Path(tempfile.mkdtemp(prefix=PREFIX, dir=base))
     try:
         for rel, text in task.files.items():
             target = root / rel
@@ -157,7 +185,7 @@ def make_repo(base: Path, task: Task) -> Path:
         git(["add", "-A"], cwd=root)
         git([*IDENT, "commit", "-q", "-m", "benchmark fixture"], cwd=root)
     except BaseException:
-        _remove(root)
+        safe_remove(root, base)
         raise
     return root
 
@@ -256,7 +284,7 @@ def attempt(engine: Engine, manager: SessionManager, workdir: Path, task: Task, 
                     pass  # nothing was kept
         finally:
             if root is not None and root.exists():
-                _remove(root)
+                safe_remove(root, workdir)
 
 
 # ------------------------------------------------------------------ run
@@ -295,7 +323,7 @@ def run_suite(engine: Engine, suite: Suite, *, provider: str, model: str | None,
                              local=worker)
     base = workdir or WORKSPACES / "benchmarks"
     version = policy_hash(spec_for(base, provider))  # permissions and execution only, not the root
-    configuration = dict(provider=provider, model=model, profile_revision=profile_revision,
+    configuration = dict(provider=provider, model=model, profile_revision=profile_revision, profile_injected=False,
                          configuration_version=version, strategy=strategy)
     with Session(engine) as s, s.begin():
         run = db.EvaluationRun(suite=suite.name, suite_hash=suite.digest(), state="running",
@@ -455,9 +483,18 @@ def main(argv: list[str] | None = None) -> int:
     start.add_argument("--note", default="")
     show = sub.add_parser("show")
     show.add_argument("run_id")
+    for command in (start, show):
+        command.add_argument("--database", help="SQLite file to use (default: the app's database)")
     args = parser.parse_args(argv)
-    engine = db.database()
+    if args.database is not None and not Path(args.database).is_file():
+        print(f"refused: database at {args.database} does not exist")
+        return 2
+    engine = db.database(Path(args.database) if args.database else None)
     try:
+        print(f"database: {engine.url.database}")
+        if not {"evaluation_runs", "benchmark_results"} <= set(inspect(engine).get_table_names()):
+            raise Refused(f"database at {engine.url.database} is not migrated to s650; "
+                          "run alembic upgrade head")
         if args.command == "show":
             info = summary(engine, args.run_id)
             if info is None:
