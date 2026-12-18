@@ -4,6 +4,7 @@ import Markdown from "./Markdown";
 import Workbench from "./Workbench";
 import { PlanActivity } from "./Execution";
 import Assignment, { AssignmentSummary, assignmentProblem, type AssignmentChoice, type TaskAssignment } from "./plan/Assignment";
+import WorkflowPicker from "./chat/WorkflowPicker";
 import "./chat.css";
 
 type Project = { id: string; name: string; path: string };
@@ -334,6 +335,9 @@ export default function Chat({ project }: { project: Project }) {
           <div ref={bottom} />
         </>}
       </div>
+
+      {row && !row.archived && !row.plan && perms?.planning && <WorkflowPicker projectId={project.id}
+        conversationId={row.id} disabled={busy || streaming} onCreated={() => history.refetch()} />}
 
       {row && !row.archived && <form className="composer" onSubmit={e => { e.preventDefault(); void send(); }}>
         <textarea disabled={busy || streaming} aria-label="Message" maxLength={8000} rows={3}

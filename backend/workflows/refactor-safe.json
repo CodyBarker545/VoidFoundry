@@ -1,0 +1,35 @@
+{
+  "name": "refactor-safe",
+  "description": "Record a passing baseline, refactor in small steps, then check for regressions.",
+  "placeholders": {
+    "goal": {"label": "Refactoring to perform", "max_length": 300},
+    "area": {"label": "Module or folder to refactor", "max_length": 120}
+  },
+  "objective": "Refactor without changing behavior: {goal}",
+  "tasks": [
+    {
+      "key": "baseline", "role": "qa_engineer", "title": "Record baseline test results",
+      "description": "Run the tests that cover {area} and record which pass. Add characterization tests for any untested behavior that the refactoring ({goal}) could change. Do not change production code.",
+      "dependencies": [],
+      "deliverables": ["A recorded baseline of passing tests", "Characterization tests where coverage was missing"],
+      "acceptance": ["All baseline tests pass before the refactoring starts"],
+      "validation": ["Run the covering tests and record the pass count"]
+    },
+    {
+      "key": "refactor", "role": "engineering_lead", "title": "Refactor in small steps",
+      "description": "Perform the refactoring in {area}: {goal}. Work in small steps, keep behavior unchanged and do not mix in feature changes.",
+      "dependencies": ["baseline"],
+      "deliverables": ["The refactoring as small reviewable steps"],
+      "acceptance": ["Public behavior is unchanged", "Each step leaves the tests passing"],
+      "validation": ["Run the baseline tests after the change"]
+    },
+    {
+      "key": "regression", "role": "qa_engineer", "title": "Regression check",
+      "description": "Compare test results with the baseline for {area} after: {goal}. Report any difference in behavior, performance or public interfaces.",
+      "dependencies": ["refactor"],
+      "deliverables": ["A comparison with the baseline"],
+      "acceptance": ["Every baseline test still passes", "Any behavior change is reported"],
+      "validation": ["Run the full suite for the touched area and compare with the baseline"]
+    }
+  ]
+}

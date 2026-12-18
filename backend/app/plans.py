@@ -10,6 +10,9 @@ from hashlib import sha256
 from typing import Annotated
 
 from pydantic import Field, StringConstraints, ValidationError, model_validator
+from sqlalchemy import select
+
+from . import database as db
 
 from .planning import Key, Label, Strict
 from .scope import normalize, protected, valid_glob
@@ -157,6 +160,36 @@ def store_version(session, table, parent, body, changes, *, previous=0, **fields
     session.add(version)
     session.flush()
     return version
+
+
+def save_plan(session, project_id, conversation_id, body, message_id):
+    """Store `body` as the next version of the conversation's plan (created on first use).
+
+    Shared by chat proposals and workflow templates. Only appends an immutable version and
+    reports which approvals the change invalidates; it never approves or schedules anything.
+    Returns (version row, changes) or None when the body equals the current version.
+    """
+    plan = session.scalar(select(db.Plan).filter_by(conversation_id=conversation_id))
+    before = None
+    if plan is not None:
+        current = session.scalar(select(db.PlanVersion).filter_by(plan_id=plan.id, version=plan.current_version))
+        before = PlanBody.model_validate(current.body)
+    if before == body:
+        return None
+    if plan is None:
+        plan = db.Plan(project_id=project_id, conversation_id=conversation_id, current_version=0)
+        session.add(plan)
+        session.flush()
+    changes = diff(before, body)
+    if before is None:
+        changes["invalidated_approvals"] = []
+    else:
+        prior = session.scalars(select(db.PlanApproval).filter_by(plan_id=plan.id)).all()
+        old_state, new_state = approval_state(before, prior), approval_state(body, prior)
+        changes["invalidated_approvals"] = [k for k, v in old_state.items()
+                                            if v == "approved" and new_state.get(k) != "approved"]
+    version = store_version(session, db.PlanVersion, plan, body, changes, plan_id=plan.id, message_id=message_id)
+    return version, changes
 
 
 def fingerprint_state(fingerprint, approved):
