@@ -152,11 +152,11 @@ def test_supervised_review_merge_and_rollback_on_a_disposable_repo(review_rig, p
     assert hashes(outside) == outside_before
 
 
-# Observed gap, reported with the ticket: the revert route, manual reviews and run creation write no
-# audit row (grep "audit.record" shows only plan approval, change approval, merge, discard, escalation,
-# candidate and baseline decisions). The revert is recorded on its integration row instead (step 9).
-EXPECTED_AUDIT = [("plan.approve", "plan"), ("plan.approve", "plan"), ("change.approve", "session"),
-                  ("branch.merge", "session")]
+# T-BE-27 closed the gaps this rehearsal found: run creation, the manual review request and the revert
+# are audited now. The second (refused) revert in step 10 writes nothing.
+EXPECTED_AUDIT = [("plan.approve", "plan"), ("plan.approve", "plan"), ("run.create", "run"),
+                  ("review.request", "session"), ("change.approve", "session"), ("branch.merge", "session"),
+                  ("integration.revert", "integration")]
 
 
 # ---------------------------------------------------------------- execution-disabled guard

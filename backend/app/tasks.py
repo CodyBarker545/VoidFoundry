@@ -3,17 +3,22 @@
 Every mutating route is a human decision from the local UI (origin and header checked).
 No route accepts provider output, and none applies a patch to a project.
 """
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, JsonValue
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import database as db
+from . import audit, database as db
 from .chat import guard
-from .execution import ACTIVE, ERRORS, resolve_rows
+from .execution import ACTIVE, ERRORS, OPERATOR, resolve_rows
 from .planning import Key, Strict
 from .reexecution import ReexecutionError, ReexecutionPreview
 from .telemetry import normalize
+
+
+log = logging.getLogger(__name__)
 
 
 class Start(Strict):
@@ -118,6 +123,27 @@ def router(engine):
             raise HTTPException(404)
         return spec
 
+    def record_after_commit(*, action: str, project_id: str, run_id: str,
+                            data: dict[str, JsonValue]) -> dict[str, bool]:
+        """Return a response flag if the audit append fails after the run action has committed."""
+        try:
+            audit.record(engine, action=action, actor=OPERATOR, project_id=project_id,
+                         subject_type="run", subject_id=run_id, data=data)
+        except Exception as exc:
+            log.error("audit record failed after commit: action=%s project_id=%s subject_id=%s (%s)",
+                      action, project_id, run_id, type(exc).__name__)
+            return {"audit_record_failed": True}
+        return {}
+
+    def run_response(run_id: str, project_id: str, action: str, **data: JsonValue):
+        with Session(engine) as s:
+            run = s.get(db.PlanRun, run_id)
+            view = run_view(run)
+            fields = dict(run_id=run.id, plan_version=run.plan_version, **data)
+            if action in ("run.create", "run.reexecute"):
+                fields["task_count"] = len(run.selection["tasks"])
+        return dict(view, **record_after_commit(action=action, project_id=project_id, run_id=run_id, data=fields))
+
     def patches_for(s, ids):
         return {p.execution_id: p for p in s.scalars(select(db.Patch).where(db.Patch.execution_id.in_(ids)))}
 
@@ -174,8 +200,7 @@ def router(engine):
         except ValueError as exc:
             problems = exc.args[0] if exc.args and isinstance(exc.args[0], list) else [str(exc)]
             raise HTTPException(409, dict(problems=problems)) from None
-        with Session(engine) as s:
-            return run_view(s.get(db.PlanRun, run_id))
+        return run_response(run_id, project_id, "run.create", conversation_id=data.conversation_id)
 
     def own_run(s, project_id, run_id):
         run = s.get(db.PlanRun, run_id)
@@ -228,8 +253,7 @@ def router(engine):
             own_run(s, project_id, run_id)
         if not request.app.state.executor.cancel_run(run_id):
             raise HTTPException(409, "Run is not active")
-        with Session(engine) as s:
-            return run_view(s.get(db.PlanRun, run_id))
+        return run_response(run_id, project_id, "run.cancel")
 
     @api.post("/runs/{run_id}/resume")
     def resume_run(request: Request, project_id: str, run_id: str, spec=Depends(project)):
@@ -239,8 +263,7 @@ def router(engine):
             own_run(s, project_id, run_id)
         if not request.app.state.executor.resume_run(run_id):
             raise HTTPException(409, "Only an interrupted run without another active run can resume")
-        with Session(engine) as s:
-            return run_view(s.get(db.PlanRun, run_id))
+        return run_response(run_id, project_id, "run.resume")
 
     def execution_project(spec=Depends(project)):
         if not spec.permissions.agent_execution:
@@ -264,8 +287,7 @@ def router(engine):
             raise HTTPException(404) from None
         except ReexecutionError as exc:
             raise reexecution_conflict(exc) from None
-        with Session(engine) as s:
-            return run_view(s.get(db.PlanRun, next_id))
+        return run_response(next_id, project_id, "run.reexecute", source_run_id=run_id)
 
     @api.post("/tasks/{execution_id}/cancel")
     def cancel_task(request: Request, project_id: str, execution_id: str, spec=Depends(project)):

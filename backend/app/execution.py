@@ -46,6 +46,7 @@ ACTIVE = ("queued", "running")
 TERMINAL_BAD = ("failed", "cancelled", "blocked")
 WORKSPACE_ROOT = WORKSPACES / "workspaces"
 OPERATOR = "local-operator"
+DISPATCH_DISABLED = "Agent execution was disabled for this project; re-enable it and resume the run"
 CONTRACT_POLICY_CHANGED = "execution policy changed since the contract was bound"
 ERRORS = {
     **orch.ERRORS,
@@ -978,6 +979,8 @@ class Executor:
             return self._dispatch(run_id, key)
 
     def _dispatch(self, run_id, key):
+        if not self._execution_enabled(run_id):
+            return
         with Session(self.engine) as s:
             try:
                 with s.begin():
@@ -1098,6 +1101,21 @@ class Executor:
                              name=f"vf-exec-{execution_id[:8]}").start()
         if not started:
             self.wake.set()
+
+    def _execution_enabled(self, run_id) -> bool:
+        """Dispatch-time guard: refuse to start work once the project lost agent_execution.
+
+        Nothing is queued. The run goes to `interrupted` (the existing resumable state, the one
+        resume_run accepts) with a visible detail, so the operator can resume after re-enabling."""
+        with Session(self.engine) as s, s.begin():
+            run = s.get(db.PlanRun, run_id)
+            if run is None or run.state != "active":
+                return False
+            spec = self.spec(run.project_id)
+            if spec is not None and not spec.permissions.agent_execution:
+                run.state, run.detail = "interrupted", DISPATCH_DISABLED
+                return False
+        return True
 
     def available(self):
         return self.sessions.adapters if self.sessions is not None else self.app.state.providers
