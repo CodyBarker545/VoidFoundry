@@ -82,15 +82,16 @@ export const createThreeViewer: ViewerFactory = async host => {
     camera.position.set(target.x + home.distance * 0.6, target.y + home.distance * 0.5, target.z + home.distance);
     controls.update();
   };
+  const disposeObject = (root: any) => root?.traverse?.((node: any) => {
+    node.geometry?.dispose();
+    for (const material of [].concat(node.material ?? [])) {
+      for (const value of Object.values(material as Record<string, any>)) if (value?.isTexture) value.dispose();
+      (material as any).dispose();
+    }
+  });
   const disposeModel = () => {
     if (!model) return;
-    model.traverse((node: any) => {
-      node.geometry?.dispose();
-      for (const material of [].concat(node.material ?? [])) {
-        for (const value of Object.values(material as Record<string, any>)) if (value?.isTexture) value.dispose();
-        (material as any).dispose();
-      }
-    });
+    disposeObject(model);
     scene.remove(model);
     model = null;
   };
@@ -101,14 +102,16 @@ export const createThreeViewer: ViewerFactory = async host => {
       if (!response.ok) throw new Error(`asset request failed (${response.status})`);
       const data = await response.arrayBuffer();
       if (disposed) return;
-      const loader = new GLTFLoader();
-      // Only embedded (blob or data) resources; a GLB must not make the page fetch anything else.
-      loader.manager.setURLModifier((u: string) => (u.startsWith("blob:") || u.startsWith("data:") ? u : "data:,"));
+      // Its own manager, so the global default manager is untouched. Only embedded (blob or data)
+      // resources load; a GLB must not make the page fetch anything else.
+      const manager = new THREE.LoadingManager();
+      const loader = new GLTFLoader(manager);
+      manager.setURLModifier((u: string) => (u.startsWith("blob:") || u.startsWith("data:") ? u : "data:,"));
       const gltf = await new Promise<any>((resolve, reject) => loader.parse(data, "", resolve, reject)).catch(error => {
         if (/DRACO|meshopt|KTX2|basis/i.test(String(error?.message ?? error))) throw new UnsupportedModel(COMPRESSED);
         throw error;
       });
-      if (disposed) { gltf.scene?.traverse?.((n: any) => n.geometry?.dispose()); return; }
+      if (disposed) { disposeObject(gltf.scene); return; }
       disposeModel();
       model = gltf.scene;
       scene.add(model);
@@ -125,6 +128,7 @@ export const createThreeViewer: ViewerFactory = async host => {
       disposeModel();
       controls.dispose();
       renderer.dispose();
+      renderer.forceContextLoss?.();
       renderer.domElement.remove();
     },
   };

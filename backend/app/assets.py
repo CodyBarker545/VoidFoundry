@@ -9,6 +9,7 @@ and are never served; files over the size cap are listed as too large and refuse
 import hashlib
 import re
 import struct
+import subprocess
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
@@ -36,11 +37,15 @@ def glb_problem(data: bytes) -> str | None:
         return f"unsupported GLB version {version}"
     if length != len(data):
         return "declared length does not match the file size"
+    if length % 4:
+        return "GLB length is not 4-byte aligned"
     chunk_length, chunk_type = struct.unpack_from("<II", data, 12)
     if chunk_type != JSON_CHUNK:
         return "first chunk is not JSON"
     if chunk_length == 0 or 20 + chunk_length > len(data):
         return "JSON chunk length is invalid"
+    if chunk_length % 4:
+        return "JSON chunk length is not 4-byte aligned"
     return None
 
 
@@ -52,7 +57,7 @@ def valid_path(path: str) -> bool:
 
 def changed_glbs(root, base: str, branch: str) -> list[tuple[str, str]]:
     """(path, blob id) of regular .glb files the branch adds or modifies relative to base."""
-    raw = git_bytes(["diff", "--raw", "-z", "--no-renames", "--diff-filter=AM", base, branch, "--"],
+    raw = git_bytes(["diff", "--raw", "-z", "--no-renames", "--diff-filter=AM", base, f"refs/heads/{branch}", "--"],
                     cwd=root, timeout=30).split(b"\x00")
     found = []
     for meta, name in zip(raw[0::2], raw[1::2]):
@@ -80,15 +85,17 @@ def router(engine):
             base = patch.base_revision
         return spec.root, branch, base
 
-    def listing(root, branch, base):
-        """Assets on the branch tip, or None when the change has no live branch."""
+    def listing(root, branch, base, only=None):
+        """(assets, blob ids, blob bytes of `only`) on the branch tip, or None without a live branch.
+
+        With `only`, just that path is read and hashed; the others are listed without content."""
         if not (isinstance(branch, str) and BRANCH.fullmatch(branch) and REVISION.fullmatch(base or "")):
             return None
         try:
             if not git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=root, check=False).strip():
                 return None
-            files = changed_glbs(root, base, branch)
-            out = []
+            files = [(p, o) for p, o in changed_glbs(root, base, branch) if only is None or p == only]
+            out, blob = [], None
             for path, oid in files:
                 size = int(git(["cat-file", "-s", oid], cwd=root, timeout=10).strip())
                 item = dict(path=path, size=size, sha256=None, valid=False, too_large=size > MAX_ASSET_BYTES,
@@ -100,9 +107,10 @@ def router(engine):
                     item["sha256"] = hashlib.sha256(data).hexdigest()
                     item["reason"] = glb_problem(data)
                     item["valid"] = item["reason"] is None
+                    blob = data if item["valid"] else blob
                 out.append(item)
-            return out, dict((p, o) for p, o in files)
-        except (GitError, ValueError):
+            return out, dict(files), blob
+        except (GitError, ValueError, subprocess.TimeoutExpired):
             raise HTTPException(409, "The branch could not be read") from None
 
     @api.get("")
@@ -115,21 +123,16 @@ def router(engine):
     @api.get("/{path:path}")
     def get_asset(request: Request, project_id: str, change_id: str, path: str):
         root, branch, base = source(request, project_id, change_id)
-        found = listing(root, branch, base) if valid_path(path) else None
-        item = next((a for a in found[0] if a["path"] == path), None) if found else None
+        found = listing(root, branch, base, only=path) if valid_path(path) else None
+        item = found[0][0] if found and found[0] else None
         if item is None:
             raise HTTPException(404)
         if item["too_large"]:
             raise HTTPException(413, "Asset is larger than the 50 MiB preview limit")
         if not item["valid"]:
             raise HTTPException(409, "Asset is not a valid GLB")
-        try:
-            data = git_bytes(["cat-file", "blob", found[1][path]], cwd=root, timeout=30, limit=MAX_ASSET_BYTES + 1)
-        except GitError:
-            raise HTTPException(409, "The branch could not be read") from None
-        if hashlib.sha256(data).hexdigest() != item["sha256"]:
-            raise HTTPException(409, "Asset changed while reading")
-        return Response(data, media_type=GLB_MEDIA_TYPE, headers={
+        # The blob id is content addressed, so the bytes hashed above are the bytes served.
+        return Response(found[2], media_type=GLB_MEDIA_TYPE, headers={
             "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
 
     return api

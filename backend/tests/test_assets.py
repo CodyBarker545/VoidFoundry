@@ -142,3 +142,56 @@ def test_a_discarded_branch_lists_nothing(kept):
     assert client.post(f"/api/projects/{pid}/sessions/{sid}/discard").status_code == 200
     body = client.get(kept["base"]).json()
     assert body["branch_available"] is False and body["assets"] == []
+
+
+def test_glb_length_and_json_chunk_must_be_four_byte_aligned():
+    good = tiny_glb()
+    odd = good + b"\x00"  # declared length matches the file, but is not a multiple of four
+    odd = odd[:8] + struct.pack("<I", len(odd)) + odd[12:]
+    assert assets.glb_problem(odd) == "GLB length is not 4-byte aligned"
+    json_length = struct.unpack_from("<I", good, 12)[0]
+    misaligned = good[:12] + struct.pack("<I", json_length - 1) + good[16:]
+    assert assets.glb_problem(misaligned) == "JSON chunk length is not 4-byte aligned"
+
+
+@pytest.mark.parametrize("path,ok", [("models/a.glb", True), ("a.glb", True), ("", False), ("../a.glb", False),
+                                     ("models/../a.glb", False), ("models\\a.glb", False), ("C:/a.glb", False),
+                                     ("models/a\x00.glb", False), ("models//a.glb", False), ("/a.glb", False),
+                                     ("models/./a.glb", False), ("models/", False), ("a/" + "b" * 400 + ".glb", False)])
+def test_valid_path_rules(path, ok):
+    assert assets.valid_path(path) is ok
+
+
+def test_an_encoded_slash_is_decoded_before_validation(kept):
+    # The server decodes %2f to "/" before routing, so it names the same listed path, nothing else.
+    assert kept["client"].get(f"{kept['base']}/models%2fnew.glb").content == tiny_glb(b"abcd")
+    assert kept["client"].get(f"{kept['base']}/models%2fsame.glb").status_code == 404
+    assert kept["client"].get(f"{kept['base']}/models%2F..%2Fmodels%2Fnew.glb").status_code == 404
+
+
+def test_a_symlink_glb_on_the_branch_is_neither_listed_nor_served(kept, review_rig):
+    with Session(review_rig.engine) as s:
+        worktree = Path(s.get(db.AgentSession, kept["out"]["session_id"]).workspace["path"])
+    blob = git(["hash-object", "-w", "--stdin"], cwd=worktree, input=b"models/new.glb").strip()
+    git(["update-index", "--add", "--cacheinfo", f"120000,{blob},models/link.glb"], cwd=worktree)
+    lm.lgit(["commit", "-q", "--no-verify", "-m", "symlink"], cwd=worktree)
+    assert "models/link.glb" not in by_path(kept["client"].get(kept["base"]).json())
+    assert kept["client"].get(f"{kept['base']}/models/link.glb").status_code == 404
+
+
+def test_a_tag_with_the_branch_name_does_not_shadow_the_branch(kept):
+    branch = git(["for-each-ref", "--format=%(refname:short)", "refs/heads/vf/"], cwd=kept["root"]).split()[0]
+    git(["tag", branch, "HEAD"], cwd=kept["root"])  # a tag named like the branch, at the base commit
+    assert "models/new.glb" in by_path(kept["client"].get(kept["base"]).json())
+    assert kept["client"].get(f"{kept['base']}/models/new.glb").content == tiny_glb(b"abcd")
+
+
+def test_a_git_timeout_is_a_409_not_a_500(kept, monkeypatch):
+    import subprocess
+
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git", 30)
+
+    monkeypatch.setattr(assets, "git_bytes", slow)
+    assert kept["client"].get(kept["base"]).status_code == 409
+    assert kept["client"].get(f"{kept['base']}/models/new.glb").status_code == 409
