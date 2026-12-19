@@ -70,6 +70,7 @@ def test_revert_succeeds_and_flags_when_the_audit_fails(kept, review_rig, monkey
     assert rows_of(r["client"], "integration.revert") == []
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_automatic_revert_is_audited_with_the_platform_actor(kept, review_rig):
     r = kept()
     active = r["client"].app.state.active

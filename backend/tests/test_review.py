@@ -1,6 +1,7 @@
 """Milestone D independent review (review.py) wired into task runs. Local mode with real Git
 worktrees, a synthetic repository and real pytest for validation and correction tests.
-Reviewer-only cases supply passing check results. The implementer and
+Reviewer-only and approval cases get prepared passing check results (`review_rig` default; opt in with
+the `real_checks` fixture from conftest.py). The implementer and
 the reviewers are scripted mock adapters (a second one registered under the `codex` name in
 this test only), so no model runs (VF_MODEL_CALL_BUDGET=0)."""
 import json
@@ -36,7 +37,9 @@ def finding(severity="blocking", path="src/calc.py", rule="VF-CORRECTNESS", line
 
 
 @pytest.fixture
-def review_rig(rig, monkeypatch, tmp_path):
+def review_rig(rig, monkeypatch, tmp_path, request):
+    if "real_checks" not in request.fixturenames:
+        prepared_checks(monkeypatch)
     monkeypatch.setattr(v, "VALIDATIONS", tmp_path / "validation")
     monkeypatch.setattr(v, "BASE_CACHE", tmp_path / "validation-cache")
     (rig.root / "src" / "__init__.py").write_text("")
@@ -129,9 +132,9 @@ def findings_of(engine, review_id):
         return s.scalars(select(db.ReviewFinding).filter_by(review_id=review_id)).all()
 
 
-@pytest.fixture
-def passing_checks(monkeypatch):
-    """Only replace validation checkouts and child pytest for known passing edits."""
+def prepared_checks(monkeypatch):
+    """Replace validation checkouts and the child pytest with a prepared passing result, the shape the real
+    runner returns, for known passing edits."""
     def execute(root, revision, profile, *, runner):
         assert profile.checks == (TESTS,)
         # test_taunt plus test_add and test_zero, on both base and task revisions.
@@ -139,6 +142,12 @@ def passing_checks(monkeypatch):
                            parsed=v.Parsed(total=3)),)
 
     monkeypatch.setattr(v, "execute", execute)
+
+
+@pytest.fixture
+def passing_checks(monkeypatch):
+    """Explicit name for the prepared result, which `review_rig` now applies by default."""
+    prepared_checks(monkeypatch)
 
 
 # ---------------------------------------------------------------- end to end
@@ -167,6 +176,7 @@ def test_review_passes_on_another_provider_in_its_own_read_only_worktree(review_
     assert view["reviews"][0]["status"] == "passed" and view["reviews"][0]["provider"] == "codex"
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_blocking_finding_is_corrected_in_the_same_session_then_re_reviewed(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)], [edit("src/calc.py", FIXED)]],
                        [[reply(finding())], [reply(finding(severity="nit", evidence="naming"))]])
@@ -187,6 +197,7 @@ def test_blocking_finding_is_corrected_in_the_same_session_then_re_reviewed(revi
     assert git(["show", f"{out['branch']}:src/calc.py"], cwd=review_rig.root) == FIXED
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_a_repeated_blocking_finding_escalates_and_holds_the_branch(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)], [edit("src/calc.py", ADDED + "# tried\n")]],
                        [[reply(finding())], [reply(finding(line=5))]])
@@ -262,6 +273,7 @@ def test_protected_paths_need_a_cross_provider_review(review_rig):
     assert not review_rig.seen.reviews  # no reviewer started
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_review_off_keeps_validation_only(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)]], [[reply(finding())]],
                        review=projects.ReviewPolicy(mode="off", opt_out_reason="Synthetic validation-only test"))
@@ -269,6 +281,7 @@ def test_review_off_keeps_validation_only(review_rig):
     assert not rows(review_rig.engine, db.ReviewRun) and not review_rig.seen.reviews
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_failing_validation_is_not_reviewed(review_rig):
     review_rig.run([[edit("src/calc.py", BROKEN)], [edit("src/calc.py", ADDED)]], [[reply()]])
     [run] = rows(review_rig.engine, db.ReviewRun)
