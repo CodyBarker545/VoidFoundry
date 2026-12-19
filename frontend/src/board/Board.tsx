@@ -51,6 +51,10 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const [tick, bump] = useReducer((n: number) => n + 1, 0);
   const [filter, setFilter] = useState<Filter>("all");
   const filterRef = useRef<Filter>("all");
+  // The view: has the first fit shown a card, and where was the view when we last placed it (to tell if the user moved it).
+  const fitted = useRef(!!data.viewport);
+  const viewMark = useRef<string | null>(null);
+  const placeRef = useRef<{ fit: () => void; reveal: (ids: string[]) => void }>({ fit: () => {}, reveal: () => {} });
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
   const [enlargedId, setEnlargedId] = useState<string | null>(null);
   const [humanCount, setHumanCount] = useState(() => data.scene.length);
@@ -179,6 +183,9 @@ function Scene({ projectId, sessionId, data, reload, live }: {
       if (!changed) return;
       applyItems(false);
       bump();
+      // The first cards of a board that started empty get the first fit; later ones are brought into view unless the user moved the view.
+      if (!fitted.current && [...items.current.values()].some((i) => !i.hidden)) setTimeout(() => placeRef.current.fit(), 50);
+      else if (added.length) placeRef.current.reveal(added);
       if (added.length) {
         setFresh((s) => new Set([...s, ...added]));
         setTimeout(() => mounted.current && setFresh((s) => new Set([...s].filter((id) => !added.includes(id)))), FRESH_MS);
@@ -245,7 +252,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     // Pasted images would carry base64 files past the size cap: images belong on the board as items, not in the scene.
     const scene = elements.filter((el) => !el.isDeleted && !isCard(el) && el.type !== "image");
     setHumanCount((n) => (n === scene.length ? n : scene.length));
-    if (signature.current === null) { signature.current = sig; return; } // the first call is the loaded state
+    if (signature.current === null) { signature.current = sig; if (viewMark.current === null) viewMark.current = [appState.scrollX, appState.scrollY, appState.zoom.value].join(","); return; } // the first call is the loaded state
     if (sig === signature.current) return;
     signature.current = sig;
     latest.current = { scene: scene as unknown[], viewport };
@@ -273,24 +280,62 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const dock = rootRef.current?.closest(".sh-screen")?.querySelector(".sh-dock");
     return dock && box ? Math.max(0, ...[...dock.children].map((c) => c.getBoundingClientRect().right - box.left)) + 12 : 0;
   }
-  useEffect(() => {
-    if (!api || data.viewport || (!data.items.length && !data.scene.length)) return;
-    const t = setTimeout(() => {
-      const els = api.getSceneElements();
+  const markView = (s: { scrollX: number; scrollY: number; zoom: { value: number } }) => {
+    viewMark.current = [s.scrollX, s.scrollY, s.zoom.value].join(",");
+  };
+  const fitView = () => {
+    const board = apiRef.current;
+    if (!board) return;
+    {
+      const els = board.getSceneElements();
       if (!els.length) return;
+      if (els.some(isCard)) fitted.current = true;
       const minX = Math.min(...els.map((e) => e.x)), minY = Math.min(...els.map((e) => e.y));
       const maxX = Math.max(...els.map((e) => e.x + e.width)), maxY = Math.max(...els.map((e) => e.y + e.height));
-      const { width, height } = api.getAppState();
+      const { width, height } = board.getAppState();
       const covered = coveredWidth();
       const free = Math.max(200, width - covered);
       const zoom = Math.min(1, (free * 0.92) / Math.max(1, maxX - minX), (height * 0.92) / Math.max(1, maxY - minY));
       // A scene x shows at (x + scrollX) * zoom: centre the content in the free area.
       const scrollX = (covered + (free - (maxX - minX) * zoom) / 2) / zoom - minX;
       const scrollY = ((height - (maxY - minY) * zoom) / 2) / zoom - minY;
-      api.updateScene({ appState: { scrollX, scrollY, zoom: { value: zoom as never } } as never });
-    }, 200);
+      board.updateScene({ appState: { scrollX, scrollY, zoom: { value: zoom as never } } as never });
+      markView({ scrollX, scrollY, zoom: { value: zoom } });
+    }
+  };
+  /** New cards entirely off screen: scroll (never zoom) just enough to show the newest column, unless the user has moved the view since. */
+  const revealNew = (ids: string[]) => {
+    const board = apiRef.current;
+    const fresh = ids.map((id) => items.current.get(id)).filter((i): i is BoardItem => !!i && !i.hidden && passes(i, filterRef.current));
+    if (!board || !fresh.length) return;
+    const view = board.getAppState();
+    const mine = [view.scrollX, view.scrollY, view.zoom.value].join(",");
+    if (viewMark.current !== null && viewMark.current !== mine) { markView(view); return; } // the user panned or zoomed: leave it
+    const z = view.zoom.value, covered = coveredWidth();
+    const left = covered / z - view.scrollX, right = view.width / z - view.scrollX;
+    const top = -view.scrollY, bottom = view.height / z - view.scrollY;
+    const outside = fresh.every((i) => i.x + i.width <= left || i.x >= right || i.y + i.height <= top || i.y >= bottom);
+    if (!outside) { markView(view); return; }
+    const newest = Math.max(...fresh.map((i) => i.x));
+    const column = fresh.filter((i) => i.x === newest);
+    const colLeft = newest, colRight = Math.max(...column.map((i) => i.x + i.width));
+    const colTop = Math.min(...column.map((i) => i.y));
+    const margin = 24 / z;
+    let scrollX = view.scrollX, scrollY = view.scrollY;
+    if (colRight > right - margin || colLeft < left) {
+      scrollX = view.width / z - margin - colRight;
+      if (colLeft + scrollX < covered / z + margin) scrollX = covered / z + margin - colLeft; // never under the panels
+    }
+    if (colTop < top || colTop > bottom - margin) scrollY = margin - colTop;
+    board.updateScene({ appState: { scrollX, scrollY } as never });
+    markView({ scrollX, scrollY, zoom: { value: z } });
+  };
+  placeRef.current = { fit: fitView, reveal: revealNew };
+  useEffect(() => {
+    if (!api || data.viewport || (!data.items.length && !data.scene.length)) return;
+    const t = setTimeout(fitView, 200);
     return () => clearTimeout(t);
-  }, [api, data]);
+  }, [api, data]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Esc closes the enlarged view; capture phase so Excalidraw does not also act on it.
   useEffect(() => {

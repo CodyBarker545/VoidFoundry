@@ -42,6 +42,15 @@ function inputText(data: Record<string, unknown>) {
   return typeof input === "string" ? input : JSON.stringify(input, null, 2);
 }
 
+const USAGE_FIELD = /token|used|window|usage|context|size/i;
+/** "name: n" details when a generic provider event is a usage report (numbers under a usage-like name), else undefined. */
+function usageDetails(data: Record<string, unknown>): string[] | undefined {
+  const source = object(data.usage ?? data.context_usage ?? data.context);
+  const fields = Object.keys(source).length ? source : data;
+  const found = Object.entries(fields).filter(([field, value]) => typeof value === "number" && (fields !== data || USAGE_FIELD.test(field)));
+  return found.length ? found.map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`) : undefined;
+}
+
 export function timeline(events: Entry[]): Turn[] {
   let turn: Turn = { key: 0, items: [] };
   const turns = [turn];
@@ -147,7 +156,12 @@ export function timeline(events: Entry[]): Turn[] {
       if (typeof data.turn === "number") for (const earlier of turns) if (earlier.number !== undefined) earlier.undone = earlier.number > (data.turn as number);
       const target = typeof data.checkpoint === "number" && saved.get(data.checkpoint)?.kind === "checkpoint" ? (saved.get(data.checkpoint) as { reason: string }).reason : "";
       turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, target)} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
-    } else if (kind === "provider.other" || kind === "session.cli") {
+    } else if (kind === "provider.other" && usageDetails(data)) {
+      // Context-usage reports the provider sent as a generic event: the same compact line as context.usage.
+      turn.items.push({ kind: "notice", key, text: ["Context usage", ...usageDetails(data)!].join(" · ") });
+    } else if (kind === "provider.other") {
+      gather("other", key, kind, data);
+    } else if (kind === "session.cli") {
       gather("collapsed", key, kind, data);
     } else if (kind === "session.warning") {
       turn.items.push({ kind: "notice", key, text: text(data.text) || "Session warning", tone: "warning" });
