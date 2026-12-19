@@ -51,7 +51,7 @@ async function command(text: string) {
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   const composer = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(composer, { target: { value: text } });
-  fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
+  fireEvent.keyDown(composer, { key: "Enter" });
 }
 const posts = (calls: Call[]) => calls.filter(c => c.path === path + "/review" && c.method === "POST");
 const running = { state: "running", reason: null, findings: [], provider: "codex", revision: REV };
@@ -79,7 +79,7 @@ test.each(["claude", "codex"])("/review %s sends that provider", async provider 
 test("a bad argument shows the help text and posts nothing", async () => {
   const calls = fake();
   await command("/review gemini");
-  expect((await screen.findByText(/Ctrl\+Enter sends/)).textContent).toContain("/review [claude|codex]");
+  expect((await screen.findByText(/Enter sends, Shift\+Enter adds a new line/)).textContent).toContain("/review [claude|codex]");
   expect(posts(calls)).toHaveLength(0);
 });
 

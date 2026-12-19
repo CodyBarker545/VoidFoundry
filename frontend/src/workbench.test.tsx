@@ -15,7 +15,7 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
   const row = { id: "session", state: fixtures.failedKeep ? "failed" : fixtures.ended || fixtures.outcome ? "ended" : "active", outcome: fixtures.failedKeep ? "keep_failed" : fixtures.outcome ?? null, error: fixtures.failedKeep ? "keep_failed: git output limit" : null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
@@ -41,9 +41,14 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
     if (target === path + "/merge" && fixtures.merge) return fixtures.merge();
     if (target === path + "/review") return result({ approval: fixtures.approval ?? null, ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true, escalation: fixtures.escalation ?? null });
     if (target === path + "/diff") return result({ diff: fixtures.patch ?? "+synthetic committed diff" });
+    if (target === path + "/messages" && fixtures.refuseSend) {
+      return { ok: false, status: 409, json: async () => ({ detail: { code: "secret", detail: "The message contains a credential." } }) };
+    }
     if (target === path + "/messages") {
       row.turns = 1;
+      const recorded = events.length;
       events.push(
+        { sequence: 1, kind: "message.sent", data: { text: (data as { text: string }).text } },
         { sequence: 1, kind: "turn.started", data: {} },
         { sequence: 2, kind: "message.delta", data: { text: "Synthetic " } },
         { sequence: 3, kind: "message.completed", data: { text: "Synthetic answer" } },
@@ -55,6 +60,7 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
         { sequence: 9, kind: "plan.updated", data: { items: [{ step: "Verify fixture", status: "completed" }] } },
         { sequence: 10, kind: "turn.completed", data: {} },
       );
+      events.slice(recorded).forEach((e, index) => { e.sequence = recorded + index + 1; });
       return result({ outcome: "completed" });
     }
     if (target.includes("/approvals/")) {
@@ -78,8 +84,13 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   fireEvent.click(screen.getByRole("button", { name: "Start session" }));
   const composer = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(composer, { target: { value: "Synthetic prompt" } });
-  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  fireEvent.keyDown(composer, { key: "Enter", shiftKey: true });
+  fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
+  expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(0);
+  fireEvent.keyDown(composer, { key: "Enter" });
   await screen.findByText("Synthetic answer");
+  // The sent message comes from the recorded event only: once, though the send reply also arrived.
+  expect(screen.getAllByText("Synthetic prompt")).toHaveLength(1);
   expect(calls.some(call => call.path === base && call.method === "POST" &&
     JSON.stringify(call.data) === JSON.stringify({ provider: "mock", model: "fixture", mode: "ask", effort: "high" }))).toBe(true);
   expect(calls.some(call => call.path === path + "/messages" && JSON.stringify(call.data) ===
@@ -96,10 +107,10 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect((composer as HTMLTextAreaElement).value).toBe("Read @src/test.py ");
   for (const command of ["/diff", "/cost", "/help", "/clear"]) {
     fireEvent.change(composer, { target: { value: command } });
-    fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(composer, { key: "Enter" });
     if (command === "/diff") await screen.findByText("+synthetic committed diff");
     if (command === "/cost") expect(screen.getByText("CLI cost (USD) Unavailable")).toBeTruthy();
-    if (command === "/help") expect(screen.getByText(/Ctrl\+Enter sends/)).toBeTruthy();
+    if (command === "/help") expect(screen.getByText(/Enter sends, Shift\+Enter adds a new line/)).toBeTruthy();
   }
   expect(screen.queryByText("Synthetic answer")).toBeNull();
   expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(1);
@@ -109,10 +120,14 @@ test("reattaches after refresh and submits approval scopes and both interrupt co
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   const events: EventData[] = [{ sequence: 1, kind: "turn.started", data: {} },
     ...["first", "second", "third"].map((request_id, index) => ({ sequence: index + 2, kind: "approval.requested",
-      data: { request_id, kind: "command", details: { command: request_id } } }))];
+      data: { request_id, kind: "command", details: { command: request_id } } })),
+    { sequence: 5, kind: "approval.requested", data: { request_id: "fourth", kind: "other", details: { tool: "WebSearch", message: "Tool WebSearch is not supported for approval" } } }];
   const calls = fake(events, true);
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   const cards = await screen.findAllByRole("region", { name: "Approval request" });
+  await waitFor(() => expect(screen.getAllByRole("region", { name: "Approval request" })).toHaveLength(4));
+  expect(within(cards[3]).getByText("Approval · other")).toBeTruthy();
+  expect(within(cards[3]).getByText(/"tool": "WebSearch"/)).toBeTruthy();
   cards[0].focus();
   fireEvent.keyDown(cards[0], { key: "a" });
   fireEvent.click(within(cards[1]).getByRole("button", { name: "Allow for session" }));
@@ -174,15 +189,16 @@ test("existing plan-card timeline reads task-session events without mutation con
 
 test("shows session markers and filters sessions", async () => {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
-  const kinds = ["session.started", "session.resumed", "session.ended", "context.usage", "attachment.added", "checkpoint.created", "provider.other", "session.cli", "unknown.future"];
+  const kinds = ["session.started", "session.resumed", "session.ended", "context.usage", "attachment.added", "checkpoint.created", "provider.other", "provider.other", "unknown.future"];
   fake(kinds.map((kind, index) => ({ sequence: index + 1, kind, data: kind === "context.usage" ? { compacted: true, tokens: 42 } : kind === "attachment.added" ? { name: "fixture.png" } : kind === "checkpoint.created" ? { id: "cp1" } : kind === "provider.other" ? { text: "provider payload" } : {} })));
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context compacted · tokens: 42");
-  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "provider.other", "session.cli"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
+  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "2 provider events"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
   expect(screen.queryByText("unknown.future")).toBeNull();
-  fireEvent.click(screen.getByText("provider.other"));
-  expect(screen.getByText(/provider payload/)).toBeTruthy();
-  expect(screen.getByText("provider.other").parentElement?.hasAttribute("open")).toBe(true);
+  expect(screen.queryByText("provider.other", { exact: true })).toBeNull();
+  fireEvent.click(screen.getByText("2 provider events"));
+  expect(screen.getAllByText(/provider payload/)).toHaveLength(2);
+  expect(screen.getByText("2 provider events").parentElement?.hasAttribute("open")).toBe(true);
   fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "another" } });
   expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
   expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
@@ -240,10 +256,12 @@ test("session filters work independently and together", async () => {
 
 test("timeline handles uncompacted usage and collapses CLI events", async () => {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
-  fake([{ sequence: 1, kind: "context.usage", data: {} }, { sequence: 2, kind: "session.cli", data: {} }, { sequence: 3, kind: "unknown.future", data: {} }]);
+  fake([{ sequence: 1, kind: "context.usage", data: {} }, { sequence: 2, kind: "session.cli", data: {} }, { sequence: 3, kind: "session.started", data: {} },
+    { sequence: 4, kind: "provider.other", data: {} }, { sequence: 5, kind: "provider.other", data: {} }, { sequence: 6, kind: "unknown.future", data: {} }]);
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context usage");
   expect(screen.getByText("session.cli").parentElement?.hasAttribute("open")).toBe(false);
+  expect(screen.getByText("2 provider events").parentElement?.hasAttribute("open")).toBe(false);
 });
 
 test("help lists the supported commands only", async () => {
@@ -252,8 +270,8 @@ test("help lists the supported commands only", async () => {
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   const composer = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(composer, { target: { value: "/help" } });
-  fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
-  const help = screen.getByText(/Ctrl\+Enter sends/).textContent ?? "";
+  fireEvent.keyDown(composer, { key: "Enter" });
+  const help = screen.getByText(/Enter sends, Shift\+Enter adds a new line/).textContent ?? "";
   expect(help.match(/\/[a-z]+/g)).toEqual(["/help", "/diff", "/review", "/cost", "/clear"]);
 });
 
@@ -438,7 +456,6 @@ test.each([["discarded"], ["keep_failed"]])("a %s session does not mount the ass
 });
 
 test("a keep_failed poll during an in-flight Keep shows Checking, then reason not recorded once settled", async () => {
-  vi.spyOn(window, "confirm").mockReturnValue(true);
   let release: () => void = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
   fake([], false, { end: async row => {
@@ -449,6 +466,7 @@ test("a keep_failed poll during an in-flight Keep shows Checking, then reason no
   } });
   renderWithQuery();
   fireEvent.click(await screen.findByRole("button", { name: "Keep branch" }));
+  fireEvent.click(within(screen.getByRole("group", { name: "Confirm end session" })).getByRole("button", { name: "Confirm" }));
   await screen.findByText("Checking the branch…", {}, { timeout: 4000 });
   expect(screen.queryByRole("alert")).toBeNull();
   release();
@@ -456,4 +474,24 @@ test("a keep_failed poll during an in-flight Keep shows Checking, then reason no
   expect(alert.textContent).toContain("reason not recorded");
   expect(alert.textContent).not.toContain("()");
   expect(screen.queryByText("Checking the branch…")).toBeNull();
+});
+
+test("a refused send shows no sent message and keeps the composer text, and a reload shows a sent message once", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const calls = fake([], false, { refuseSend: true });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const composer = await screen.findByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  fireEvent.change(composer, { target: { value: "Synthetic refused" } });
+  fireEvent.keyDown(composer, { key: "Enter" });
+  expect((await screen.findByRole("alert")).textContent).toContain("The message contains a credential.");
+  await waitFor(() => expect(composer.value).toBe("Synthetic refused"));
+  expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(1);
+  expect(screen.queryByText("Synthetic refused", { selector: "p" })).toBeNull();
+  cleanup();
+  // Reload: the recorded event is re-fetched, duplicates by sequence are ignored, and it shows once.
+  const sent = { sequence: 1, kind: "message.sent", data: { text: "Synthetic recorded" } };
+  fake([sent, sent, { sequence: 2, kind: "turn.started", data: {} }, { sequence: 3, kind: "message.completed", data: { text: "Reply" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Reply");
+  expect(screen.getAllByText("Synthetic recorded")).toHaveLength(1);
 });

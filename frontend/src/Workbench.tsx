@@ -27,7 +27,8 @@ type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "file"; key: number; path: string; change: string; diff: string } |
   { kind: "plan"; key: number; data: Record<string, unknown> } |
   { kind: "notice"; key: number; text: string } |
-  { kind: "collapsed"; key: number; label: string; data: Record<string, unknown> };
+  { kind: "sent"; key: number; text: string } |
+  { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] };
 type Turn = { key: number; number?: number; items: Item[]; outcome?: string };
 
 function DiffApproval({ url, refreshVersion, refreshSession, assets }: { url: string; refreshVersion: number; refreshSession: () => void; assets?: { projectId: string; changeId: string } }) {
@@ -112,9 +113,18 @@ function timeline(events: Entry[]): Turn[] {
   const approvals = new Map<string, ApprovalItem>();
   let draft: TextItem | undefined;
   let thoughts: TextItem | undefined;
+  // The operator's message is recorded before the turn starts, so it opens the next turn.
+  let sent: Item | undefined;
+  const seen = new Set<number>();
   for (const { sequence: key, kind, data } of events) {
-    if (kind === "turn.started") {
-      turn = { key, number: turns.length, items: [] };
+    if (kind === "message.sent") {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (sent) turns.push(turn = { key: sent.key, items: [sent] });
+      sent = { kind: "sent", key, text: text(data.text) };
+    } else if (kind === "turn.started") {
+      turn = { key, number: turns.length, items: sent ? [sent] : [] };
+      sent = undefined;
       turns.push(turn);
       draft = thoughts = undefined;
       tools.clear();
@@ -175,11 +185,14 @@ function timeline(events: Entry[]): Turn[] {
         .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
       turn.items.push({ kind: "notice", key, text: [labels[kind], ...details].join(" · ") });
     } else if (kind === "provider.other" || kind === "session.cli") {
-      turn.items.push({ kind: "collapsed", key, label: kind, data });
+      const last = turn.items.at(-1);
+      if (last?.kind === "collapsed") last.entries.push({ label: kind, data });
+      else turn.items.push({ kind: "collapsed", key, entries: [{ label: kind, data }] });
     } else if (kind === "session.warning" && text(data.text)) {
       turn.items.push({ kind: "notice", key, text: text(data.text) });
     }
   }
+  if (sent) turns.push({ key: sent.key, items: [sent] });
   return turns.filter(group => group.items.length || group.number !== undefined);
 }
 
@@ -230,7 +243,11 @@ function TimelineItem({ item, canApprove, approve, busy }: { item: Item; canAppr
   switch (item.kind) {
     case "message":
     case "notice": return <p className="wb-text">{item.text}</p>;
-    case "collapsed": return <details className="wb-card"><summary>{item.label}</summary><pre>{JSON.stringify(item.data, null, 2)}</pre></details>;
+    case "sent": return <p className="wb-text wb-sent">{item.text}</p>;
+    case "collapsed": return <details className="wb-card">
+      <summary>{item.entries.length === 1 ? item.entries[0].label : item.entries.length + " provider events"}</summary>
+      {item.entries.map((entry, index) => <pre key={index}>{JSON.stringify(entry.data, null, 2)}</pre>)}
+    </details>;
     case "reasoning": return <details className="wb-card"><summary>Reasoning</summary><p className="wb-text">{item.text}</p></details>;
     case "tool": return <details className="wb-card"><summary>
       {item.label} {item.summary} · {item.status}{item.exit !== undefined && " · Exit " + item.exit}
@@ -290,6 +307,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   const [suggestions, setSuggestions] = useState<{ path: string; folder: boolean }[]>([]);
   const mention = /(?:^|\s)@([^\s@"]*)$/.exec(message);
   const query = mention?.[1];
+  const [confirming, setConfirming] = useState<Record<string, "keep" | "discard" | undefined>>({});
   const [pending, setPending] = useState<Set<string>>(new Set());
   const actions = useRef(new Set<string>());
   const bottom = useRef<HTMLDivElement>(null);
@@ -484,10 +502,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   }
 
   function end(outcome: "keep" | "discard") {
-    const question = outcome === "keep"
-      ? "End this session and keep its branch for review? Empty branches are discarded."
-      : "Discard this session’s workspace and branch?";
-    if (!window.confirm(question)) return;
+    setConfirming(previous => ({ ...previous, [id]: undefined }));
     void act("end:" + id, async () => {
       const detail = await request<AgentSession>(url + "/end", { data: { outcome } });
       if (current.current === id) setSession(previous => ({ ...detail, turn_telemetry: previous?.turn_telemetry ?? {} }));
@@ -560,11 +575,18 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
                 void act("interrupt:" + id, async () => { await request(url + "/interrupt", { data: {} }); })}>
                 Interrupt
               </button>
-              <button disabled={!selected.branch || working || ending} onClick={() => end("keep")}>Keep branch</button>
+              <button disabled={!selected.branch || working || ending} onClick={() => setConfirming(previous => ({ ...previous, [id]: "keep" }))}>Keep branch</button>
             </>}
             {(selected.state === "active" || selected.branch) &&
-              <button disabled={working || ending} onClick={() => end("discard")}>Discard</button>}
+              <button disabled={working || ending} onClick={() => setConfirming(previous => ({ ...previous, [id]: "discard" }))}>Discard</button>}
           </div>
+          {confirming[id] && <div className="wb-actions" role="group" aria-label="Confirm end session">
+            <p>{confirming[id] === "keep"
+              ? "End this session and keep its branch for review? Empty branches are discarded."
+              : "Discard this session’s workspace and branch?"}</p>
+            <button disabled={working || ending} onClick={() => end(confirming[id]!)}>Confirm</button>
+            <button onClick={() => setConfirming(previous => ({ ...previous, [id]: undefined }))}>Cancel</button>
+          </div>}
           <button onClick={openDiff} disabled={!selected.branch}>Session diff</button>
           <button onClick={() => startReview("")} disabled={!selected.branch || selected.state !== "ended" || (selected.outcome !== "proposed" && selected.outcome !== "blocked")}>Review branch</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
@@ -579,7 +601,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           {panel[id] === "cost" && <section className="wb-card">
             CLI cost (USD) {selected.telemetry.cli_cost_usd ?? "Unavailable"}
           </section>}
-          {panel[id] === "help" && <p>/help · /diff · /review [claude|codex] · /cost · /clear. Ctrl+Enter sends, Esc interrupts, A or D acts on a focused approval.</p>}
+          {panel[id] === "help" && <p>/help · /diff · /review [claude|codex] · /cost · /clear. Enter sends, Shift+Enter adds a new line, Esc interrupts, A or D acts on a focused approval.</p>}
         </div>
         <div className="wb-log" aria-label="Session timeline" aria-live="polite">
           {turns.map(turn => <section className="wb-turn" key={turn.key}>
@@ -594,7 +616,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
         {selected.state === "active" && <form className="wb-composer" onSubmit={send}>
           <label>Message<textarea disabled={working || ending} rows={3} maxLength={90_000}
             value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => {
-              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); e.currentTarget.form?.requestSubmit(); }
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
             }} /></label>
           {query !== undefined && suggestions.length > 0 && <ul aria-label="Workspace suggestions">
             {suggestions.map(item => <li key={item.path}><button type="button" onClick={() => {
