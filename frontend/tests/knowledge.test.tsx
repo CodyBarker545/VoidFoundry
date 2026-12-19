@@ -64,6 +64,7 @@ const proj = { id: "a", name: "Demo", path: "sample", default: true, execution_e
 function mockApp(projects: object[]) {
   vi.stubGlobal("fetch", vi.fn(async (url: string) =>
     url.endsWith("health") ? ok({ status: "online" }) : url.endsWith("providers") ? ok([])
+      : url.endsWith("/sessions") ? ok({ sessions: [], providers: [], enabled: false })
       : ok({ agents: [], chat_available: true, projects })));
 }
 

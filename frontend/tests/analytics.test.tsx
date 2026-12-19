@@ -117,7 +117,7 @@ const proj = { id: "a", name: "Demo", path: "sample", default: true, execution_e
 
 test("enables the Analytics nav item only with an active project and opens the page", async () => {
   mockReads(url => url.endsWith("health") ? ok({ status: "online" }) : url.endsWith("providers") ? ok([])
-    : url.endsWith("workspace") ? ok(workspace([proj])) : ok({ sessions }));
+    : url.endsWith("workspace") ? ok(workspace([proj])) : ok({ sessions, providers: [], enabled: false }));
   mount(<App />);
   const nav = await screen.findByRole("button", { name: "Analytics" });
   await waitFor(() => expect((nav as HTMLButtonElement).disabled).toBe(false));
