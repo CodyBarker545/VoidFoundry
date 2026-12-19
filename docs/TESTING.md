@@ -31,6 +31,19 @@ This section is the one home for how tests are designed. It applies to Claude an
 8. **Shared fixtures live in `backend/tests/conftest.py`.** Extend them rather than copying a rig or importing a fixture from another test module. Changing a shared fixture is test-engineer work (docs/ORCHESTRATOR.md).
 9. **Assert codes and states, not copy,** unless the wording is the requirement. Name the behaviour a test protects in its name or docstring.
 
+### Unit or integration?
+
+Added 2026-12-19 at the human's request. The test asks one of two questions: "does this logic decide correctly?" (unit test) or "do these real pieces work together?" (integration test). Decide in this order:
+
+1. **Can plain inputs and outputs show the behaviour?** Write a unit test: no Git, no subprocess, no real checker; a database fixture only if the rule reads rows. Examples: upload limits and image headers, the push regex and other command classifiers, state transitions, approval and budget rules, redaction, analytics totals, badge mapping.
+2. **Does the bug only appear with real Git, the file system, the migrated database or a child process?** Write an integration test (rule 3 above lists where).
+3. **Does an integration test already build this flow?** Test the new case on the deciding function as a unit test. Don't add another integration test for one more branch of the same flow.
+4. **Is it a security or data-loss boundary** (push guard, path containment, reserved locations, protected paths, execution switches, revert)? Keep at least one real integration test for it, even when unit tests cover the logic; a fake can hide the exact failure that matters.
+
+**Frontend:** component tests with a fake server are the unit level and the default. The proxy, real backend and browser checks are integration-level and happen in the orchestrator's screenshots or an approved demo, not in the Vitest suite.
+
+**Balance:** aim for most tests (about 70–80%) to be unit tests, with about one end-to-end flow per feature. A brief that adds integration tests says why each one needs the real piece. A reviewer flags an integration test that only checks a decision.
+
 ### Which fixture to use
 
 Pick the first row that can express the test. Costs are the audit's means (2026-12-18, before prepared validation made the review-flow rows faster). They show what each fixture builds; they are not limits.
