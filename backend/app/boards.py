@@ -82,9 +82,26 @@ def item_view(row):
                 hidden=row.hidden, created_at=row.created_at, updated_at=row.updated_at)
 
 
+def reject_non_finite(value):
+    raise ValueError(value)
+
+
+async def finite_json(request: Request):
+    """422 for NaN or Infinity anywhere in a JSON body. Checked before validation: pydantic would
+    echo the value in its error, and a non-finite number cannot be serialized into that response."""
+    body = await request.body()
+    if body:
+        try:
+            json.loads(body, parse_constant=reject_non_finite)
+        except ValueError as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                return  # malformed JSON: left to the normal 422
+            raise HTTPException(422, "numbers must be finite") from None
+
+
 def router(engine):
     api = APIRouter(prefix="/api/projects/{project_id}/sessions/{session_id}/board",
-                    dependencies=[Depends(guard)])
+                    dependencies=[Depends(guard), Depends(finite_json)])
 
     def check(request: Request, s: Session, project_id: str, session_id: str):
         if project_id not in request.app.state.active:
@@ -105,7 +122,11 @@ def router(engine):
 
     @api.put("/scene")
     def save_scene(request: Request, project_id: str, session_id: str, data: SceneSave):
-        size = len(json.dumps(data.scene, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        try:  # NaN and Infinity are not JSON: stored, they would make every later GET fail
+            size = len(json.dumps(data.scene, separators=(",", ":"), ensure_ascii=False,
+                                  allow_nan=False).encode("utf-8"))
+        except ValueError:
+            raise HTTPException(422, "scene numbers must be finite") from None
         if size > MAX_SCENE_BYTES:
             raise HTTPException(413, dict(code="too_large", limit=MAX_SCENE_BYTES))
         viewport = data.viewport.model_dump() if data.viewport else None

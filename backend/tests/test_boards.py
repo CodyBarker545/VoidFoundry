@@ -81,6 +81,13 @@ def test_board_api(rig):
                 {"scene": [], "revision": 2, "viewport": {"x": 1, "y": 1, "zoom": 0}}, {"revision": 2}):
         assert c.put(url(rig, tail="/scene"), json=bad).status_code == 422, bad
     assert c.get(url(rig)).json()["revision"] == 2
+    json_type = {"content-type": "application/json"}
+    for raw in (b'{"scene":[{"a":NaN}],"revision":2}', b'{"scene":[{"a":[1,Infinity]}],"revision":2}',
+                b'{"scene":[],"revision":2,"viewport":{"x":NaN,"y":1,"zoom":1}}',
+                b'{"scene":[{"a":-Infinity}],"revision":2}', b'{"scene":[],"revision":2,"viewport":{"x":1,"y":Infinity,"zoom":1}}'):
+        assert c.put(url(rig, tail="/scene"), content=raw, headers=json_type).status_code == 422, raw
+    after = c.get(url(rig))
+    assert after.status_code == 200 and after.json()["scene"] == [] and after.json()["revision"] == 2
 
     # items: every inline kind
     made = {}
@@ -198,3 +205,16 @@ def test_concurrent_saves_one_wins(rig):
         [t.join() for t in threads]
         assert sorted(winners) == [200, 409]
         assert c.get(url(rig, "scene")).json()["revision"] == base + 1
+
+
+def test_non_finite_numbers_refused_everywhere(rig):
+    """NaN and Infinity in an item or patch body are a 422, not a 500."""
+    c = rig["client"]
+    json_type = {"content-type": "application/json"}
+    made = c.post(url(rig, "ended", "/items"), json=note()).json()
+    for raw in (b'{"kind":"note","title":"t","content":{"text":"x"},"x":NaN,"y":0,"width":50,"height":50}',
+                b'{"kind":"note","title":"t","content":{"text":"x"},"x":0,"y":0,"width":Infinity,"height":50}'):
+        assert c.post(url(rig, "ended", "/items"), content=raw, headers=json_type).status_code == 422
+    assert c.patch(url(rig, "ended", f"/items/{made['id']}"), content=b'{"x":NaN}', headers=json_type).status_code == 422
+    assert c.patch(url(rig, "ended", f"/items/{made['id']}"), content=b'{"x":', headers=json_type).status_code == 422
+    assert c.get(url(rig, "ended")).status_code == 200
