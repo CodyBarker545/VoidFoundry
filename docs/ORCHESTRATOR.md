@@ -4,6 +4,7 @@ How the orchestrator runs VoidFoundry development with builders working in paral
 - Set by the human on 2026-12-16.
 - Revised on 2026-12-18 (coverage plans, one home per rule).
 - Revised on 2026-12-19: one orchestrator and four roles, the brief, parallel builders, dispatch.
+- Revised on 2026-12-19: light merge checks, one full gate before each push.
 
 Don't redesign it or widen a sprint without the human.
 
@@ -23,7 +24,7 @@ Either Claude Code or Codex can be the orchestrator. Both read AGENTS.md, which 
 
 | Role | Owns | Role file | Default provider and model |
 |---|---|---|---|
-| Orchestrator | Turns milestone rows into tickets. Writes briefs. Chooses and dispatches roles. Verifies each result and runs the combined gate. Reports, and asks the human before any merge or push. Writes no feature code. | this file | the main session |
+| Orchestrator | Turns milestone rows into tickets. Writes briefs. Chooses and dispatches roles. Verifies each result, runs the merge checks, and runs the full gate before each push. Reports, and asks the human before any merge or push. Writes no feature code. | this file | the main session |
 | Backend builder | API routes, persistence and migrations, adapters and runtime, and the backend tests for its ticket. | `.claude/agents/backend-builder.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` (effort medium) |
 | Frontend builder | The workbench and other UI, and their frontend tests, built against the brief's API contract. | `.claude/agents/frontend-builder.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` (effort medium) |
 | Test engineer | Shared fixtures, the test runner, test-suite refactors, reliability investigations. | `.claude/agents/test-engineer.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`) |
@@ -100,7 +101,7 @@ Two is the starting point, not a ceiling. A free slot alone is no reason to add 
   - for Codex, the model and effort, for example `gpt-6.2-sol`, effort medium, via `codex exec -m gpt-6.2-sol -s workspace-write -c model_reasoning_effort=medium`;
   - where both providers are possible (backend and frontend builders), say which one was chosen;
 - **its dependencies;**
-- **who verifies the combined result.** Usually the orchestrator: it combines the branches, reruns each focused check, then runs the combined gate.
+- **who verifies the combined result.** Usually the orchestrator: it combines the branches, reruns each focused check, then runs the merge checks (Verification and merging).
 
 **Don't silently substitute a provider or model.** If the chosen one isn't available (a limit, a budget, an outage), stop that dispatch and say so.
 
@@ -167,13 +168,21 @@ The reviewer inspects that revision and the builder's evidence, and reports find
 
 1. Builders iterate on focused checks next to what they changed, and run the brief's focused check once at the end. No full suite in a ticket.
 2. The orchestrator checks the diff (only allowed files touched) and reruns the focused check on the exact revision.
-3. A ticket's focused check is usually its nearby test files, plus the fast tier `python -m pytest -m "not slow" backend/tests -q -n 4` when shared code changed (tiers are in [TESTING.md](TESTING.md)).
-4. **One combined gate per candidate.**
-   - When tickets form a candidate, merge their branches into one combined candidate.
-   - Run the full gate once with `scripts/check.ps1 -Path <worktree>`: backend suite, Alembic single head, frontend tests and build. It prints the tree fingerprint and writes one summary file next to the run records.
-   - A green gate counts only for the exact commit to be merged. Any later change invalidates it.
-5. **Report:** the candidate commit, the diff summary, the exact checks and outcomes, the coverage each builder reused and added, and anything unverified.
-6. **Merge into `main` and push only with the human's explicit yes,** each time. Then fast-forward `c-tools` to `main`.
+3. A ticket's focused check is its own tests and the test files next to the code it changed (tiers are in [TESTING.md](TESTING.md)).
+4. **Merge checks** (set by the human on 2026-12-19: check each merge lightly, run the full suite before each push). Before asking to merge a ticket or a combined candidate into local `main`, the orchestrator runs on the exact commit to be merged:
+   - each ticket's focused check;
+   - the fast backend tier `python -m pytest -m "not slow" backend/tests -q -n 4` when the change touches shared backend code (execution, sessions, workbench, validation, review, local worker, database);
+   - the whole frontend suite and the build (`npm test --prefix frontend`, `npm run build --prefix frontend`) when the frontend changed;
+   - `alembic heads` (exactly one head) when a migration changed.
+
+   Local `main` may then hold merges that have not had the full suite. New ticket branches cut from it say so in their brief.
+5. **Push gate: one full gate before each push.**
+   - Run `scripts/check.ps1 -Path <tree> -Trace` on the exact commit to be pushed: backend suite, Alembic single head, frontend tests and build. It prints the tree fingerprint and writes one summary file next to the run records.
+   - A green gate counts only for the exact commit pushed. Any later change invalidates it.
+   - A red push gate blocks the push. Find the merge that broke it by testing the merges since the last push one at a time, not by guessing; the fix goes back to that ticket's builder.
+   - Keep the number of merges between pushes moderate, so this stays cheap.
+6. **Report:** the commit, the diff summary, the exact checks and outcomes, the coverage each builder reused and added, and anything unverified (including "full suite not yet run" for merges since the last push).
+7. **Merge into `main` and push only with the human's explicit yes,** each time. Then fast-forward `c-tools` to `main`.
 
 ## Checkpoint reports
 
