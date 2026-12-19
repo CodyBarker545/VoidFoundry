@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "../src/App";
-import { boardLayout, GAPS, LIST, MIN_BOARD, MIN_MIDDLE, SPLIT } from "../src/shell/layout";
+import { boardLayout, GAPS, LIST, NARROW_LIST, MIN_BOARD, MIN_MIDDLE, RAIL, SPLIT } from "../src/shell/layout";
 
 // One fake server for the whole file: loaded once, every test runs against it, then it is closed.
 const base = "/api/projects/p/sessions";
@@ -123,6 +123,14 @@ test("board width: the chat keeps its minimum, is never narrower than the board,
     expect(space - width).toBeGreaterThanOrEqual(width);
     expect(width).toBeLessThanOrEqual(Math.round(space * 0.4));
   }
+  // Narrow shells (a 1024 px window): the list narrows, the board is a collapsed strip that still fits.
+  for (const total of [720, 784]) {
+    const fit = boardLayout(total);
+    expect(fit.collapsed).toBe(true);
+    expect(fit.list).toBe(NARROW_LIST);
+    expect(fit.list + 2 * (GAPS / 3) + RAIL).toBeLessThan(total);
+  }
+  expect(boardLayout(1800).list).toBe(LIST);
   // Dragging clamps: the board keeps its minimum and the chat keeps its.
   expect(boardLayout(1800, 10).width).toBe(MIN_BOARD);
   expect(boardLayout(1800, 5000).width).toBe(1800 - side - MIN_MIDDLE);

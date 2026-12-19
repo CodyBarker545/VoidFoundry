@@ -72,7 +72,7 @@ export function SessionScreen({ projectId }: { projectId: string }) {
     void client.invalidateQueries({ queryKey: key });
   }
   return <div ref={grid} className={"sh-screen" + (collapsed ? " board-collapsed" : "") + (drawer ? " drawer-open" : "")}
-    style={{ "--board-width": collapsed ? RAIL + "px" : width === undefined ? "40%" : width + "px" } as React.CSSProperties}>
+    style={{ "--list-width": (fit?.list ?? 260) + "px", "--board-width": collapsed ? RAIL + "px" : width === undefined ? "40%" : width + "px" } as React.CSSProperties}>
     <aside className="sh-list" aria-label="Sessions">
       <SessionList rows={sessions.data} selected={sessionId} loading={sessions.isPending} error={sessions.isError}
         onSelect={choose} onNew={() => choose(null)} />
