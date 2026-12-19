@@ -105,7 +105,11 @@ def router(engine):
 
     @api.put("/scene")
     def save_scene(request: Request, project_id: str, session_id: str, data: SceneSave):
-        size = len(json.dumps(data.scene, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        try:  # NaN and Infinity are not JSON: stored, they would make every later GET fail
+            size = len(json.dumps(data.scene, separators=(",", ":"), ensure_ascii=False,
+                                  allow_nan=False).encode("utf-8"))
+        except ValueError:
+            raise HTTPException(422, "scene numbers must be finite") from None
         if size > MAX_SCENE_BYTES:
             raise HTTPException(413, dict(code="too_large", limit=MAX_SCENE_BYTES))
         viewport = data.viewport.model_dump() if data.viewport else None

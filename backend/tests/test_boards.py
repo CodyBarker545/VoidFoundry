@@ -81,6 +81,13 @@ def test_board_api(rig):
                 {"scene": [], "revision": 2, "viewport": {"x": 1, "y": 1, "zoom": 0}}, {"revision": 2}):
         assert c.put(url(rig, tail="/scene"), json=bad).status_code == 422, bad
     assert c.get(url(rig)).json()["revision"] == 2
+    json_type = {"content-type": "application/json"}
+    for raw in (b'{"scene":[{"a":NaN}],"revision":2}', b'{"scene":[{"a":[1,Infinity]}],"revision":2}',
+                b'{"scene":[],"revision":2,"viewport":{"x":NaN,"y":1,"zoom":1}}',
+                b'{"scene":[{"a":-Infinity}],"revision":2}'):
+        assert c.put(url(rig, tail="/scene"), content=raw, headers=json_type).status_code == 422, raw
+    after = c.get(url(rig))
+    assert after.status_code == 200 and after.json()["scene"] == [] and after.json()["revision"] == 2
 
     # items: every inline kind
     made = {}
