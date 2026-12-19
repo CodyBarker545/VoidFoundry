@@ -1,8 +1,7 @@
-import { afterAll, beforeAll, expect, test, vi } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "../src/App";
-import { boardLayout, GAPS, LIST, NARROW_LIST, MIN_BOARD, MIN_MIDDLE, RAIL, SPLIT } from "../src/shell/layout";
 
 // One fake server for the whole file: loaded once, every test runs against it, then it is closed.
 const base = "/api/projects/p/sessions";
@@ -39,6 +38,7 @@ beforeAll(() => {
     throw new Error("Unexpected request " + url);
   });
 });
+beforeEach(() => { window.innerWidth = 1280; localStorage.removeItem("vf.sessions.hidden"); });
 afterAll(() => { cleanup(); vi.unstubAllGlobals(); window.location.hash = ""; });
 
 test("the session screen: three columns, newest first, search, select, new session, board", async () => {
@@ -53,10 +53,17 @@ test("the session screen: three columns, newest first, search, select, new sessi
   await screen.findByRole("heading", { name: "New session" });
   expect(screen.queryByLabelText("Workbench sessions")).toBeNull();
   expect(screen.queryByRole("button", { name: "Main Chat" })).toBeNull();
-  // Right: the board placeholder.
+  // Underneath: the board layer fills the screen with its placeholder; both panels sit in front of it.
   const board = screen.getByRole("region", { name: "Board" });
-  expect(within(board).getByRole("heading", { name: "Board" })).toBeTruthy();
   expect(within(board).getByText("Items this session produces will appear here.")).toBeTruthy();
+  const screenRoot = board.parentElement!;
+  expect(screenRoot.firstElementChild).toBe(board);
+  const dock = screenRoot.querySelector(".sh-dock")!;
+  expect(board.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(dock.contains(screen.getByRole("complementary", { name: "Sessions" }))).toBe(true);
+  expect(dock.contains(screen.getByRole("region", { name: "Session" }))).toBe(true);
+  expect(screen.queryByRole("separator")).toBeNull();
+  expect(screen.queryByRole("button", { name: /board/i })).toBeNull();
 
   // Search filters by provider and model.
   fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "sonn" } });
@@ -79,27 +86,44 @@ test("the session screen: three columns, newest first, search, select, new sessi
   await screen.findByRole("heading", { name: "New session" });
   expect(screen.getByRole("button", { name: "Start session" })).toBeTruthy();
 
-  // The board collapses and expands.
-  fireEvent.click(screen.getByRole("button", { name: "Collapse board" }));
-  expect(screen.queryByText("Items this session produces will appear here.")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Expand board" }));
-  expect(screen.getByText("Items this session produces will appear here.")).toBeTruthy();
+  // The sessions panel hides, a button at the edge brings it back, and the choice is remembered.
+  fireEvent.click(screen.getByRole("button", { name: "Hide sessions" }));
+  expect(screen.queryByRole("complementary", { name: "Sessions" })).toBeNull();
+  expect(localStorage.getItem("vf.sessions.hidden")).toBe("1");
+  expect(screen.getByRole("region", { name: "Session" })).toBeTruthy();
+  cleanup();
+  mount();
+  await screen.findByRole("button", { name: "Show sessions" });
+  expect(screen.queryByRole("complementary", { name: "Sessions" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Show sessions" }));
+  expect(await screen.findByRole("complementary", { name: "Sessions" })).toBeTruthy();
+  expect(localStorage.getItem("vf.sessions.hidden")).toBe("0");
 });
 
 test("the menu has seven entries in order and the retired pages sit under Older pages", async () => {
   const nav = screen.getByRole("navigation");
-  expect(names(nav)).toEqual(["Sessions", "Projects", "Changes", "Validation", "Knowledge", "Analytics", "Settings"]);
+  // On the Sessions screen the menu is an icon rail: icons with accessible names and tooltips.
+  expect(document.querySelector(".shell")!.classList.contains("rail")).toBe(true);
+  const sessionsButton = within(nav).getByRole("button", { name: "Sessions" });
+  expect(sessionsButton.getAttribute("title")).toBe("Sessions");
+  expect(names(nav).map(t => t.trim())).toEqual(["Sessions", "Projects", "Changes", "Validation", "Knowledge", "Analytics", "Settings"]);
   expect(screen.getByRole("button", { name: "Sessions", current: "page" })).toBeTruthy();
   const toggle = screen.getByRole("button", { name: "Older pages" });
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   fireEvent.click(toggle);
-  expect(names(nav).slice(7)).toEqual(["Overview", "Main Chat", "Agents", "Tasks", "AssetsPlanned"]);
+  expect(names(nav).slice(7).map(t => t.replace("Planned", "").trim())).toEqual(["Overview", "Main Chat", "Agents", "Tasks", "Assets"]);
   fireEvent.click(within(nav).getByRole("button", { name: "Agents" }));
   expect(screen.getByRole("heading", { name: "Agents" })).toBeTruthy();
   fireEvent.click(within(nav).getByRole("button", { name: "Overview" }));
   expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
+  // Other pages keep the full menu, with the text labels.
+  expect(document.querySelector(".shell")!.classList.contains("rail")).toBe(false);
+  expect(screen.queryByRole("button", { name: "Expand menu" })).toBeNull();
   fireEvent.click(within(nav).getByRole("button", { name: "Sessions" }));
   await screen.findByRole("list", { name: "Sessions" });
+  // The rail can be expanded to the full menu.
+  fireEvent.click(screen.getByRole("button", { name: "Expand menu" }));
+  expect(document.querySelector(".shell")!.classList.contains("rail")).toBe(false);
 });
 
 test("reloading with a session in the URL hash reopens it", async () => {
@@ -110,29 +134,21 @@ test("reloading with a session in the URL hash reopens it", async () => {
   expect(screen.getByRole("button", { name: /codex/ }).getAttribute("aria-current")).toBe("true");
 });
 
-test("board width: the chat keeps its minimum, is never narrower than the board, and the board collapses when there is no room", () => {
-  const side = LIST + GAPS + SPLIT;
-  // Narrow shell (about a 1024 px window minus the app sidebar): no room for the board.
-  expect(boardLayout(780).collapsed).toBe(true);
-  expect(boardLayout(side + MIN_MIDDLE + MIN_BOARD - 1).collapsed).toBe(true);
-  expect(boardLayout(side + MIN_MIDDLE + MIN_BOARD).collapsed).toBe(false);
-  for (const total of [1040, 1360, 1800, 2400]) {
-    const space = total - side, { collapsed, width } = boardLayout(total);
-    expect(collapsed).toBe(false);
-    expect(space - width).toBeGreaterThanOrEqual(MIN_MIDDLE);
-    expect(space - width).toBeGreaterThanOrEqual(width);
-    expect(width).toBeLessThanOrEqual(Math.round(space * 0.4));
-  }
-  // Narrow shells (a 1024 px window): the list narrows, the board is a collapsed strip that still fits.
-  for (const total of [720, 784]) {
-    const fit = boardLayout(total);
-    expect(fit.collapsed).toBe(true);
-    expect(fit.list).toBe(NARROW_LIST);
-    expect(fit.list + 2 * (GAPS / 3) + RAIL).toBeLessThan(total);
-  }
-  expect(boardLayout(1800).list).toBe(LIST);
-  // Dragging clamps: the board keeps its minimum and the chat keeps its.
-  expect(boardLayout(1800, 10).width).toBe(MIN_BOARD);
-  expect(boardLayout(1800, 5000).width).toBe(1800 - side - MIN_MIDDLE);
-  expect(boardLayout(1800, 600).width).toBe(600);
+test("narrow screens: the sessions panel starts hidden under 1100 px; under 760 px the chat is alone and the board is a button away", async () => {
+  cleanup();
+  window.location.hash = "";
+  window.innerWidth = 1000;
+  mount();
+  await screen.findByRole("button", { name: "Show sessions" });
+  expect(screen.queryByRole("complementary", { name: "Sessions" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Board" })).toBeTruthy();
+  cleanup();
+  window.innerWidth = 700;
+  mount();
+  await screen.findByRole("heading", { name: "New session" });
+  expect(screen.queryByRole("region", { name: "Board" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Board" }));
+  expect(screen.getByRole("region", { name: "Board" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+  expect(screen.queryByRole("region", { name: "Board" })).toBeNull();
 });

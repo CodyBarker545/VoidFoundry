@@ -32,6 +32,8 @@ import {
   LockKeyhole,
   Terminal as SessionsIcon,
   History,
+  PanelLeftOpen,
+  PanelLeftClose,
 } from "lucide-react";
 
 const nav = [
@@ -114,6 +116,7 @@ export default function App() {
   const [requested, set] = useState(""),
     [open, toggle] = useState("");
   const [olderOpen, setOlderOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [taskRun, setTaskRun] = useState("");
   const health = useData<{ status: string; database: string }>("health", 15000);
   const workspace = useData<{ agents: Agent[]; projects: Project[]; chat_available?: boolean }>(
@@ -125,11 +128,12 @@ export default function App() {
   const projects = workspace.data?.projects ?? [];
   const active =
     projects.find((p) => p.id === selection) ?? projects.find((p) => p.default);
+  const rail = page === "Sessions" && !menuOpen;
   const overview = page === "Overview",
     online = health.data?.status === "online" && !health.isError;
   const busy = [health, workspace, providers].some((q) => q.isFetching);
   return (
-    <div className="shell">
+    <div className={rail ? "shell rail" : "shell"}>
       <aside>
         <div className="brand">
           <svg className="brand-mark" aria-hidden="true" width="32" height="32" viewBox="0 0 36 36" fill="#ba96ff">
@@ -151,19 +155,24 @@ export default function App() {
                 <button
                   disabled={planned}
                   aria-current={page === label ? "page" : undefined}
+                  {...(rail ? { "aria-label": label, title: label } : {})}
                   onClick={() => { setTaskRun(""); set(label); }}
                 >
                   <Icon />
-                  {label}
+                  <span className="nav-label">{label}</span>
                   {planned && <small>Planned</small>}
                 </button>
               </div>
             );
           })}
         </nav>
-        <button className="older-toggle" aria-expanded={olderOpen} onClick={() => setOlderOpen(v => !v)}>
-          <History /> Older pages
+        <button className="older-toggle" {...(rail ? { "aria-label": "Older pages", title: "Older pages" } : {})} aria-expanded={olderOpen} onClick={() => setOlderOpen(v => !v)}>
+          <History /> <span className="nav-label">Older pages</span>
         </button>
+        {page === "Sessions" && <button className="menu-toggle" aria-label={menuOpen ? "Collapse menu" : "Expand menu"}
+          title={menuOpen ? "Collapse menu" : "Expand menu"} onClick={() => setMenuOpen(v => !v)}>
+          {menuOpen ? <PanelLeftClose /> : <PanelLeftOpen />} <span className="nav-label">{menuOpen ? "Collapse menu" : "Expand menu"}</span>
+        </button>}
         <footer>
           <LockKeyhole /> Local workspace
         </footer>
