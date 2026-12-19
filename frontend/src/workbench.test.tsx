@@ -143,8 +143,9 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(screen.getByText("1 image attached", { exact: false })).toBeTruthy();
   expect(screen.queryByAltText("b.png")).toBeNull();
   expect(revoked).toContain("blob:thumb-2");
-  expect(screen.getByText("Reasoning").parentElement?.hasAttribute("open")).toBe(false);
-  expect(screen.getByText(/pytest.*Exit 0/)).toBeTruthy();
+  expect(screen.getByText("Thinking").parentElement?.hasAttribute("open")).toBe(false);
+  expect(screen.getByText("pytest")).toBeTruthy();
+  expect(screen.getByText("Completed · Exit 0")).toBeTruthy();
   expect(screen.getByText("+pass")).toBeTruthy();
   expect(screen.getByText(/Verify fixture/)).toBeTruthy();
   expect(screen.getByText("Turn 1 usage")).toBeTruthy();

@@ -1,0 +1,157 @@
+// Pure folding of a session's recorded events into turns and items (no DOM). The transcript renders the result.
+export type Telemetry = Record<string, number | null | string[]>;
+export type Entry = { sequence: number; kind: string; data: Record<string, unknown>; at?: string };
+
+export type TextItem = { kind: "message" | "reasoning"; key: number; text: string };
+export type ToolItem = { kind: "tool"; key: number; label: string; summary: string; status: string; input: string; output: string; exit?: number; truncated?: boolean };
+export type ApprovalItem = { kind: "approval"; key: number; id: string; label: string; details: unknown; outcome?: string };
+export type Item = TextItem | ToolItem | ApprovalItem |
+  { kind: "file"; key: number; path: string; change: string; diff: string; added: number; removed: number } |
+  { kind: "plan"; key: number; data: Record<string, unknown> } |
+  { kind: "notice"; key: number; text: string; tone?: "warning" } |
+  { kind: "sent"; key: number; text: string; images: number; attachments: string[] } |
+  { kind: "checkpoint"; key: number; checkpoint: number; turn: number; reason: string; undoes?: boolean } |
+  { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] } |
+  { kind: "other"; key: number; entries: { label: string; data: Record<string, unknown> }[] };
+export type Turn = { key: number; number?: number; items: Item[]; outcome?: string; status?: "completed" | "failed" | "interrupted"; undone?: boolean };
+
+export const OUTPUT_LIMIT = 8_000;
+export const text = (x: unknown) => typeof x === "string" ? x : "";
+export const object = (x: unknown): Record<string, unknown> =>
+  x && typeof x === "object" && !Array.isArray(x) ? x as Record<string, unknown> : {};
+
+export const rewindTarget = (turn: unknown, reason: string) =>
+  reason === "before_rewind" ? "just before the earlier rewind" : `the end of turn ${typeof turn === "number" ? turn : "?"}`;
+
+/** Lines added and removed in a unified diff or a bare +/- hunk. */
+export function diffCounts(diff: string) {
+  let added = 0, removed = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) added++;
+    else if (line.startsWith("-")) removed++;
+  }
+  return { added, removed };
+}
+
+const MARKERS: Record<string, string> = { "session.started": "Session started", "session.resumed": "Session resumed", "session.ended": "Session ended", "attachment.added": "Attachment added", "checkpoint.created": "Checkpoint created" };
+
+function inputText(data: Record<string, unknown>) {
+  const input = data.input ?? data.command ?? data.args;
+  if (input === undefined || input === null || input === "") return "";
+  return typeof input === "string" ? input : JSON.stringify(input, null, 2);
+}
+
+export function timeline(events: Entry[]): Turn[] {
+  let turn: Turn = { key: 0, items: [] };
+  const turns = [turn];
+  const tools = new Map<string, ToolItem>();
+  const approvals = new Map<string, ApprovalItem>();
+  let draft: TextItem | undefined;
+  let thoughts: TextItem | undefined;
+  // The operator's message is recorded before the turn starts, so it opens the next turn.
+  let sent: Item | undefined;
+  const seen = new Set<number>();
+  const saved = new Map<number, Item>();
+  const gather = (kind: "collapsed" | "other", key: number, label: string, data: Record<string, unknown>) => {
+    const last = turn.items.at(-1);
+    if (last?.kind === kind) last.entries.push({ label, data });
+    else turn.items.push({ kind, key, entries: [{ label, data }] });
+  };
+  for (const { sequence: key, kind, data } of events) {
+    if (kind === "message.sent") {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (sent) turns.push(turn = { key: sent.key, items: [sent] });
+      const attachments = Array.isArray(data.attachments) ? data.attachments.filter((a): a is string => typeof a === "string") : [];
+      sent = { kind: "sent", key, text: text(data.text), images: Array.isArray(data.attachments) ? data.attachments.length : 0, attachments };
+    } else if (kind === "turn.started") {
+      turn = { key, number: turns.length, items: sent ? [sent] : [] };
+      sent = undefined;
+      turns.push(turn);
+      draft = thoughts = undefined;
+      tools.clear();
+    } else if (kind === "message.delta" || kind === "message.completed") {
+      if (!draft) {
+        draft = { kind: "message", key, text: "" };
+        turn.items.push(draft);
+      }
+      if (kind === "message.delta") draft.text += text(data.text);
+      else {
+        draft.text = text(data.text) || draft.text;
+        draft = undefined;
+      }
+    } else if (kind === "reasoning.delta") {
+      if (!thoughts) {
+        thoughts = { kind: "reasoning", key, text: "" };
+        turn.items.push(thoughts);
+      }
+      thoughts.text += text(data.text);
+    } else if (kind === "tool.started" || kind === "tool.output" || kind === "tool.completed") {
+      const id = text(data.call_id);
+      let tool = id ? tools.get(id) : undefined;
+      if (!tool) {
+        tool = { kind: "tool", key, label: text(data.tool) || "Tool", summary: "", status: "Running", input: "", output: "" };
+        if (id) tools.set(id, tool);
+        turn.items.push(tool);
+      }
+      if (kind === "tool.started") {
+        tool.summary = text(data.summary);
+        tool.input = inputText(data) || tool.input;
+      }
+      if (kind === "tool.output" || (kind === "tool.completed" && !tool.output)) {
+        const part = kind === "tool.output" ? text(data.text) || text(data.output) : text(data.output);
+        if (part && tool.output.length <= OUTPUT_LIMIT) {
+          const output = [tool.output, part].filter(Boolean).join("\n");
+          if (output.length > OUTPUT_LIMIT) tool.truncated = true;
+          tool.output = output.length > OUTPUT_LIMIT ? output.slice(0, OUTPUT_LIMIT) + "\n[Output truncated]" : output;
+        }
+      }
+      if (kind === "tool.completed") {
+        tool.status = [text(data.status) || "Completed", text(data.reason)].filter(Boolean).join(" · ");
+        if (typeof data.exit_code === "number") tool.exit = data.exit_code;
+      }
+    } else if (kind === "file.changed") {
+      const diff = text(data.diff);
+      turn.items.push({ kind: "file", key, path: text(data.path), change: text(data.change), diff, ...diffCounts(diff) });
+    } else if (kind === "plan.updated") {
+      turn.items.push({ kind: "plan", key, data });
+    } else if (kind === "approval.requested") {
+      const id = text(data.request_id);
+      const item: ApprovalItem = { kind: "approval", key, id, label: text(data.kind).replaceAll("_", " "), details: data.details };
+      approvals.set(id, item);
+      turn.items.push(item);
+    } else if (kind === "approval.resolved") {
+      const item = approvals.get(text(data.request_id));
+      if (item) item.outcome = [text(data.decision), text(data.reason)].filter(Boolean).join(" · ");
+    } else if (kind === "turn.completed" || kind === "turn.failed" || kind === "turn.interrupted") {
+      turn.status = kind.slice(5) as Turn["status"];
+      turn.outcome = [kind.slice(5), text(data.error)].filter(Boolean).join(" · ");
+    } else if (kind in MARKERS || kind === "context.usage") {
+      const label = kind === "context.usage" ? (data.compacted === true ? "Context compacted" : "Context usage") : MARKERS[kind];
+      const details = Object.entries(data).filter(([field, value]) => field !== "compacted" && (typeof value === "string" || typeof value === "number"))
+        .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
+      turn.items.push({ kind: "notice", key, text: [label, ...details].join(" · ") });
+    } else if (kind === "turn.checkpoint" && typeof data.checkpoint === "number") {
+      const item: Item = { kind: "checkpoint", key, checkpoint: data.checkpoint, turn: typeof data.turn === "number" ? data.turn : 0, reason: text(data.reason) };
+      saved.set(data.checkpoint, item);
+      turn.items.push(item);
+    } else if (kind === "workspace.rewound") {
+      const before = typeof data.before === "number" ? saved.get(data.before) : undefined;
+      if (before?.kind === "checkpoint") before.undoes = true;
+      // The files of every turn after the one rewound to are undone.
+      if (typeof data.turn === "number") for (const earlier of turns) if (earlier.number !== undefined && earlier.number > (data.turn as number)) earlier.undone = true;
+      const target = typeof data.checkpoint === "number" && saved.get(data.checkpoint)?.kind === "checkpoint" ? (saved.get(data.checkpoint) as { reason: string }).reason : "";
+      turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, target)} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
+    } else if (kind === "provider.other" || kind === "session.cli") {
+      gather("collapsed", key, kind, data);
+    } else if (kind === "session.warning") {
+      turn.items.push({ kind: "notice", key, text: text(data.text) || "Session warning", tone: "warning" });
+    } else {
+      // Nothing is dropped silently: a kind with no rendering is kept under one collapsed line.
+      gather("other", key, kind, data);
+    }
+  }
+  if (sent) turns.push({ key: sent.key, items: [sent] });
+  return turns.filter(group => group.items.length || group.number !== undefined);
+}
