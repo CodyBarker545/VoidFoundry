@@ -16,6 +16,7 @@ Script: one list of steps per turn. Steps:
   {"fail": category}                 turn fails
   {"hang": true}                     waits until interrupted or the deadline passes
 """
+import hashlib
 import time
 import uuid
 
@@ -32,6 +33,7 @@ class MockAdapter:
     def __init__(self, script=()):
         self.turns = [list(t) for t in script]
         self.session_id = str(uuid.uuid4())
+        self.pending, self.received = [], []  # images given to attach(): for the next turn, and all (tests)
 
     def start(self, ctx):
         yield event("session.started", provider="mock", model="mock-agent", provider_session=self.session_id,
@@ -39,6 +41,11 @@ class MockAdapter:
 
     def close(self, ctx):
         return None
+
+    def attach(self, attachment_id, media_type, content):
+        """Records the image so tests can see exactly what the platform handed over."""
+        self.pending.append((attachment_id, media_type, content))
+        self.received.append((attachment_id, media_type, content))
 
     def _gated(self, ctx, kind, details):
         """None if the action may proceed, else the refusal reason."""
@@ -51,6 +58,9 @@ class MockAdapter:
     def turn(self, ctx, text):
         turn_id = str(uuid.uuid4())
         yield event("turn.started", turn_id=turn_id)
+        for key, mime, data in self.pending:
+            yield event("attachment.added", attachment_id=key, media_type=mime, sha256=hashlib.sha256(data).hexdigest())
+        self.pending.clear()
         steps = self.turns.pop(0) if self.turns else [{"say": "Nothing scripted for this turn."}]
         usage = None
         for step in steps:

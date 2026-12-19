@@ -38,7 +38,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import database as db
-from . import assets, exitgate
+from . import assets, attachments, exitgate
 from .adapters.acp import AcpAdapter
 from .adapters.base import EFFORTS, Adapter, SessionContext
 from .events import event
@@ -166,6 +166,68 @@ class SessionManager:
         self.manual_workers: dict[str, threading.Thread] = {}
         # "Validate this branch" workers of workbench sessions, by (session id, revision) (T-BE-34).
         self.validating: dict[tuple[str, str], threading.Thread] = {}
+
+    # ------------------------------------------------------------ image attachments (T-WB-2a)
+    @staticmethod
+    def images_supported(adapter) -> bool:
+        """True when the adapter can take image input (Claude, and ACP once the agent advertises it)."""
+        return callable(getattr(adapter, "attach", None)) and getattr(adapter, "image_support", True) is True
+
+    def upload_image(self, sid: str, declared: str, data: str, name: str | None) -> dict:
+        """Validate, re-encode and store one image, and link it to the session. Raises SessionError for
+        session refusals and attachments.AttachmentError for content refusals."""
+        live = self.live.get(sid)
+        row = self.row(sid)
+        if live is None or row is None or row.state != "active" or live.driver != "human":
+            raise SessionError("state", "session is not active")
+        if not self.images_supported(live.adapter):
+            raise SessionError("images_unsupported", "This provider does not accept image input")
+        stored = attachments.process(declared, attachments.decode(data))
+        attachments.Storage.beside(self.engine).save(stored)
+        record = dict(attachment_id=str(uuid.uuid4()), sha256=stored.sha256, media_type=stored.media_type,
+                      width=stored.width, height=stored.height, bytes=len(stored.data))
+        self._record(sid, event("attachment.uploaded", **record, name=name))
+        return record
+
+    def _linked(self, sid: str) -> tuple[dict[str, dict], set[str]]:
+        """Uploaded attachments of this session by id, and the ids already sent."""
+        with Session(self.engine) as s:
+            rows = s.execute(select(db.SessionEvent.kind, db.SessionEvent.data).where(
+                db.SessionEvent.session_id == sid,
+                db.SessionEvent.kind.in_(("attachment.uploaded", "message.sent"))).order_by(
+                db.SessionEvent.sequence)).all()
+        uploaded, sent = {}, set()
+        for kind, data in rows:
+            if kind == "attachment.uploaded":
+                uploaded[data.get("attachment_id")] = data
+            else:
+                sent.update(data.get("attachments") or ())
+        return uploaded, sent
+
+    def stored_image(self, sid: str, attachment_id: str) -> tuple[str, bytes] | None:
+        """(media type, bytes) of an attachment linked to this session, else None."""
+        data = self._linked(sid)[0].get(attachment_id)
+        content = data and attachments.Storage.beside(self.engine).load(str(data["sha256"]), str(data["media_type"]))
+        return (data["media_type"], content) if content else None
+
+    def _images(self, sid: str, live, ids) -> list[tuple[str, str, bytes]]:
+        """Resolve the ids of one send, or refuse it. Nothing is recorded or consumed here."""
+        if len(ids) > attachments.MAX_COUNT:
+            raise SessionError("too_large", "At most 4 images can be sent with one message")
+        if not self.images_supported(live.adapter):
+            raise SessionError("images_unsupported", "This provider does not accept image input")
+        uploaded, sent = self._linked(sid)
+        if len(set(ids)) != len(ids) or any(i not in uploaded or i in sent for i in ids):
+            raise SessionError("attachment_unknown", "An attachment is unknown or was already sent")
+        storage, images = attachments.Storage.beside(self.engine), []
+        for i in ids:
+            content = storage.load(str(uploaded[i]["sha256"]), str(uploaded[i]["media_type"]))
+            if content is None:
+                raise SessionError("attachment_unknown", "An attachment is unknown or was already sent")
+            images.append((i, uploaded[i]["media_type"], content))
+        if sum(len(c) for _, _, c in images) > attachments.MAX_TOTAL:
+            raise SessionError("too_large", "The images together are larger than 512 KiB")
+        return images
 
     def worker_for(self, spec) -> Worker:
         """execution.mode picks the worker. Without a local worker everything uses `worker`."""
@@ -455,7 +517,7 @@ class SessionManager:
             live.ctx.cancel = original
             live.task_cancel = None
 
-    def send(self, sid: str, text: str) -> str:
+    def send(self, sid: str, text: str, attachment_ids=()) -> str:
         """Runs one turn to its end. Returns completed, interrupted, failed or ended."""
         live = self.live.get(sid)
         if live is None:
@@ -469,11 +531,12 @@ class SessionManager:
             raise SessionError("turns", "turn limit reached")
         if time.monotonic() > live.ctx.deadline:
             raise SessionError("time", "session time limit reached")
+        images = self._images(sid, live, list(attachment_ids)) if attachment_ids else []
         if live.adapter.real and (self.budget is None or not self.budget.take()):
             raise SessionError("budget", "no approved model calls remain")
         if live.driver == "human":
             # Every refusal check has passed: record the operator's message before the turn starts.
-            self._record(sid, event("message.sent", text=text))
+            self._record(sid, event("message.sent", text=text, attachments=[i for i, _, _ in images]))
         live.ctx.cancel.clear()
         if live.task_cancel is not None:
             live.ctx.cancel = live.task_cancel
@@ -483,6 +546,8 @@ class SessionManager:
             if cancel := live.task_cancel:
                 if cancel.is_set():
                     return "interrupted"
+            for image in images:
+                live.adapter.attach(*image)
             outcome = self._turn(sid, live, text, tool_calls, pol, scope)
         except Exception:  # noqa: BLE001 - an adapter or worker fault fails the turn, closed
             self._record(sid, event("turn.failed", error="adapter"))

@@ -1,18 +1,20 @@
 """Interactive human sessions over the existing supervised session runtime."""
 import asyncio
+import json
 import threading
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from subprocess import TimeoutExpired
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import database as db
 from .adapters.base import EFFORTS
+from .attachments import MAX_BASE64, AttachmentError
 from .chat import guard
 from .gitsafe import GitError, git_bytes
 from .scope import matches, normalize as normalize_path, protected
@@ -32,6 +34,13 @@ class Start(Strict):
 
 class Message(Strict):
     text: str = Field(min_length=1, max_length=90_000)
+    attachments: list[str] = Field(default_factory=list, max_length=4)
+
+
+class Upload(Strict):
+    media_type: Literal["image/png", "image/jpeg", "image/webp", "image/gif"]
+    data: str = Field(min_length=1)  # base64; the size is checked in attachments.decode (413, not 422)
+    name: str | None = Field(default=None, max_length=120)
 
 
 class Approval(Strict):
@@ -57,7 +66,7 @@ class Operation:
 
 
 def fail(exc: SessionError):
-    raise HTTPException(409, dict(code=exc.code, detail=exc.detail)) from None
+    raise HTTPException(413 if exc.code == "too_large" else 409, dict(code=exc.code, detail=exc.detail)) from None
 
 
 def owned(row, project_id):
@@ -171,10 +180,12 @@ def router(engine):
         return captured(manager.row(sid))
 
     @api.get("/{sid}")
-    def detail(project_id: str, sid: str, spec=Depends(project)):
+    def detail(request: Request, project_id: str, sid: str, spec=Depends(project)):
         with Session(engine) as s:
             row = owned(s.get(db.AgentSession, sid), project_id)
-            return dict(captured(row), turn_telemetry=turn_telemetry(s, row))
+            live = request.app.state.sessions.live.get(sid)
+            images = row.state == "active" and live is not None and SessionManager.images_supported(live.adapter)
+            return dict(captured(row), turn_telemetry=turn_telemetry(s, row), images=images)
 
     @api.post("/{sid}/messages")
     async def send(request: Request, project_id: str, sid: str, data: Message, spec=Depends(project)):
@@ -186,7 +197,7 @@ def router(engine):
 
         def run():
             try:
-                return dict(outcome=manager.send(sid, data.text))
+                return dict(outcome=manager.send(sid, data.text, data.attachments))
             except SessionError as exc:
                 fail(exc)
             finally:
@@ -196,6 +207,51 @@ def router(engine):
         # The request can disconnect while its author reattaches to the event log.
         # Keep the reservation until the runtime thread finishes.
         return await asyncio.shield(asyncio.to_thread(run))
+
+    @api.post("/{sid}/attachments", status_code=201)
+    async def upload(request: Request, project_id: str, sid: str, spec=Depends(project)):
+        """One image: checked by content, re-encoded without metadata and stored by SHA-256.
+        The body is read here, with a cap, so an oversized upload is refused (413) before it is buffered."""
+        manager = request.app.state.sessions
+        limit = MAX_BASE64 + 4096  # base64 plus the JSON around it
+        too_large = HTTPException(413, dict(code="too_large", detail="The image is larger than 5 MiB"))
+        if int(request.headers.get("content-length") or 0) > limit:
+            raise too_large
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > limit:
+                raise too_large
+        try:
+            data = Upload.model_validate_json(bytes(body))
+        except ValidationError as exc:
+            raise HTTPException(422, json.loads(exc.json(include_url=False, include_context=False))) from None
+
+        def run():
+            with lock:
+                owned(manager.row(sid), project_id)
+                idle(sid)
+                operations[sid] = Operation()  # a send, rewind or end meanwhile gets 409 busy
+            try:
+                return manager.upload_image(sid, data.media_type, data.data, data.name)  # re-checks the state
+            except SessionError as exc:
+                fail(exc)
+            except AttachmentError as exc:
+                raise HTTPException(exc.status, dict(code=exc.code, detail=exc.detail)) from None
+            finally:
+                with lock:
+                    operations.pop(sid, None)
+
+        return await asyncio.to_thread(run)
+
+    @api.get("/{sid}/attachments/{attachment_id}")
+    def attachment(request: Request, project_id: str, sid: str, attachment_id: str, spec=Depends(project)):
+        manager = request.app.state.sessions
+        owned(manager.row(sid), project_id)
+        found = manager.stored_image(sid, attachment_id)
+        if found is None:
+            raise HTTPException(404)
+        return Response(found[1], media_type=found[0], headers={"X-Content-Type-Options": "nosniff"})
 
     @api.post("/{sid}/approvals/{approval_id}")
     def resolve(request: Request, project_id: str, sid: str, approval_id: str, data: Approval, spec=Depends(project)):
