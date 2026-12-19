@@ -480,7 +480,8 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   }
 
   function addImages(files: File[]) {
-    if (!files.length || !canAttach) return;
+    if (!files.length || selected?.images === false) return;
+    if (!canAttach) { setError("Images can be attached when the session is active and idle."); return; }
     const room = MAX_ATTACHMENTS - attachments.length - uploading;
     const target = id, targetUrl = url;
     setError(room < files.length ? "At most " + MAX_ATTACHMENTS + " images can be attached to one message." : "");

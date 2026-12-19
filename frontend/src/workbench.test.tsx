@@ -629,6 +629,15 @@ test("pastes and drops images, caps at four, shows refusal messages, and hides t
     fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("x.png")] } });
     expect((await screen.findByRole("alert")).textContent).toMatch(message);
   }
+  // Dropping or pasting while a turn runs is refused with a notice, not silently ignored.
+  cleanup();
+  const busy = fake([{ sequence: 1, kind: "turn.started", data: {} }], true);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const running = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.drop(running, { dataTransfer: { files: [image("late.png")], types: ["Files"] } });
+  expect((await screen.findByRole("alert")).textContent).toBe("Images can be attached when the session is active and idle.");
+  fireEvent.paste(running, { clipboardData: { files: [image("late2.png")] } });
+  expect(busy.uploads).toHaveLength(0);
   // A file the browser reports as another type is refused before upload.
   cleanup();
   const local = fake([]);
