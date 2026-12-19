@@ -7,6 +7,7 @@ sessions keep a rearrangeable board.
 """
 import json
 import logging
+import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -20,7 +21,7 @@ from sqlalchemy.orm import Session
 from . import database as db
 from .chat import guard
 from .gitsafe import GitError
-from .local import blob_info, changed_paths, path_diff, read_blob
+from .local import blob_info, changed_paths, object_exists, path_diff, read_blob
 from .scope import protected
 from .worker import REV
 
@@ -97,10 +98,21 @@ def derive(engine, session_id: str, repo) -> None:
         if previous and REV.fullmatch(previous) and previous != c["tree"]:
             try:
                 paths = changed_paths(repo, previous, c["tree"])
-            except (GitError, OSError, ValueError):
-                log.warning("board: checkpoint %s of session %s could not be compared", c["number"], session_id)
+            except (GitError, OSError, ValueError, subprocess.SubprocessError):
+                try:
+                    gone = not (object_exists(repo, previous) and object_exists(repo, c["tree"]))
+                except (GitError, OSError, ValueError, subprocess.SubprocessError):
+                    gone = False
+                if not gone:  # a transient fault: stop here without advancing, the next read retries
+                    log.warning("board: checkpoint %s of session %s could not be compared; will retry",
+                                c["number"], session_id)
+                    break
+                log.warning("board: checkpoint %s of session %s has no tree any more; skipped",
+                            c["number"], session_id)
         plan.append((c, previous, paths))
-    newest = max(c["number"] for _, c in pending)
+    if not plan:
+        return
+    newest = max(c["number"] for c, _, _ in plan)
     with Session(engine) as s:
         try:
             if board is None:
@@ -127,6 +139,8 @@ def derive(engine, session_id: str, repo) -> None:
                                    deleted=status == "D")
                     source = dict(turn=turn, prompt=c["prompt"], path=path, revision=c["tree"])
                     item = by_key.get(path)
+                    if item is None and status == "D":
+                        continue  # a deleted file that never had a card gets none
                     if item is not None:  # keeps its place, size and hidden state: only what it shows changes
                         item.content, item.source, item.title = content, source, PurePosixPath(path).name
                         continue
