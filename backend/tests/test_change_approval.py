@@ -49,7 +49,9 @@ def branch_commit(review_rig, r, name, text):
     lm.lgit(["commit", "-q", "--no-verify", "-m", "later"], cwd=path)
 
 
-def test_approve_then_merge(kept, review_rig):
+def test_the_approval_lifecycle_and_its_guards(kept, review_rig):
+    """One kept flow: guarded routes (before any approval exists), missing, bad payloads, approve,
+    revoke, approve again, merge."""
     r = kept()
     view = r["view"]()
     # Existing review fields keep their shapes; approval and reviews are additive.
@@ -58,88 +60,91 @@ def test_approve_then_merge(kept, review_rig):
     approval = view["approval"]
     assert approval["required"] is True and approval["state"] == "missing" and len(approval["patch_sha256"]) == 64
     assert view["reviews"] is None  # review is not configured for this project
-    r_ = approve(r)
-    assert r_.status_code == 200 and r_.json()["state"] == "approved"
-    assert r["view"]()["approval"]["state"] == "approved"
-    result = merge(r)
-    assert result.status_code == 200 and result.json()["merged"] is True
-    assert (review_rig.root / "src" / "calc.py").read_text() == ADDED
-    with Session(review_rig.engine) as s:
-        [row] = s.scalars(select(db.ChangeApproval)).all()
-        assert row.decided_by == "local-operator" and row.patch_sha256 == approval["patch_sha256"]
-
-
-def test_merge_refused_without_approval_and_approval_needs_the_shown_patch(kept, review_rig):
-    r = kept()
-    assert merge(r).json()["detail"]["code"] == "approval_missing"
-    assert approve(r, patch=ZERO).json()["detail"]["code"] == "changed"
-    for bad in (dict(patch_sha256="xyz"), dict(patch_sha256=ZERO, approved=True), dict(patch_sha256=ZERO, findings=[])):
-        assert r["client"].post(f"{r['base']}/approval", json=bad).status_code == 422
-    approve(r)
-    assert r["client"].post(f"{r['base']}/approval/revoke").json()["revoked"] == 1
-    assert merge(r).json()["detail"]["code"] == "approval_revoked"
-    assert (review_rig.root / "src" / "calc.py").read_text() != ADDED
-
-
-def test_new_branch_commit_makes_the_approval_stale(kept, review_rig):
-    r = kept()
-    approve(r)
-    branch_commit(review_rig, r, "src/extra.py", "X = 1\n")
-    detail = merge(r).json()["detail"]
-    assert detail["code"] == "approval_stale" and {"revision", "patch_sha256"} <= set(detail["detail"].split(","))
-    assert r["view"]()["approval"]["state"] == "stale"
-    approve(r)  # the operator looks again and approves the new patch
-    assert merge(r).json()["merged"] is True
-
-
-def test_base_change_makes_the_approval_stale(kept, review_rig):
-    r = kept()
-    approve(r)
-    (review_rig.root / "README.md").write_text("# Synthetic, moved on\n")
-    commit(review_rig.root, "target moved")
-    detail = merge(r).json()["detail"]
-    assert detail == dict(code="approval_stale", detail="target_revision")
-
-
-def test_policy_change_makes_the_approval_stale(kept, review_rig):
-    r = kept()
-    approve(r)
-    active = r["client"].app.state.active
-    spec = active[r["pid"]]
-    active[r["pid"]] = spec.model_copy(update=dict(validation=spec.validation.model_copy(
-        update=dict(correction=CorrectionPolicy(max_rounds=1)))))
-    assert merge(r).json()["detail"] == dict(code="approval_stale", detail="policy_hash")
-
-
-def test_profile_change_makes_the_approval_stale(kept, review_rig):
-    r = kept()
-    approve(r)
-    profiles = r["client"].app.state.profiles
-    profiles["gameplay_engineer"] = profiles["gameplay_engineer"].model_copy(update=dict(version="f" * 64))
-    assert merge(r).json()["detail"] == dict(code="approval_stale", detail="profile_version")
-
-
-def test_integration_needs_approvals_too(kept, review_rig):
-    r = kept()
-    url = f"/api/projects/{r['pid']}/runs/{r['run_id']}/integrate"
-    assert r["client"].post(url, json={}).json()["detail"]["code"] == "approval_missing"
-    approve(r)
-    result = r["client"].post(url, json={}).json()
-    assert result["failed"] is None and len(result["merged"]) == 1
-    git(["branch", "-D", result["branch"]], cwd=review_rig.root)
-
-
-def test_approval_routes_are_guarded(kept, review_rig):
-    r = kept()
+    patch = approval["patch_sha256"]
+    # Guarded routes: refused, and no ChangeApproval row is written (checked before any approval).
     from fastapi.testclient import TestClient
     bare = TestClient(r["client"].app, base_url="http://localhost")
-    patch = r["view"]()["approval"]["patch_sha256"]
     assert bare.post(f"{r['base']}/approval", json=dict(patch_sha256=patch)).status_code == 403
     assert bare.post(f"{r['base']}/approval", json=dict(patch_sha256=patch),
                      headers={"x-void-foundry": "local", "origin": "http://evil.example"}).status_code == 403
     assert bare.post(f"{r['base']}/approval/revoke", headers={"x-void-foundry": "local"}).status_code == 403
     with Session(review_rig.engine) as s:
         assert not s.scalars(select(db.ChangeApproval)).all()
+    # Missing approval: merge refused; approval needs the shown patch; bad payloads are 422.
+    assert merge(r).json()["detail"]["code"] == "approval_missing"
+    assert approve(r, patch=ZERO).json()["detail"]["code"] == "changed"
+    for bad in (dict(patch_sha256="xyz"), dict(patch_sha256=ZERO, approved=True), dict(patch_sha256=ZERO, findings=[])):
+        assert r["client"].post(f"{r['base']}/approval", json=bad).status_code == 422
+    # Approve, revoke: merge refused as revoked, target untouched.
+    r_ = approve(r)
+    assert r_.status_code == 200 and r_.json()["state"] == "approved"
+    assert r["view"]()["approval"]["state"] == "approved"
+    assert r["client"].post(f"{r['base']}/approval/revoke").json()["revoked"] == 1
+    assert merge(r).json()["detail"]["code"] == "approval_revoked"
+    assert (review_rig.root / "src" / "calc.py").read_text() != ADDED
+    # Approve again: merge succeeds.
+    assert approve(r).json()["state"] == "approved"
+    result = merge(r)
+    assert result.status_code == 200 and result.json()["merged"] is True
+    assert (review_rig.root / "src" / "calc.py").read_text() == ADDED
+    with Session(review_rig.engine) as s:
+        rows = s.scalars(select(db.ChangeApproval)).all()
+        assert len(rows) == 2 and sum(row.revoked_at is not None for row in rows) == 1
+        [row] = [row for row in rows if row.revoked_at is None]
+        assert row.decided_by == "local-operator" and row.patch_sha256 == patch
+
+
+def test_the_approval_goes_stale_per_bound_field(kept, review_rig):
+    """One kept flow walks the bound fields. Policy and profile changes are in-memory and restored,
+    which returns the approval to approved; then a branch commit, then a target move (irreversible)."""
+    r = kept()
+    approve(r)
+    app = r["client"].app
+    assert r["view"]()["approval"]["state"] == "approved"
+    # policy_hash
+    active = app.state.active
+    spec = active[r["pid"]]
+    active[r["pid"]] = spec.model_copy(update=dict(validation=spec.validation.model_copy(
+        update=dict(correction=CorrectionPolicy(max_rounds=1)))))
+    assert merge(r).json()["detail"] == dict(code="approval_stale", detail="policy_hash")
+    active[r["pid"]] = spec
+    assert r["view"]()["approval"]["state"] == "approved"
+    # profile_version
+    profiles = app.state.profiles
+    original = profiles["gameplay_engineer"]
+    profiles["gameplay_engineer"] = original.model_copy(update=dict(version="f" * 64))
+    assert merge(r).json()["detail"] == dict(code="approval_stale", detail="profile_version")
+    profiles["gameplay_engineer"] = original
+    assert r["view"]()["approval"]["state"] == "approved"
+    # revision and patch_sha256: a new branch commit
+    branch_commit(review_rig, r, "src/extra.py", "X = 1\n")
+    detail = merge(r).json()["detail"]
+    assert detail["code"] == "approval_stale" and {"revision", "patch_sha256"} <= set(detail["detail"].split(","))
+    assert r["view"]()["approval"]["state"] == "stale"
+    approve(r)  # the operator looks again and approves the new patch
+    assert r["view"]()["approval"]["state"] == "approved"
+    # target_revision: the target moves
+    (review_rig.root / "README.md").write_text("# Synthetic, moved on\n")
+    commit(review_rig.root, "target moved")
+    assert merge(r).json()["detail"] == dict(code="approval_stale", detail="target_revision")
+    approve(r)
+    assert merge(r).json()["merged"] is True
+
+
+def test_integration_needs_a_current_approval(kept, review_rig):
+    """One kept flow: missing, approved then invalidated by a moved target (no run branch), re-approved, integrated."""
+    r = kept()
+    url = f"/api/projects/{r['pid']}/runs/{r['run_id']}/integrate"
+    assert r["client"].post(url, json={}).json()["detail"]["code"] == "approval_missing"
+    approve(r)
+    (review_rig.root / "README.md").write_text("# Synthetic, moved on\n")
+    commit(review_rig.root, "target moved")
+    assert r["client"].post(url, json={}).json()["detail"] == dict(code="approval_stale", detail="target_revision")
+    assert not git(["branch", "--list", f"vf/run-{r['run_id']}"], cwd=review_rig.root).strip()
+    approve(r)
+    result = r["client"].post(url, json={}).json()
+    assert result["failed"] is None and len(result["merged"]) == 1
+    git(["branch", "-D", result["branch"]], cwd=review_rig.root)
 
 
 def test_projects_without_validation_merge_as_before(kept, review_rig):
@@ -148,16 +153,6 @@ def test_projects_without_validation_merge_as_before(kept, review_rig):
     assert view["approval"]["required"] is False and view["approval"]["state"] == "missing"
     assert merge(r).json()["merged"] is True
     assert (review_rig.root / "src" / "calc.py").read_text() == ADDED
-
-
-def test_integration_is_invalidated_by_a_moved_target(kept, review_rig):
-    r = kept()
-    approve(r)
-    (review_rig.root / "README.md").write_text("# Synthetic, moved on\n")
-    commit(review_rig.root, "target moved")
-    url = f"/api/projects/{r['pid']}/runs/{r['run_id']}/integrate"
-    assert r["client"].post(url, json={}).json()["detail"] == dict(code="approval_stale", detail="target_revision")
-    assert not git(["branch", "--list", f"vf/run-{r['run_id']}"], cwd=review_rig.root).strip()
 
 
 def test_a_commit_after_the_approval_check_is_never_merged(kept, review_rig, monkeypatch):
