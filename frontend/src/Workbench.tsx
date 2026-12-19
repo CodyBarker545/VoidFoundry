@@ -28,7 +28,7 @@ type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "plan"; key: number; data: Record<string, unknown> } |
   { kind: "notice"; key: number; text: string } |
   { kind: "sent"; key: number; text: string } |
-  { kind: "checkpoint"; key: number; checkpoint: number; turn: number; reason: string } |
+  { kind: "checkpoint"; key: number; checkpoint: number; turn: number; reason: string; undoes?: boolean } |
   { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] };
 type Turn = { key: number; number?: number; items: Item[]; outcome?: string };
 
@@ -120,6 +120,7 @@ function timeline(events: Entry[]): Turn[] {
   // The operator's message is recorded before the turn starts, so it opens the next turn.
   let sent: Item | undefined;
   const seen = new Set<number>();
+  const saved = new Map<number, Item>();
   for (const { sequence: key, kind, data } of events) {
     if (kind === "message.sent") {
       if (seen.has(key)) continue;
@@ -189,8 +190,12 @@ function timeline(events: Entry[]): Turn[] {
         .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
       turn.items.push({ kind: "notice", key, text: [labels[kind], ...details].join(" · ") });
     } else if (kind === "turn.checkpoint" && typeof data.checkpoint === "number") {
-      turn.items.push({ kind: "checkpoint", key, checkpoint: data.checkpoint, turn: typeof data.turn === "number" ? data.turn : 0, reason: text(data.reason) });
+      const item: Item = { kind: "checkpoint", key, checkpoint: data.checkpoint, turn: typeof data.turn === "number" ? data.turn : 0, reason: text(data.reason) };
+      saved.set(data.checkpoint, item);
+      turn.items.push(item);
     } else if (kind === "workspace.rewound") {
+      const before = typeof data.before === "number" ? saved.get(data.before) : undefined;
+      if (before?.kind === "checkpoint") before.undoes = true;
       turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, "turn_end")} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
     } else if (kind === "provider.other" || kind === "session.cli") {
       const last = turn.items.at(-1);
@@ -258,7 +263,7 @@ function TimelineItem({ item, canApprove, approve, busy, rewind }: { item: Item;
         <button onClick={() => rewind.ask(undefined)}>Cancel</button>
       </div>
       : <div className="wb-actions"><button disabled={rewind.busy} onClick={() => rewind.ask(item.checkpoint)}>
-        {item.reason === "before_rewind" ? "Undo that rewind" : "Rewind files to here"}</button></div>;
+        {item.reason !== "before_rewind" ? "Rewind files to here" : item.undoes ? "Undo that rewind" : "Files saved before a failed rewind"}</button></div>;
     case "message":
     case "notice": return <p className="wb-text">{item.text}</p>;
     case "sent": return <p className="wb-text wb-sent">{item.text}</p>;

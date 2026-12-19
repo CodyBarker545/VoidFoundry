@@ -537,7 +537,7 @@ class SessionManager:
             raise SessionError("rewind_failed", (
                 "The files could not be fully restored and may be partly changed. The state from just before "
                 f"this rewind is saved as checkpoint {before}; rewind to it to put the files back.")) from None
-        live.last_tree = target["tree"]
+        live.last_tree = target["tree"]  # after a failed restore it stays at the before-rewind tree
         self._record(sid, event("workspace.rewound", checkpoint=checkpoint, turn=target.get("turn"),
                                 tree=target["tree"], restored=restored, removed=removed, before=before))
         return dict(restored=restored, removed=removed, before=before)

@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.app import local as lm
 from backend.app import main
 from backend.app.adapters.mock import MockAdapter
 from backend.app.gitsafe import git
@@ -264,6 +265,16 @@ def test_checkpoints_and_files_only_rewind(workbench, lo):
     assert client.post(url + "/rewind", json={"checkpoint": 1}).status_code == 200
     refs = git(["for-each-ref", "--format=%(refname)", "refs/vf/"], cwd=lo.repo).split()
     assert len(refs) == 5 and all(r.startswith(f"refs/vf/checkpoints/{row['id']}/") for r in refs)
+
+    # A restore that fails midway is a 409 that names the checkpoint saved just before it.
+    worker = client.app.state.sessions.live[row["id"]].ctx.worker
+    real = worker.restore
+    worker.restore = lambda *a: (_ for _ in ()).throw(lm.RestoreFailed("x"))
+    failed = client.post(url + "/rewind", json={"checkpoint": 1})
+    worker.restore = real
+    assert failed.status_code == 409 and failed.json()["detail"]["code"] == "rewind_failed"
+    assert "checkpoint 6" in failed.json()["detail"]["detail"]
+    assert [c["reason"] for c in checkpoints()][-1] == "before_rewind"
 
     # HEAD did not move: Keep commits the rewound files.
     assert client.post(url + "/end", json={"outcome": "keep"}).json()["outcome"] == "proposed"

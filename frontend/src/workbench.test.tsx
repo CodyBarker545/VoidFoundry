@@ -135,6 +135,17 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(1);
 });
 
+test("labels a before-rewind checkpoint as an undo only after the rewind happened", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "turn.checkpoint", data: { checkpoint: 1, turn: 1, reason: "before_rewind" } },
+    { sequence: 3, kind: "turn.checkpoint", data: { checkpoint: 2, turn: 1, reason: "before_rewind" } },
+    { sequence: 4, kind: "workspace.rewound", data: { checkpoint: 1, turn: 1, restored: 0, removed: 0, before: 2 } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  expect(await screen.findByRole("button", { name: "Files saved before a failed rewind" })).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: "Undo that rewind" })).toHaveLength(1);
+});
+
 test("hides the rewind control while a turn runs", async () => {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   fake([{ sequence: 1, kind: "turn.started", data: {} },

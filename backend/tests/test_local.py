@@ -969,3 +969,22 @@ def test_checkpoint_snapshot_restore_and_cleanup(lo, monkeypatch):
 
     lo.local.drop_checkpoints(ref)
     assert git(["for-each-ref", "refs/vf/"], cwd=lo.repo).strip() == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
+def test_restore_refuses_a_junction_and_changes_nothing(lo):
+    """T-WB-1 review: an agent can replace a checkpointed folder with a junction to a folder
+    outside the worktree; git would then write through it, so the rewind is refused up front."""
+    import _winapi
+    import shutil
+    ref = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    wt, outside = Path(ref.path), lo.tmp / "outside"
+    outside.mkdir()
+    tree = lo.local.checkpoint(ref, 1)
+    shutil.rmtree(wt / "src")
+    _winapi.CreateJunction(str(outside), str(wt / "src"))
+    (wt / "notes.txt").write_bytes(b"later\n")  # would be removed by a restore: must stay
+    with pytest.raises(lm.RestoreFailed):
+        lo.local.restore(ref, tree)
+    assert list(outside.iterdir()) == [] and (wt / "src").is_junction()
+    assert (wt / "notes.txt").read_bytes() == b"later\n"

@@ -506,6 +506,15 @@ def restore_tree(path: Path, tree: str) -> tuple[int, int]:
         for rel in (*removed, *written):
             if not _safe_relative(rel):
                 raise GitError("unsafe path in checkpoint")
+        # Before anything is touched: a junction or symlink on the way (an agent can make one) would
+        # let git write or delete outside the worktree, so the whole rewind is refused instead.
+        for rel in (*removed, *written):
+            target = path / rel
+            if target.is_junction() or any(p.is_symlink() or p.is_junction()
+                                           for p in target.parents if p != path and path in p.parents):
+                raise GitError("link inside the worktree")
+            if not _contained(target.parent.resolve(), root):
+                raise GitError("path leaves the worktree")
         for rel in removed:  # first, so a file can replace a folder of the same name
             target = path / rel
             if not _contained(target.parent.resolve(), root):
