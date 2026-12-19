@@ -243,10 +243,15 @@ test("hiding a card patches hidden, removes it and lists it under Show hidden", 
   expect(screen.getByRole("button", { name: "Show hidden (1)" })).toBeTruthy();
 });
 
-test("+ Note posts a note at the visible centre and renders it", async () => {
+test("+ Note posts a note at the centre of the board beside the panels, off any existing card, and renders it", async () => {
   boards.add = { scene: [], viewport: null, revision: 0, items: [] };
   h.app = { ...h.app, scrollX: -100, scrollY: -50, zoom: { value: 2 } };
-  await mount("add");
+  const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    const right = this.classList.contains("sh-chat") ? 400 : 0;
+    return { left: 0, top: 0, right, bottom: 0, width: right, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+  });
+  render(<div className="sh-screen"><div className="sh-dock"><section className="sh-chat" /></div><Board projectId="p" sessionId="add" /></div>);
+  await screen.findByTestId("canvas");
   expect(screen.getByText("Items this session produces will appear here.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Note" }));
   expect((screen.getByRole("button", { name: "Add note" }) as HTMLButtonElement).disabled).toBe(true);
@@ -255,9 +260,16 @@ test("+ Note posts a note at the visible centre and renders it", async () => {
   await screen.findByText("Remember the gem", { selector: ".bd-title" });
   const post = on("POST", "add")[0];
   expect(post.url).toBe(base("add") + "/items");
-  // visible centre in scene coordinates: -scroll + size / zoom / 2, minus half the card.
+  // Centre of the free area right of the panels (400 + 12 px of the 1000 px board), at zoom 2, minus half the card.
   expect(post.body).toEqual({ kind: "note", title: "Remember the gem", content: { text: "Remember the gem\nsecond line" },
-    x: 100 + 250 - 140, y: 50 + 150 - 100, width: 280, height: 200 });
+    x: 100 + (412 + 294) / 2 - 140, y: 50 + 150 - 100, width: 280, height: 200 });
+  // A second note at the same spot is nudged so it does not sit exactly on the first.
+  fireEvent.click(screen.getByRole("button", { name: "Note" }));
+  fireEvent.change(screen.getByLabelText("Note text"), { target: { value: "Another" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add note" }));
+  await screen.findByText("Another", { selector: ".bd-title" });
+  expect([on("POST", "add")[1].body.x, on("POST", "add")[1].body.y]).toEqual([post.body.x + 24, post.body.y + 24]);
+  spy.mockRestore();
   expect(screen.queryByText("Items this session produces will appear here.")).toBeNull();
   expect(screen.queryByLabelText("Note text")).toBeNull();
   h.app = { ...h.app, scrollX: 0, scrollY: 0, zoom: { value: 1 } };
