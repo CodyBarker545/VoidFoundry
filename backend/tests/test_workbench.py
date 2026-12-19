@@ -467,3 +467,50 @@ def test_upload_holds_the_session_and_refuses_an_oversized_body(workbench, monke
     refused = client.post(url + "/attachments", content=huge, headers={"content-type": "application/json"})
     assert refused.status_code == 413 and refused.json()["detail"]["code"] == "too_large"
     assert client.post(url + "/messages", json={"text": "After"}).status_code == 200
+
+
+class Budget:
+    def __init__(self, units):
+        self.units = units
+
+    def take(self):
+        if self.units <= 0:
+            return False
+        self.units -= 1
+        return True
+
+
+def test_a_failed_attach_spends_no_budget_and_no_budget_leaves_no_images(workbench, monkeypatch):
+    client, base, _ = workbench
+    url, row = create(client, base)
+    manager = client.app.state.sessions
+    adapter = manager.live[row["id"]].adapter
+    monkeypatch.setattr(adapter, "real", True)  # the budget gate applies to real adapters only
+    monkeypatch.setattr(manager, "budget", Budget(2))
+    one = client.post(url + "/attachments", json={"media_type": "image/png", "data": png((9, 9, 9))}).json()
+    body = {"text": "Look", "attachments": [one["attachment_id"]]}
+    with monkeypatch.context() as patched:
+        patched.setattr(adapter, "attach", lambda *args: (_ for _ in ()).throw(RuntimeError("attach failed")))
+        assert client.post(url + "/messages", json=body).json()["outcome"] == "failed"
+    assert manager.budget.units == 2  # no model was called, so nothing was spent
+    assert client.post(url + "/messages", json=body).json()["outcome"] == "completed"
+    assert manager.budget.units == 1  # a normal send spends exactly one unit
+    two = client.post(url + "/attachments", json={"media_type": "image/png", "data": png((8, 8, 8))}).json()
+    manager.budget.units = 0
+    refused = client.post(url + "/messages", json={"text": "Look", "attachments": [two["attachment_id"]]})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "budget"
+    assert adapter.pending == [] and manager.budget.units == 0
+
+
+def test_a_turn_that_fails_before_the_exchange_leaves_no_images_for_the_next_turn(workbench, monkeypatch):
+    client, base, _ = workbench
+    url, row = create(client, base)
+    adapter = client.app.state.sessions.live[row["id"]].adapter
+    one = client.post(url + "/attachments", json={"media_type": "image/png", "data": png((7, 7, 7))}).json()
+    with monkeypatch.context() as patched:
+        patched.setattr(adapter, "turn", lambda ctx, text: (_ for _ in ()).throw(RuntimeError("before the exchange")))
+        failed = client.post(url + "/messages", json={"text": "Look", "attachments": [one["attachment_id"]]})
+    assert failed.json()["outcome"] == "failed"
+    assert [i for i, _, _ in adapter.received] == [one["attachment_id"]] and adapter.pending == []
+    assert client.post(url + "/messages", json={"text": "Next"}).json()["outcome"] == "completed"
+    assert adapter.pending == []
