@@ -7,12 +7,13 @@
 .sh-screen {
   --board-width: 40%;
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr) 6px minmax(0, var(--board-width));
+  grid-template-columns: 260px minmax(480px, 1fr) 6px var(--board-width);
   gap: var(--space-3);
   align-items: stretch;
-  min-height: calc(100vh - 8rem);
+  height: calc(100vh - 7rem);
+  min-height: 28rem;
 }
-.sh-screen.board-collapsed { grid-template-columns: 260px minmax(0, 1fr) 44px; }
+.sh-screen.board-collapsed { grid-template-columns: 260px minmax(480px, 1fr) var(--board-width); }
 .sh-list, .sh-board {
   background: var(--surface-1);
   border: 1px solid var(--border-subtle);
@@ -20,8 +21,8 @@
   padding: var(--space-3);
   min-width: 0;
 }
-.sh-list { position: sticky; top: var(--space-4); max-height: calc(100vh - 6rem); overflow-y: auto; align-self: start; }
-.sh-chat { min-width: 0; }
+.sh-list { overflow-y: auto; }
+.sh-chat { min-width: 480px; overflow-y: auto; }
 .sh-sessions { display: flex; flex-direction: column; gap: var(--space-3); }
 .sh-sessions label { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--fs-sm); color: var(--text-2); }
 .sh-sessions ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
@@ -35,18 +36,15 @@
 .sh-sessions li small { color: var(--text-muted); font-size: var(--fs-xs); }
 .sh-split { cursor: col-resize; background: var(--border-subtle); border-radius: var(--radius-pill); }
 .sh-split:hover, .sh-split:focus-visible { background: var(--accent); outline: none; }
-.sh-board { align-self: start; min-height: 12rem; }
+.sh-board { overflow-y: auto; }
 .sh-board header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .sh-board h2 { margin: 0; font-size: var(--fs-md); }
 .sh-board-collapsed header, .board-collapsed .sh-board header { justify-content: center; }
 .sh-drawer-toggle { display: none; margin-bottom: var(--space-3); }
 .workbench.embedded { display: block; }
-@media (max-width: 1000px) {
-  .sh-screen { grid-template-columns: 220px minmax(0, 1fr) 6px minmax(0, var(--board-width)); }
-  .sh-screen.board-collapsed { grid-template-columns: 220px minmax(0, 1fr) 44px; }
-}
 @media (max-width: 760px) {
-  .sh-screen, .sh-screen.board-collapsed { display: block; }
+  .sh-screen, .sh-screen.board-collapsed { display: block; height: auto; }
+  .sh-chat { min-width: 0; overflow: visible; }
   .sh-split { display: none; }
   .sh-board { margin-top: var(--space-3); }
   .sh-drawer-toggle { display: inline-flex; align-items: center; gap: var(--space-2); }

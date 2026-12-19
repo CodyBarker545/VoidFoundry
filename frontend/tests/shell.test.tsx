@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "../src/App";
+import { boardLayout, GAPS, LIST, MIN_BOARD, MIN_MIDDLE, SPLIT } from "../src/shell/layout";
 
 // One fake server for the whole file: loaded once, every test runs against it, then it is closed.
 const base = "/api/projects/p/sessions";
@@ -107,4 +108,23 @@ test("reloading with a session in the URL hash reopens it", async () => {
   mount();
   await screen.findByRole("heading", { name: "codex · gpt-x" });
   expect(screen.getByRole("button", { name: /codex/ }).getAttribute("aria-current")).toBe("true");
+});
+
+test("board width: the chat keeps its minimum, is never narrower than the board, and the board collapses when there is no room", () => {
+  const side = LIST + GAPS + SPLIT;
+  // Narrow shell (about a 1024 px window minus the app sidebar): no room for the board.
+  expect(boardLayout(780).collapsed).toBe(true);
+  expect(boardLayout(side + MIN_MIDDLE + MIN_BOARD - 1).collapsed).toBe(true);
+  expect(boardLayout(side + MIN_MIDDLE + MIN_BOARD).collapsed).toBe(false);
+  for (const total of [1040, 1360, 1800, 2400]) {
+    const space = total - side, { collapsed, width } = boardLayout(total);
+    expect(collapsed).toBe(false);
+    expect(space - width).toBeGreaterThanOrEqual(MIN_MIDDLE);
+    expect(space - width).toBeGreaterThanOrEqual(width);
+    expect(width).toBeLessThanOrEqual(Math.round(space * 0.4));
+  }
+  // Dragging clamps: the board keeps its minimum and the chat keeps its.
+  expect(boardLayout(1800, 10).width).toBe(MIN_BOARD);
+  expect(boardLayout(1800, 5000).width).toBe(1800 - side - MIN_MIDDLE);
+  expect(boardLayout(1800, 600).width).toBe(600);
 });
