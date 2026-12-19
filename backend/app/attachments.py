@@ -131,17 +131,19 @@ class Storage:
     def __init__(self, root: Path):
         self.root = root
         if root not in Storage.swept:
-            Storage.swept.add(root)
-            self.sweep()
+            if self.sweep():  # only a finished sweep counts; a failed one is retried by the next Storage
+                Storage.swept.add(root)
 
-    def sweep(self) -> None:
-        """Remove temporary files that a crashed save left, only inside this folder, by prefix and age."""
+    def sweep(self) -> bool:
+        """Remove temporary files that a crashed save left, only inside this folder, by prefix and age.
+        Never raises; returns whether the sweep finished."""
         try:
             for leftover in self.root.glob(f"{self.TEMP_PREFIX}*.tmp"):
                 if leftover.is_file() and time.time() - leftover.stat().st_mtime > self.TEMP_AGE:
                     leftover.unlink(missing_ok=True)
+            return True
         except OSError:
-            pass
+            return False
 
     @classmethod
     def beside(cls, engine) -> "Storage":

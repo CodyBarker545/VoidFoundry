@@ -187,3 +187,49 @@ def test_save_repairs_a_corrupt_file_and_start_removes_old_temporary_files(tmp_p
     at.Storage.swept.discard(root)
     at.Storage(root)
     assert not old.exists() and fresh.exists() and other.exists()  # only old save-*.tmp files, only in this folder
+
+
+def test_jpeg_draft_is_called_and_shrinks_the_decode_before_resizing(monkeypatch):
+    from PIL import JpegImagePlugin
+    original = JpegImagePlugin.JpegImageFile.draft
+    calls = []
+
+    def spy(self, mode, size):
+        before = self.size
+        result = original(self, mode, size)
+        calls.append((before, self.size))
+        return result
+
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "draft", spy)
+    at.process("image/jpeg", image_bytes("JPEG", size=(4096, 4096)))
+    assert calls[0] == ((4096, 4096), (2048, 2048))  # decoded at half scale (both sides stay above 1568), resized after
+
+
+def test_a_failed_sweep_is_retried_by_the_next_storage_and_a_finished_one_is_not_repeated(tmp_path, monkeypatch):
+    from pathlib import Path
+    root = tmp_path / "attachments"
+    root.mkdir()
+    at.Storage.swept.discard(root)
+    real_glob, runs = Path.glob, []
+
+    def failing(self, pattern):
+        if self == root:
+            runs.append("fail")
+            raise OSError("sweep failed")
+        return real_glob(self, pattern)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Path, "glob", failing)
+        at.Storage(root)  # never raises
+    assert runs == ["fail"] and root not in at.Storage.swept
+
+    def counting(self, pattern):
+        if self == root:
+            runs.append("ok")
+        return real_glob(self, pattern)
+
+    monkeypatch.setattr(Path, "glob", counting)
+    at.Storage(root)  # retried, finishes
+    at.Storage(root)  # already swept: not run again
+    assert runs == ["fail", "ok"] and root in at.Storage.swept
+    at.Storage.swept.discard(root)

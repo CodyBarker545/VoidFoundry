@@ -532,7 +532,16 @@ class SessionManager:
         if time.monotonic() > live.ctx.deadline:
             raise SessionError("time", "session time limit reached")
         images = self._images(sid, live, list(attachment_ids)) if attachment_ids else []
-        if live.adapter.real and (self.budget is None or not self.budget.take()):
+        clear = getattr(live.adapter, "clear_images", lambda: None)
+        attach_failed = False
+        try:  # images first: a failed attach must not spend a model call
+            for image in images:
+                live.adapter.attach(*image)
+        except Exception:  # noqa: BLE001
+            attach_failed = True
+            clear()
+        if not attach_failed and live.adapter.real and (self.budget is None or not self.budget.take()):
+            clear()
             raise SessionError("budget", "no approved model calls remain")
         live.ctx.cancel.clear()
         if live.task_cancel is not None:
@@ -548,17 +557,15 @@ class SessionManager:
             if cancel := live.task_cancel:
                 if cancel.is_set():
                     sent([])
+                    clear()
                     return "interrupted"
-            try:
-                for image in images:
-                    live.adapter.attach(*image)
-            except Exception:
+            if attach_failed:
                 sent([])  # the message is recorded; its images stay unsent and can be sent again
-                getattr(live.adapter, "clear_images", lambda: None)()
-                raise
+                raise RuntimeError("attach failed")
             sent([i for i, _, _ in images])
             outcome = self._turn(sid, live, text, tool_calls, pol, scope)
         except Exception:  # noqa: BLE001 - an adapter or worker fault fails the turn, closed
+            clear()  # a turn that failed before the exchange must not leave images for the next one
             self._record(sid, event("turn.failed", error="adapter"))
             outcome = "failed"
         if outcome == "failed":
