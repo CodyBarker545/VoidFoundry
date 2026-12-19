@@ -1,0 +1,321 @@
+// The session board: an Excalidraw whiteboard whose item cards are our own viewers, saved per session.
+import "./assets";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  CaptureUpdateAction, convertToExcalidrawElements, Excalidraw, MainMenu, viewportCoordsToSceneCoords,
+} from "@excalidraw/excalidraw";
+import "@excalidraw/excalidraw/index.css";
+import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
+import type { ExcalidrawElement, NonDeleted, ExcalidrawEmbeddableElement } from "@excalidraw/excalidraw/element/types";
+import { Eye, Plus } from "lucide-react";
+import {
+  createItem, itemFileUrl, isFileBacked, loadBoard, patchItem, saveScene, StaleBoard, TooLarge,
+  type BoardData, type BoardItem, type ItemPatch, type Viewport,
+} from "./api";
+import { EnlargedItem, ItemCard } from "./viewers";
+import "./board.css";
+
+export const SCHEME = "foundry://item/";
+const SAVE_ITEM_MS = 400;
+const SAVE_SCENE_MS = 800;
+const GEOMETRY = ["x", "y", "width", "height"] as const;
+
+const itemIdOf = (link: string | null | undefined) => (link?.startsWith(SCHEME) ? link.slice(SCHEME.length) : null);
+const isCard = (el: { link?: string | null }) => itemIdOf(el.link) !== null;
+const elementId = (itemId: string) => "item-" + itemId;
+
+/** Excalidraw's skeleton API has no embeddable shortcut: build a rectangle and retype it. */
+function cardElement(item: BoardItem): ExcalidrawElement {
+  const [rect] = convertToExcalidrawElements([{
+    type: "rectangle", id: elementId(item.id), x: item.x, y: item.y, width: item.width, height: item.height,
+    strokeColor: "#3a3848", backgroundColor: "transparent", strokeWidth: 1, roughness: 0,
+  }]);
+  return { ...rect, type: "embeddable", link: SCHEME + item.id, roundness: null } as ExcalidrawElement;
+}
+
+const byOrder = (a: BoardItem, b: BoardItem) => a.z - b.z || a.created_at.localeCompare(b.created_at);
+const viewportOf = (s: Pick<AppState, "scrollX" | "scrollY" | "zoom">): Viewport => ({ x: s.scrollX, y: s.scrollY, zoom: s.zoom.value });
+
+function Scene({ projectId, sessionId, data, reload }: {
+  projectId: string; sessionId: string; data: BoardData; reload: () => Promise<BoardData>;
+}) {
+  const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
+  const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
+  const items = useRef(new Map<string, BoardItem>(data.items.map((i) => [i.id, i])));
+  const [, bump] = useReducer((n: number) => n + 1, 0);
+  const [enlargedId, setEnlargedId] = useState<string | null>(null);
+  const [humanCount, setHumanCount] = useState(() => data.scene.length);
+  const [note, setNote] = useState<string | null>(null);
+  const [hiddenOpen, setHiddenOpen] = useState(false);
+  const [problem, setProblem] = useState("");
+
+  // Pending saves.
+  const patches = useRef(new Map<string, { patch: ItemPatch; timer: ReturnType<typeof setTimeout> }>());
+  const sceneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latest = useRef<{ scene: unknown[]; viewport: Viewport } | null>(null);
+  const revision = useRef(data.revision);
+  const signature = useRef<string | null>(null);
+  const chain = useRef<Promise<void>>(Promise.resolve());
+
+  const fail = useCallback((what: string) => setProblem(`${what} could not be saved. Your latest change may be lost.`), []);
+
+  const sendPatch = useCallback((id: string) => {
+    const pending = patches.current.get(id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    patches.current.delete(id);
+    patchItem(projectId, sessionId, id, pending.patch).catch(() => fail("The item"));
+  }, [projectId, sessionId, fail]);
+
+  const queuePatch = useCallback((id: string, patch: ItemPatch) => {
+    const pending = patches.current.get(id);
+    if (pending) clearTimeout(pending.timer);
+    const timer = setTimeout(() => sendPatch(id), SAVE_ITEM_MS);
+    patches.current.set(id, { patch: { ...pending?.patch, ...patch }, timer });
+  }, [sendPatch]);
+
+  /** Put the human's latest scene on the server; on a stale revision reload once, keep our change, save again. */
+  const writeScene = useCallback(async () => {
+    const mine = latest.current;
+    if (!mine) return;
+    latest.current = null;
+    try {
+      revision.current = await saveScene(projectId, sessionId, { ...mine, revision: revision.current });
+    } catch (error) {
+      if (error instanceof TooLarge) return setProblem("Board too large to save; remove some drawings.");
+      if (!(error instanceof StaleBoard)) return fail("The drawing");
+      try {
+        const fresh = await reload();
+        revision.current = fresh.revision;
+        // Items another window added appear here; items we already know keep our version.
+        const added = fresh.items.filter((i) => !items.current.has(i.id));
+        if (added.length) { added.forEach((i) => items.current.set(i.id, i)); applyItems(); bump(); }
+        revision.current = await saveScene(projectId, sessionId, { ...(latest.current ?? mine), revision: fresh.revision });
+        latest.current = null;
+      } catch (again) {
+        if (again instanceof TooLarge) setProblem("Board too large to save; remove some drawings.");
+        else fail("The drawing");
+      }
+    }
+  }, [projectId, sessionId, reload, fail]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const sendScene = useCallback(() => {
+    if (sceneTimer.current) clearTimeout(sceneTimer.current);
+    sceneTimer.current = null;
+    chain.current = chain.current.then(writeScene);
+  }, [writeScene]);
+
+  const flush = useCallback(() => {
+    [...patches.current.keys()].forEach(sendPatch);
+    if (latest.current) sendScene();
+  }, [sendPatch, sendScene]);
+
+  // Switching sessions (the panel remounts this board) and leaving the page both flush first.
+  useEffect(() => {
+    window.addEventListener("pagehide", flush);
+    return () => { window.removeEventListener("pagehide", flush); flush(); };
+  }, [flush]);
+
+  /** Make the scene's item cards match the items: add new ones, delete hidden ones, restore shown ones. */
+  function applyItems() {
+    const board = apiRef.current;
+    if (!board) return;
+    const current = board.getSceneElementsIncludingDeleted();
+    const known = new Set<string>();
+    let changed = false;
+    const next = current.map((el) => {
+      const id = itemIdOf(el.link);
+      const item = id ? items.current.get(id) : undefined;
+      if (!item) return el;
+      known.add(item.id);
+      const same = el.isDeleted === item.hidden && GEOMETRY.every((k) => el[k] === item[k]);
+      if (same) return el;
+      changed = true;
+      return { ...el, isDeleted: item.hidden, x: item.x, y: item.y, width: item.width, height: item.height,
+        version: el.version + 1, versionNonce: Math.floor(Math.random() * 2 ** 31) } as ExcalidrawElement;
+    });
+    const fresh = [...items.current.values()].filter((i) => !i.hidden && !known.has(i.id)).sort(byOrder).map(cardElement);
+    if (!changed && !fresh.length) return;
+    board.updateScene({ elements: [...fresh, ...next], captureUpdate: CaptureUpdateAction.IMMEDIATELY });
+  }
+
+  function setHidden(id: string, hidden: boolean) {
+    const item = items.current.get(id);
+    if (!item || item.hidden === hidden) return;
+    items.current.set(id, { ...item, hidden });
+    queuePatch(id, { hidden });
+    applyItems();
+    bump();
+  }
+
+  const onChange = useCallback((elements: readonly ExcalidrawElement[], appState: AppState) => {
+    let membership = false;
+    const own: string[] = [];
+    for (const el of elements) {
+      const id = itemIdOf(el.link);
+      if (!id) { own.push(el.id + ":" + el.version); continue; }
+      const item = items.current.get(id);
+      if (!item) continue;
+      if (el.isDeleted !== item.hidden) {
+        // Deleting a card in Excalidraw hides the item (rows are never removed); undo restores it.
+        items.current.set(id, { ...item, hidden: el.isDeleted });
+        queuePatch(id, { hidden: el.isDeleted });
+        membership = true;
+        continue;
+      }
+      if (el.isDeleted) continue;
+      const moved: ItemPatch = {};
+      for (const k of GEOMETRY) if (Math.abs(el[k] - item[k]) > 0.01) moved[k] = el[k];
+      if (Object.keys(moved).length) {
+        items.current.set(id, { ...item, ...moved });
+        queuePatch(id, moved);
+      }
+    }
+    if (membership) bump();
+    const viewport = viewportOf(appState);
+    const sig = own.join(",") + "|" + viewport.x + "," + viewport.y + "," + viewport.zoom;
+    // Pasted images would carry base64 files past the size cap: images belong on the board as items, not in the scene.
+    const scene = elements.filter((el) => !el.isDeleted && !isCard(el) && el.type !== "image");
+    setHumanCount((n) => (n === scene.length ? n : scene.length));
+    if (signature.current === null) { signature.current = sig; return; } // the first call is the loaded state
+    if (sig === signature.current) return;
+    signature.current = sig;
+    latest.current = { scene: scene as unknown[], viewport };
+    if (sceneTimer.current) clearTimeout(sceneTimer.current);
+    sceneTimer.current = setTimeout(sendScene, SAVE_SCENE_MS);
+  }, [queuePatch, sendScene]);
+
+  const initialData = useMemo(() => {
+    const vp = data.viewport;
+    const visible = data.items.filter((i) => !i.hidden).sort(byOrder);
+    return {
+      elements: [...visible.map(cardElement), ...(data.scene as ExcalidrawElement[])],
+      appState: {
+        theme: "dark" as const, currentItemStrokeColor: "#c9adff",
+        ...(vp ? { scrollX: vp.x, scrollY: vp.y, zoom: { value: vp.zoom as never } } : {}),
+      },
+    };
+  }, [data]);
+
+  // Without a saved viewport, fit what is there once the scene knows its size.
+  useEffect(() => {
+    if (!api || data.viewport || (!data.items.length && !data.scene.length)) return;
+    const t = setTimeout(() => api.scrollToContent(undefined, { fitToViewport: true, viewportZoomFactor: 0.9 }), 200);
+    return () => clearTimeout(t);
+  }, [api, data]);
+
+  // Esc closes the enlarged view; capture phase so Excalidraw does not also act on it.
+  useEffect(() => {
+    if (!enlargedId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); setEnlargedId(null); }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [enlargedId]);
+
+  const fileUrl = useCallback((item: BoardItem) => (isFileBacked(item) ? itemFileUrl(item, projectId, sessionId) : null), [projectId, sessionId]);
+
+  const renderEmbeddable = useCallback((element: NonDeleted<ExcalidrawEmbeddableElement>) => {
+    const id = itemIdOf(element.link);
+    const item = id ? items.current.get(id) : undefined;
+    if (!item) return null;
+    return <ItemCard item={item} fileUrl={fileUrl(item)} onEnlarge={() => setEnlargedId(item.id)}
+      onHide={() => setHidden(item.id, true)} />;
+  }, [fileUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
+  const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
+    const board = apiRef.current;
+    if (!board) return;
+    const target = e.target as HTMLElement;
+    if (!(target instanceof HTMLCanvasElement) && !target.closest(".bd-titlebar")) return;
+    const { x, y } = viewportCoordsToSceneCoords({ clientX: e.clientX, clientY: e.clientY }, board.getAppState());
+    const hit = [...board.getSceneElements()].reverse().find((el) =>
+      isCard(el) && x >= el.x && x <= el.x + el.width && y >= el.y && y <= el.y + el.height);
+    const id = hit && itemIdOf(hit.link);
+    if (id && items.current.has(id)) { e.stopPropagation(); setEnlargedId(id); }
+  }, []);
+
+  async function addNote() {
+    const board = apiRef.current;
+    const text = (note ?? "").trim();
+    if (!board || !text) return;
+    const { scrollX, scrollY, zoom, width, height } = board.getAppState();
+    const w = 280, h = 200;
+    try {
+      const item = await createItem(projectId, sessionId, {
+        kind: "note", title: text.split("\n")[0].slice(0, 60) || "Note", content: { text },
+        x: -scrollX + width / zoom.value / 2 - w / 2, y: -scrollY + height / zoom.value / 2 - h / 2, width: w, height: h,
+      });
+      items.current.set(item.id, item);
+      applyItems();
+      setNote(null);
+      setProblem("");
+      bump();
+    } catch { setProblem("The note could not be added."); }
+  }
+
+  const all = [...items.current.values()];
+  const hiddenItems = all.filter((i) => i.hidden);
+  const enlarged = enlargedId ? items.current.get(enlargedId) : undefined;
+  const empty = humanCount === 0 && all.every((i) => i.hidden);
+
+  return (
+    <div className="bd-root" onDoubleClickCapture={onDoubleClickCapture}>
+      <Excalidraw
+        excalidrawAPI={(a) => { apiRef.current = a; setApi(a); }}
+        initialData={initialData}
+        onChange={onChange as never}
+        theme="dark"
+        validateEmbeddable={(link) => (link.startsWith(SCHEME) ? true : undefined)}
+        renderEmbeddable={renderEmbeddable}
+        onLinkOpen={(el, event) => { if (isCard(el)) event.preventDefault(); }}
+        UIOptions={{
+          canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, toggleTheme: false, clearCanvas: false },
+          tools: { image: false },
+        }}
+      >
+        <MainMenu>
+          <MainMenu.DefaultItems.ChangeCanvasBackground />
+          <MainMenu.DefaultItems.Help />
+        </MainMenu>
+      </Excalidraw>
+      {empty && <p className="bd-empty muted">Items this session produces will appear here.</p>}
+      <div className="bd-controls">
+        <button type="button" className="bd-control" onClick={() => setNote(note === null ? "" : null)}><Plus size={14} /> Note</button>
+        {hiddenItems.length > 0 && <button type="button" className="bd-control" aria-expanded={hiddenOpen}
+          onClick={() => setHiddenOpen(!hiddenOpen)}><Eye size={14} /> Show hidden ({hiddenItems.length})</button>}
+        {hiddenOpen && hiddenItems.length > 0 && <ul className="bd-hidden-list" aria-label="Hidden items">
+          {hiddenItems.map((i) => <li key={i.id}><button type="button" onClick={() => { setHidden(i.id, false); setHiddenOpen(false); }}>
+            Show {i.title}</button></li>)}
+        </ul>}
+        {note !== null && <form className="bd-note-form" onSubmit={(e) => { e.preventDefault(); void addNote(); }}>
+          <textarea aria-label="Note text" value={note} autoFocus rows={5} maxLength={20000}
+            onChange={(e) => setNote(e.target.value)} />
+          <div><button type="submit" className="bd-control" disabled={!note.trim()}>Add note</button>
+            <button type="button" className="bd-control" onClick={() => setNote(null)}>Cancel</button></div>
+        </form>}
+        {problem && <p className="bd-problem" role="alert">{problem}</p>}
+      </div>
+      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} onClose={() => setEnlargedId(null)} />}
+    </div>
+  );
+}
+
+/** Loads the session's board, then shows it. Remounted (key) per session, which flushes the old one's saves. */
+export default function Board({ projectId, sessionId }: { projectId: string; sessionId: string }) {
+  const [state, setState] = useState<{ data?: BoardData; error?: boolean }>({});
+  const load = useCallback(() => loadBoard(projectId, sessionId), [projectId, sessionId]);
+  const start = useCallback(() => {
+    setState({});
+    let alive = true;
+    load().then((data) => alive && setState({ data }), () => alive && setState({ error: true }));
+    return () => { alive = false; };
+  }, [load]);
+  useEffect(start, [start]);
+  if (state.error) return <div className="bd-status"><p className="muted">The board could not be loaded.</p>
+    <button type="button" className="bd-control" onClick={start}>Retry</button></div>;
+  if (!state.data) return <div className="bd-status"><p className="muted">Loading board…</p></div>;
+  return <Scene projectId={projectId} sessionId={sessionId} data={state.data} reload={load} />;
+}

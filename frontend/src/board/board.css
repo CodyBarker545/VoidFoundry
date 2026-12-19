@@ -1,0 +1,83 @@
+/* The session board: Excalidraw fills the layer behind the panels; Foundry black and purple. */
+.bd-root { position: absolute; inset: 0; }
+/* Cards hanging off the edge make Excalidraw's container scrollable and focus shifts the board sideways; clip forbids it. */
+.bd-root .excalidraw.excalidraw-container { overflow: clip; }
+.bd-root .excalidraw.theme--dark {
+  --color-primary: #c9adff; --color-primary-darker: #b393f5; --color-primary-darkest: #9d7aeb;
+  --color-primary-light: #2b2140; --color-primary-hover: #b393f5;
+  --island-bg-color: #14141b; --default-bg-color: #0b0b10;
+}
+/* Trim the Excalidraw UI to a whiteboard: no library, no collaboration or share, no link popover for cards. */
+.bd-root .sidebar-triggers, .bd-root .default-sidebar-trigger, .bd-root .excalidraw-hyperlinkContainer,
+.bd-root .layer-ui__wrapper__footer-right { display: none !important; }
+/* Tools and menu start to the right of the docked panels; zoom controls sit bottom-right. */
+.bd-root .App-menu_top { padding-left: var(--dock, 0px); box-sizing: border-box; }
+.bd-root .layer-ui__wrapper__footer-left { position: absolute; left: auto; right: 12px; bottom: 12px; }
+
+.bd-status { position: absolute; top: 50%; left: var(--dock, 0px); right: 0; transform: translateY(-50%); text-align: center; }
+.bd-empty { position: absolute; top: 50%; left: var(--dock, 0px); right: 0; margin: 0; text-align: center; transform: translateY(-50%); pointer-events: none; }
+
+.bd-controls {
+  position: absolute; top: 12px; right: 12px; z-index: 4; display: flex; flex-wrap: wrap; justify-content: flex-end;
+  gap: 8px; max-width: min(360px, 60%); color: #c9c6d6; font-size: 12px;
+}
+.sh-screen.narrow .bd-controls { right: 80px; }
+.bd-control {
+  display: inline-flex; align-items: center; gap: 4px; background: #6c47c9; color: #fff; border: 0;
+  border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px;
+}
+.bd-control:hover:not(:disabled) { background: #7a56d6; }
+.bd-control:disabled { opacity: 0.5; cursor: default; }
+.bd-hidden-list, .bd-note-form {
+  flex-basis: 100%; margin: 0; padding: 8px; list-style: none; background: #14141b; border: 1px solid #2a2935;
+  border-radius: 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.bd-hidden-list button { background: transparent; color: #f2f1f7; border: 0; text-align: left; cursor: pointer; padding: 4px; width: 100%; }
+.bd-hidden-list button:hover { background: #2b2140; }
+.bd-note-form textarea { width: 100%; box-sizing: border-box; resize: vertical; background: #0b0b10; color: #f2f1f7; border: 1px solid #3a3848; border-radius: 6px; padding: 6px; }
+.bd-note-form div { display: flex; gap: 6px; justify-content: flex-end; }
+.bd-problem { flex-basis: 100%; margin: 0; padding: 6px 8px; background: #3a1d24; color: #ffd9de; border-radius: 6px; }
+
+/* A board item: title bar (drag handle) + viewer body. */
+.bd-card {
+  width: 100%; height: 100%; display: flex; flex-direction: column;
+  background: #14141b; color: #f2f1f7; overflow: hidden; box-sizing: border-box;
+}
+.bd-titlebar {
+  flex: 0 0 28px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 8px;
+  background: #1c1b25; border-bottom: 1px solid #2a2935; font-size: 12px; user-select: none;
+}
+.bd-kind-icon { display: inline-flex; color: #c9adff; }
+.bd-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bd-kind { color: #c9adff; background: #2b2140; border-radius: 4px; padding: 1px 6px; font-size: 11px; white-space: nowrap; }
+.bd-hint { color: #a5a2b6; margin-left: auto; }
+.bd-btn {
+  display: inline-flex; align-items: center; justify-content: center; background: transparent; color: #c9c6d6;
+  border: 1px solid #3a3848; border-radius: 4px; width: 22px; height: 20px; cursor: pointer; padding: 0;
+  pointer-events: auto; /* always clickable, even when Excalidraw has pointer events off for the card */
+}
+.bd-btn:hover { background: #2b2140; color: #fff; }
+.bd-first { margin-left: auto; }
+.bd-hint + .bd-btn { margin-left: 0; }
+.bd-body { flex: 1 1 auto; min-height: 0; position: relative; pointer-events: auto; overflow: auto; overscroll-behavior: contain; }
+
+.bd-model { width: 100%; height: 100%; background: radial-gradient(#262433, #0b0b10); --poster-color: transparent; }
+.bd-image { width: 100%; height: 100%; object-fit: contain; display: block; background: #0b0b10; }
+.bd-diff { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; background: #0d1117; }
+.bd-code { margin: 0; padding: 8px; font: 12px/1.45 ui-monospace, Consolas, monospace; color: #e6e6ef; background: #0d1117; min-height: 100%; box-sizing: border-box; white-space: pre; }
+.tok-c { color: #7d8590; } .tok-s { color: #a5d6ff; } .tok-n { color: #79c0ff; } .tok-k { color: #ff9bce; }
+.bd-doc, .bd-note { padding: 8px 10px; font-size: 13px; line-height: 1.45; user-select: text; }
+.bd-note { white-space: pre-wrap; overflow-wrap: anywhere; background: #1f1b2e; min-height: 100%; box-sizing: border-box; }
+.bd-missing { margin: 0; padding: 12px; text-align: center; }
+
+/* Enlarged view over everything. */
+.bd-overlay {
+  position: fixed; inset: 0; z-index: 1000; background: rgba(5, 5, 10, 0.78);
+  display: flex; align-items: center; justify-content: center;
+}
+.bd-overlay-card {
+  width: 92vw; height: 90vh; display: flex; flex-direction: column; background: #14141b;
+  border: 1px solid #8465cc; border-radius: 10px; overflow: hidden; color: #f2f1f7;
+}
+.bd-titlebar-large { flex-basis: 36px; font-size: 13px; }
+.bd-titlebar-large .bd-hint + .bd-btn { margin-left: 8px; }

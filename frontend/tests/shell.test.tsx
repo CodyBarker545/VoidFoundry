@@ -3,6 +3,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "../src/App";
 
+// The board itself is tested in board-persistence.test.tsx; here it is a stub that shows which session it was given.
+vi.mock("../src/board/Board", () => ({ default: (p: { projectId: string; sessionId: string }) => <p>Board of {p.projectId}/{p.sessionId}</p> }));
+
 // One fake server for the whole file: loaded once, every test runs against it, then it is closed.
 const base = "/api/projects/p/sessions";
 const row = (id: string, provider: string, model: string, created_at: string) => ({
@@ -79,6 +82,8 @@ test("the session screen: three columns, newest first, search, select, new sessi
   await screen.findByRole("heading", { name: "claude · sonnet" });
   expect(within(list).getByRole("button", { name: /claude/ }).getAttribute("aria-current")).toBe("true");
   expect(calls).toContain(base + "/mid");
+  // The board layer swaps to the opened session (and is only loaded once a session is open).
+  expect(await within(screen.getByRole("region", { name: "Board" })).findByText("Board of p/mid")).toBeTruthy();
 
   // New session returns to the form and clears the hash.
   fireEvent.click(screen.getByRole("button", { name: "New session" }));
