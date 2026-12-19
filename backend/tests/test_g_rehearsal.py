@@ -56,7 +56,7 @@ def audit_actions(client):
     return [(row["action"], row["subject_type"]) for row in reversed(rows)]
 
 
-def test_supervised_review_merge_and_rollback_on_a_disposable_repo(review_rig, passing_checks, spy, tmp_path):
+def test_supervised_review_merge_and_rollback_on_a_disposable_repo(review_rig, real_checks, spy, tmp_path):  # the one real-validation end to end
     root = review_rig.root
     outside = tmp_path / "outside"
     outside.mkdir()

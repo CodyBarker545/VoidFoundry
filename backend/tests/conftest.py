@@ -120,3 +120,12 @@ def schema_engine(schema_template: Path, tmp_path: Path) -> Iterator[Engine]:
         yield engine
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def real_checks():
+    """Opt a test into real validation (a child pytest per check) in the review-flow rigs. Without it
+    `review_rig` (backend/tests/test_review.py) returns a prepared passing result, so approval, asset, merge
+    and audit tests skip the subprocess. Request it, or mark the test with
+    `@pytest.mark.usefixtures("real_checks")`, wherever the test asserts about validation results,
+    correction rounds, failed validation, post-merge validation or re-validation."""

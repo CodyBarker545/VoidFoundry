@@ -41,6 +41,7 @@ def revert(r, iid, client=None):
     return (client or r["client"]).post(f"/api/projects/{r['pid']}/integrations/{iid}/revert")
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_merge_records_an_integration_and_validates_the_merge_commit(kept, review_rig):
     r = kept()
     before = lm.branch_tip(review_rig.root, target(review_rig.root))
@@ -73,6 +74,7 @@ def move_target_with_guard(review_rig):
     commit(review_rig.root, "guard test")
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_post_integration_validation_failure_is_recorded_and_not_reverted_by_default(kept, review_rig):
     r = kept()
     move_target_with_guard(review_rig)  # passes on the target, fails once the branch is merged
@@ -86,6 +88,7 @@ def test_post_integration_validation_failure_is_recorded_and_not_reverted_by_def
     assert (review_rig.root / "src" / "calc.py").read_text() == ADDED
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_revert_on_failure_reverts_automatically(kept, review_rig):
     r = kept()
     active = r["client"].app.state.active
@@ -163,6 +166,7 @@ def test_revert_route_is_guarded(kept, review_rig):
     assert revert(r, "0" * 36).status_code == 404
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_integration_branch_is_recorded_validated_and_rolled_back(kept, review_rig):
     r = kept()
     approve(r)
@@ -249,7 +253,7 @@ def test_detached_worktree_is_pruned_when_add_fails(repo, monkeypatch):
 # ---------------------------------------------------------------- escalation resolution
 
 @pytest.fixture
-def escalated(review_rig):
+def escalated(review_rig, real_checks):
     """A held task branch whose validation escalated (no correction rounds)."""
     def make():
         r = review_rig.run([[edit("src/calc.py", BROKEN)]], review=None, rounds=0)
@@ -379,6 +383,7 @@ def test_revert_refusals_are_recorded_and_the_target_is_unchanged(case, kept, re
     assert "_merge" not in git(["worktree", "list", "--porcelain"], cwd=root)
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_failed_revert_keeps_the_validation_outcome(kept, review_rig, monkeypatch):
     r, result, body = merged(kept, review_rig, guard=True)
     assert body["state"] == "validation_failed" and body["reason"] == "checks_failed"
@@ -395,6 +400,7 @@ def test_failed_revert_keeps_the_validation_outcome(kept, review_rig, monkeypatc
     assert done.json()["integration"]["revert_reason"] is None
 
 
+@pytest.mark.usefixtures("real_checks")
 def test_revert_on_failure_that_cannot_revert_stays_validation_failed(kept, review_rig, monkeypatch):
     r = kept()
     active = r["client"].app.state.active
