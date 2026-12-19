@@ -126,7 +126,7 @@ BIG_FILE = 50 * 1024 * 1024
 LISTED = 50
 GITIGNORE = "__pycache__/\nnode_modules/\n.venv/\n*.log\n.env\n"
 # State conflicts answer 409; everything else a refusal returns is 422.
-CONFLICTS = {"overlap", "name_conflict", "exists", "no_git", "no_marker", "refused_files", "catalog_changed"}
+CONFLICTS = {"overlap", "foundry_checkout", "name_conflict", "exists", "no_git", "no_marker", "refused_files", "catalog_changed"}
 
 
 class Refusal(Exception):
@@ -247,6 +247,15 @@ def pick_marker(root, template_marker):
     return next((m for m in MARKERS if (root / m).is_file()), None)
 
 
+def common_dir(root):
+    """Resolved `git rev-parse --git-common-dir` of a folder, read-only; None if it is no repository."""
+    try:
+        out = git(["rev-parse", "--git-common-dir"], cwd=root, timeout=10).strip()
+        return os.path.normcase(str((Path(root) / out).resolve(strict=True)))
+    except (GitError, OSError, subprocess.SubprocessError):
+        return None
+
+
 def examine(session, state, data):
     """Everything link/new checks, shared by preview and register. Writes nothing."""
     facts = dict(path=None, exists=False, is_dir=False, git=None, files=0, refused_files=[], marker=None,
@@ -285,6 +294,10 @@ def examine(session, state, data):
     facts["overlaps"] = [str(p) for p in reserved if projects.overlaps(root, p)]
     if facts["overlaps"]:
         problems.append("overlap")
+    if not new and os.path.lexists(root / ".git"):
+        ours = common_dir(projects.ROOT)
+        if ours is not None and common_dir(root) == ours:
+            problems.append("foundry_checkout")
     if any(p.name.casefold() == data.name.casefold() for p in state.projects):
         problems.append("name_conflict")
     if new:
