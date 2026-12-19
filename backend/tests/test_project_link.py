@@ -438,3 +438,89 @@ def test_session_is_refused_when_the_work_switch_is_off(app):
         assert c.get(sessions).json()["enabled"] is False
         r = c.post(sessions, json=dict(provider="claude", mode="ask"))
         assert (r.status_code, r.json()["detail"]["code"]) == (409, "disabled")
+
+
+# ---------------------------------------------------------------- review fixes
+
+def test_failure_after_the_catalog_is_replaced_keeps_the_folder(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("index failed")
+
+    with build() as c:
+        monkeypatch.setattr(onboarding, "index_for", broken)
+        with pytest.raises(RuntimeError, match="index failed"):
+            c.post("/api/projects/register", json=link(folder, init_git=True))
+    assert (folder / ".git").is_dir() and (folder / "README.md").exists()
+    assert catalog_entry(catalog, "Linked")["root"] == str(folder)
+
+
+def test_failure_after_the_catalog_is_replaced_keeps_a_new_folder(app, monkeypatch):
+    base, catalog, build, _ = app
+    parent = base / "parent"
+    parent.mkdir()
+    with build() as c:
+        monkeypatch.setattr(onboarding, "index_for", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+        with pytest.raises(RuntimeError):
+            c.post("/api/projects/register", json=fresh(parent))
+    assert (parent / "fresh" / ".git").is_dir()
+    assert catalog_entry(catalog, "Fresh Game")["marker"] == "README.md"
+
+
+def test_only_the_last_path_component_is_scanned_for_secrets(app):
+    base, _, build, _ = app
+    repo = repo_at(base / "password=hunter22x" / "proj")
+    with build() as c:
+        ok(c, **link(repo))
+        r = c.post("/api/projects/register", json={**link(repo), "name": "Two"})
+        assert error(r) == "overlap"
+    bad = repo_at(base / "other" / "password=hunter22x")
+    with build() as c:
+        r = c.post("/api/projects/register", json={**link(bad), "name": "Three"})
+        assert (r.status_code, error(r)) == (422, "secret_name")
+
+
+@pytest.mark.parametrize("failure", ["error", "timeout"])
+def test_git_failure_is_a_coded_refusal_after_undo(app, monkeypatch, failure):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    before, text = tree(folder), catalog.read_bytes()
+    real = onboarding.git
+
+    def flaky(args, **kwargs):
+        if "commit" in args:
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("git", 1)
+            raise onboarding.GitError("git commit failed")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(onboarding, "git", flaky)
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (422, "git_failed")
+        assert r.json()["detail"]["detail"] == "Git could not save the first commit."
+    assert tree(folder) == before and catalog.read_bytes() == text
+
+
+def test_target_is_rechecked_right_before_the_first_write(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    elsewhere = plain(base / "elsewhere", {"README.md": "y"})
+    real = onboarding.examine
+
+    def swapped(*args, **kwargs):
+        facts = real(*args, **kwargs)
+        (folder / "README.md").unlink()
+        folder.rmdir()
+        made = subprocess.run(["cmd", "/c", "mklink", "/J", str(folder), str(elsewhere)], capture_output=True)
+        if made.returncode != 0:
+            pytest.skip("junctions cannot be created here")
+        return facts
+
+    monkeypatch.setattr(onboarding, "examine", swapped)
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (422, "link")
+    assert not (elsewhere / ".git").exists()

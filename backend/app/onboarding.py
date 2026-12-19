@@ -1,6 +1,7 @@
 """Operator-only registrations and versioned approved sources."""
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -263,7 +264,7 @@ def examine(session, state, data):
     if facts["protected"]:
         problems.append("protected_location")
         return facts
-    if find_secret(data.name) or find_secret(facts["path"]):
+    if find_secret(data.name) or find_secret(PureWindowsPath(facts["path"]).name):
         problems.append("secret_name")
         return facts
     if data.template is not None:
@@ -363,6 +364,12 @@ def initialize(root, name, new):
             raise Refusal("refused_files", "files that must not be committed", bad[:LISTED])
         git(["-c", "user.name=Void Foundry", "-c", "user.email=foundry@localhost",
              "commit", "-q", "-m", "Initial commit (Void Foundry)"], cwd=root, timeout=120)
+    except Refusal:
+        undo()
+        raise
+    except (GitError, subprocess.SubprocessError, OSError):
+        undo()
+        raise Refusal("git_failed", "Git could not save the first commit.") from None
     except BaseException:
         undo()
         raise
@@ -383,6 +390,18 @@ def grant(data, chosen):
     return fields
 
 
+def recheck(root, new):
+    """Soundness again right before the first write, to narrow a link or junction swap."""
+    problems = []
+    base = sound(root.parent if new else root, problems)
+    if base is None:
+        raise Refusal(problems[0])
+    if protected(str(base), ancestors=not new) or (new and os.path.lexists(root)):
+        raise Refusal("protected_location" if protected(str(base), ancestors=not new) else "exists")
+    if base != (root.parent if new else root):
+        raise Refusal("link")
+
+
 def add(session, state, data):
     if not data.confirmed:
         raise Refusal("not_confirmed", "the registration was not confirmed")
@@ -400,14 +419,20 @@ def add(session, state, data):
     fields = grant(data, chosen)
     marker = facts["marker"]
     spec = projects.ProjectSpec(root=root, name=data.name, marker=marker, **fields)
+    recheck(root, new)
     undo = None
     if not facts["has_git"]:
         undo = initialize(root, data.name, new)
+    registered = []
     try:
         projects.verify_root(spec)
-        result = finish(session, state, spec, set(fields), raw, path, chosen)
+        result = finish(session, state, spec, set(fields), raw, path, chosen, registered)
     except BaseException as exc:
         session.rollback()
+        if registered:
+            # The catalog already lists the project: keep the folder and surface the error.
+            logging.getLogger(__name__).exception("project %s registered but live state failed", data.name)
+            raise
         if undo:
             undo()
         if isinstance(exc, PermissionError):
@@ -451,7 +476,7 @@ def register(session, state, data):
     return finish(session, state, spec, set(defaults), raw, path, chosen)
 
 
-def finish(session, state, spec, included, raw, path, chosen):
+def finish(session, state, spec, included, raw, path, chosen, registered=None):
     """Shared tail: the database row, the atomic catalog append and the live state."""
     root = spec.root
     row = db.Project(name=spec.name, path=str(root), is_default=False)
@@ -466,6 +491,8 @@ def finish(session, state, spec, included, raw, path, chosen):
         if path.read_bytes() != raw:
             raise Refusal("catalog_changed", "the project catalog changed on disk; reload and retry")
         os.replace(tmp.name, path)
+        if registered is not None:
+            registered.append(True)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
     pid = row.id
