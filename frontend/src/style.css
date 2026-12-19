@@ -65,7 +65,7 @@
      .danger       destructive action (red outline button)
      .error        on p/div/ul: danger callout box; on span/small: red text
      .warn         on p/div/ul: warning callout box; on span/small: amber text
-     .notice       on p/div/ul: info callout box; on span: info text
+     .notice       on p/div/ul: purple attention callout (not an error or warning); on span: accent text
      .ok           success text colour (on .dot: green status dot)
      .empty        empty state: muted, centred, dashed outline
      .row          a clickable list row inside a panel (agent registry)
@@ -708,7 +708,7 @@ section .panel {
   color: var(--warning-fg);
 }
 .notice {
-  color: var(--info-fg);
+  color: var(--accent);
 }
 .ok {
   color: var(--success-fg);
@@ -737,8 +737,9 @@ section .panel {
   border-color: var(--warning-border);
 }
 :is(p, div, ul, ol).notice {
-  background: var(--info-bg);
-  border-color: var(--info-border);
+  background: var(--accent-subtle);
+  color: var(--on-accent-subtle);
+  border-color: var(--accent-subtle-border);
 }
 :is(p, div, ul, ol):is(.error, .warn, .notice) + :is(p, div, ul, ol):is(.error, .warn, .notice) {
   margin-top: var(--space-2);
