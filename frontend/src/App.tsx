@@ -375,10 +375,10 @@ export default function App() {
         </article>
       </main>
       {adding && <AddProject initialMode={adding} onClose={() => setAdding(null)} onAdded={async id => {
+        await workspace.refetch();
         localStorage.setItem("vf.project", id);
         selectProject(id);
         setTaskRun("");
-        await workspace.refetch();
       }} />}
     </div>
   );

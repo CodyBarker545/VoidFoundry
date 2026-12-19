@@ -84,11 +84,21 @@ test("no Git: the Git checkbox gates Add and init_git follows it", async () => {
   const add = screen.getByRole("button", { name: "Add project" }) as HTMLButtonElement;
   fireEvent.click(screen.getByLabelText(/I confirm adding this project/));
   expect(add.disabled).toBe(true); // confirm alone is not enough
+  expect(add.disabled).toBe(true);
+  // Ticking Git setup re-runs the preview with init_git true and clears the confirmation.
   fireEvent.click(screen.getByLabelText("Set up Git and save the current files as a first commit"));
+  await waitFor(() => expect(calls.length).toBe(2));
+  expect(calls[1].path).toBe("/api/projects/register/preview");
+  expect(calls[1].body.init_git).toBe(true);
+  await within(dlg).findByText("No Git yet");
+  expect((screen.getByLabelText("Set up Git and save the current files as a first commit") as HTMLInputElement).checked).toBe(true);
+  expect(add.disabled).toBe(true);
+  fireEvent.click(screen.getByLabelText(/I confirm adding this project/));
   expect(add.disabled).toBe(false);
   fireEvent.click(add);
-  await waitFor(() => expect(calls.length).toBe(2));
-  expect(calls[1].body.init_git).toBe(true);
+  await waitFor(() => expect(calls.length).toBe(3));
+  expect(calls[2].path).toBe("/api/projects/register");
+  expect(calls[2].body.init_git).toBe(true);
   expect(calls[0].body.init_git).toBe(false);
 });
 
