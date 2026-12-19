@@ -2,9 +2,12 @@
 import base64
 import json
 import logging
+import sys
 import uuid
 from hashlib import sha256
+from pathlib import Path
 
+from .. import board_mcp
 from ..events import event
 from ..local import is_push
 from ..scope import normalize, protected
@@ -22,6 +25,13 @@ TOOLS = {"Bash": "shell", "Read": "read", "Glob": "search", "Grep": "search", "E
 TOKENS = {k: k for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                          "cache_read_input_tokens")}
 IMAGES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+# T-DIR-5: the platform's own board tools (backend/app/board_mcp.py); posting changes nothing in the project.
+BOARD_TOOLS = {f"mcp__foundry__{name}" for name in board_mcp.TOOLS}
+
+
+def board_config() -> str:
+    server = dict(command=sys.executable, args=["-I", "-S", str(Path(board_mcp.__file__).resolve())])
+    return json.dumps(dict(mcpServers=dict(foundry=server)), separators=(",", ":"))
 
 
 class ClaudeAdapter(Wire):
@@ -66,6 +76,9 @@ class ClaudeAdapter(Wire):
             # The operator's own settings, sign-in and MCP servers load as usual (C22); the
             # platform only adds push denial on top. Claude has no OS sandbox on Windows.
             settings = {"permissions": {"deny": PUSH_DENY}}
+            # T-DIR-5: the Foundry board tools, added to (never replacing) the operator's MCP servers;
+            # no --strict-mcp-config here. Inline JSON, so there is no file to clean up.
+            argv.extend(["--mcp-config", board_config()])
         else:
             require(ctx.mode != "full")
             settings = {"sandbox": {"enabled": True, "failIfUnavailable": True,
@@ -123,6 +136,14 @@ class ClaudeAdapter(Wire):
             return event("provider.other", method=string(req["subtype"]), denied=True)
         tool, data = string(req["tool_name"]), req["input"]
         require(isinstance(data, dict))
+        if ctx.local and tool in BOARD_TOOLS:
+            # Posting to the board changes nothing in the project: allowed without asking, in every
+            # mode (Plan too). The call is still validated by the server and again before it is recorded.
+            result = (dict(behavior="deny", message="Denied: the session is being cancelled") if ctx.cancel.is_set()
+                      else dict(behavior="allow", updatedInput=data))
+            self.write(dict(type="control_response", response=dict(subtype="success", request_id=key,
+                                                                  response=result)))
+            return None
         details = {"call_id": identifier(req["tool_use_id"])}
         eligible = ctx.mode != "plan" and not ctx.cancel.is_set() and not find_secret(json.dumps(data))
         message = "Denied by platform policy"
@@ -225,7 +246,7 @@ class ClaudeAdapter(Wire):
                 key, name, data = identifier(block["id"]), string(block["name"]), block["input"]
                 require(key not in calls and isinstance(data, dict))
                 tool = "mcp" if name.startswith("mcp__") else TOOLS.get(name, "other")
-                calls[key] = (tool, data)
+                calls[key] = (tool, data, name)
                 yield event("tool.started", tool=tool, call_id=key, summary=data.get("command") or name)
                 if tool == "todo":
                     yield event("plan.updated", items=[dict(content=i["content"], status=i["status"])
@@ -241,7 +262,7 @@ class ClaudeAdapter(Wire):
             if block["type"] != "tool_result":
                 continue
             key = identifier(block["tool_use_id"])
-            tool, data = calls.pop(key)
+            tool, data, name = calls.pop(key)
             content = block.get("content", "")
             if isinstance(content, list):
                 content = "\n".join(i["text"] for i in content if i["type"] == "text")
@@ -252,6 +273,11 @@ class ClaudeAdapter(Wire):
             yield event("tool.completed", call_id=key, status="failed" if failed else "completed")
             if not failed and tool in ("edit", "write"):
                 yield event("file.changed", path=relative(ctx, data["file_path"]), change=tool)
+            if not failed and ctx.local and name in BOARD_TOOLS:
+                try:  # only validated fields; a call the server refused already told the agent
+                    yield event("board.posted", **board_mcp.validate_call(name.removeprefix("mcp__foundry__"), data))
+                except ValueError:
+                    pass
 
     def clear_images(self):
         self.images.clear()

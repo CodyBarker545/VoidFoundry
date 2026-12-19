@@ -1,0 +1,205 @@
+"""T-DIR-5a: files dropped onto a board are typed by their bytes, cleaned, stored by Foundry and served back.
+
+One app, one database and a few sessions at module scope (docs/TESTING.md rule 4). No model, no Git, no
+worker. Uploads are sent with httpx's own multipart encoder (python-multipart is not a dependency)."""
+import io
+import struct
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+from PIL.PngImagePlugin import PngInfo
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app import boards
+from backend.app import database as db
+from backend.app.main import create
+from backend.app.providers import Mock
+from backend.tests.conftest import schema_copy
+from backend.tests.test_orchestration import HEADERS
+
+GLB = b"glTF" + struct.pack("<II", 2, 24) + bytes(16)
+
+
+@pytest.fixture(scope="module")
+def rig(schema_template, tmp_path_factory):
+    base = tmp_path_factory.mktemp("board-uploads")
+    engine = schema_copy(schema_template, base / "uploads.db")
+    with TestClient(create(engine, {"mock": Mock()}), base_url="http://localhost", headers=HEADERS) as client:
+        with Session(engine) as s, s.begin():
+            pid = s.scalar(select(db.Project.id))
+            other = db.Project(name="Other", path="/not/active")
+            s.add(other)
+            s.flush()
+            make = lambda project: db.AgentSession(  # noqa: E731
+                project_id=project, driver="human", provider="mock", mode="edit", state="active",
+                base_revision="b", policy_hash="p")
+            rows = dict(a=make(pid), b=make(pid), caps=make(pid), bytes=make(pid), foreign=make(other.id))
+            s.add_all(rows.values())
+            s.flush()
+            sids = {name: row.id for name, row in rows.items()}
+        yield dict(client=client, engine=engine, pid=pid, sids=sids, root=base)
+    engine.dispose()
+
+
+def url(rig, name="a", tail=""):
+    return f"/api/projects/{rig['pid']}/sessions/{rig['sids'][name]}/board/uploads{tail}"
+
+
+def send(rig, name, filename, data, session="a", **fields):
+    return rig["client"].post(url(rig, session), files={"file": (filename, data, name)}, data=fields)
+
+
+def png(**info):
+    out, meta = io.BytesIO(), PngInfo()
+    for key, value in info.items():
+        meta.add_text(key, value)
+    Image.new("RGB", (40, 30), (200, 10, 10)).save(out, "PNG", pnginfo=meta)
+    return out.getvalue()
+
+
+def alpha_png():
+    out = io.BytesIO()
+    Image.new("RGBA", (8, 8), (0, 0, 0, 0)).save(out, "PNG")
+    return out.getvalue()
+
+
+def jpeg_with_exif():
+    exif = Image.Exif()
+    exif[0x010E] = "SECRET-CAMERA-NOTE"
+    out = io.BytesIO()
+    Image.new("RGB", (40, 30), (10, 200, 10)).save(out, "JPEG", exif=exif)
+    return out.getvalue()
+
+
+def test_each_type_is_stored_and_served_with_the_safe_headers(rig):
+    c = rig["client"]
+    cases = [("sprite.png", png(), "image/jpeg", "image"),  # opaque: the attachment pipeline stores JPEG
+             ("alpha.png", alpha_png(), "image/png", "image"), ("photo.jpg", jpeg_with_exif(), "image/jpeg", "image"),
+             ("model.glb", GLB, "model/gltf-binary", "model"), ("notes.md", "# héllo\n".encode(), "text/markdown", "document"),
+             ("plain.txt", b"just text", "text/plain", "document")]
+    out, gif, webp = io.BytesIO(), io.BytesIO(), io.BytesIO()
+    Image.new("P", (8, 8)).save(gif, "GIF")
+    Image.new("RGB", (8, 8)).save(webp, "WEBP")
+    cases += [("anim.gif", gif.getvalue(), None, "image"), ("pic.webp", webp.getvalue(), None, "image")]
+    for name, data, media, kind in cases:
+        r = send(rig, "application/octet-stream", name, data, x="12.5", y="-40")  # the declared type is never used
+        assert r.status_code == 201, (name, r.text)
+        item = r.json()
+        assert item["origin"] == "human" and item["kind"] == kind and item["title"] == name
+        assert (item["x"], item["y"]) == (12.5, -40.0) and item["hidden"] is False
+        content = item["content"]
+        assert set(content) == {"upload", "media_type", "name", "bytes"} and content["name"] == name
+        if media:
+            assert content["media_type"] == media
+        sha = content["upload"]
+        got = c.get(url(rig, "a", f"/{sha}"))
+        assert got.status_code == 200 and got.content and len(got.content) == content["bytes"]
+        served = "text/plain; charset=utf-8" if kind == "document" else content["media_type"]
+        assert got.headers["content-type"] == served
+        assert got.headers["x-content-type-options"] == "nosniff"
+        assert got.headers["content-security-policy"] == "sandbox; default-src 'none'"
+        assert got.headers["content-disposition"] == "inline"
+        assert got.headers["cache-control"] == "private, max-age=3600"
+        stored = rig["root"] / "board-uploads" / rig["sids"]["a"] / f"{sha}.{boards.UPLOAD_TYPES[content['media_type']][0]}"
+        assert stored.read_bytes() == got.content
+    assert [i["title"] for i in c.get(f"/api/projects/{rig['pid']}/sessions/{rig['sids']['a']}/board").json()["items"]][:2] \
+        == ["sprite.png", "alpha.png"]
+
+
+def test_images_are_re_encoded_without_metadata(rig):
+    secret = "SECRET-TEXT-CHUNK"
+    original = png(Comment=secret)
+    assert secret.encode() in original
+    item = send(rig, "image/png", "m.png", original).json()
+    kept = rig["client"].get(url(rig, "a", f"/{item['content']['upload']}")).content
+    assert secret.encode() not in kept and Image.open(io.BytesIO(kept)).size == (40, 30)
+    jpg = jpeg_with_exif()
+    assert b"SECRET-CAMERA-NOTE" in jpg
+    item = send(rig, "image/jpeg", "m.jpg", jpg).json()
+    kept = rig["client"].get(url(rig, "a", f"/{item['content']['upload']}")).content
+    assert b"SECRET-CAMERA-NOTE" not in kept and not Image.open(io.BytesIO(kept)).getexif()
+
+
+def test_what_is_refused(rig):
+    bad_utf8, nul = b"caf\xe9", b"a\x00b"
+    refused = [("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), ("page.html", b"<html><script>1</script></html>"),
+               ("page.txt.html", b"<html></html>"), ("bad.md", bad_utf8), ("nul.txt", nul), ("data.bin", b"\x00\x01\x02"),
+               ("fake.png", b"this is not a png"), ("empty.png", b""), ("v1.glb", b"glTF" + struct.pack("<II", 1, 24) + bytes(16)),
+               ("short.glb", b"glTF\x02\x00"), ("model.gltf", b'{"asset":{"version":"2.0"}}'),
+               ("truncated.png", b"\x89PNG\r\n\x1a\nxx"), ("x.exe", b"MZ\x90\x00")]
+    for name, data in refused:
+        r = send(rig, "image/png", name, data)  # a declared image type does not help
+        assert r.status_code == 415, (name, r.status_code)
+    # content that is a real type under a name that says another: refused, not guessed
+    assert send(rig, "model/gltf-binary", "really-a-png.glb", png()).status_code == 415
+    assert send(rig, "image/png", "really-a-glb.png", GLB).status_code == 415
+    with Session(rig["engine"]) as s:  # nothing refused was kept
+        assert not [i for i in s.scalars(select(db.BoardItem)) if i.title in {n for n, _ in refused}]
+
+
+def test_malformed_requests(rig):
+    c = rig["client"]
+    assert c.post(url(rig), json={}).status_code == 422                       # not multipart
+    assert c.post(url(rig), files={"other": ("a.txt", b"x")}).status_code == 422  # no file part
+    assert send(rig, "text/plain", "a.txt", b"x", x="nan").status_code == 422
+    assert send(rig, "text/plain", "a.txt", b"x", x="1e9").status_code == 422
+    assert send(rig, "text/plain", "a.txt", b"x", z="1").status_code == 422
+    assert c.post(url(rig), files=[("file", ("a.txt", b"x")), ("file", ("b.txt", b"y"))]).status_code == 422
+    # the name is sanitised: no directories, no control characters, at most 200 characters
+    item = send(rig, "text/plain", "..\\..\\evil/\x07name" + "n" * 300 + ".txt", b"x").json()
+    assert "/" not in item["title"] and "\\" not in item["title"] and "\x07" not in item["title"] and len(item["title"]) <= 200
+    # a card with no position goes to the right of what is on the board
+    first, second = send(rig, "text/plain", "p1.txt", b"1", session="b").json(), send(rig, "text/plain", "p2.txt", b"2", session="b").json()
+    assert (first["x"], first["y"]) == (0.0, 0.0) and second["x"] == first["x"] + first["width"] + boards.GAP
+
+
+def test_guard_ownership_and_isolation_between_sessions(rig):
+    c = rig["client"]
+    item = send(rig, "image/png", "mine.png", png()).json()
+    sha = item["content"]["upload"]
+    assert c.post(url(rig), files={"file": ("a.txt", b"x")}, headers={"origin": "http://evil.example"}).status_code == 403
+    assert c.get(url(rig, "a", f"/{sha}"), headers={"x-void-foundry": "nope"}).status_code == 403
+    assert c.get(url(rig, "b", f"/{sha}")).status_code == 404      # another session's file, same project
+    assert c.get(url(rig, "foreign", f"/{sha}")).status_code == 404
+    assert c.post(url(rig, "foreign"), files={"file": ("a.txt", b"x")}).status_code == 404  # session of another project
+    assert c.post(f"/api/projects/{rig['pid']}/sessions/nope/board/uploads", files={"file": ("a.txt", b"x")}).status_code == 404
+    for odd in ("0" * 64, "A" * 64, "x", "../x", "1" * 63):
+        assert c.get(url(rig, "a", f"/{odd}")).status_code == 404
+    # the same bytes in session b are not served until session b has its own item for them
+    assert send(rig, "image/png", "mine.png", png(), session="b").status_code == 201
+    assert c.get(url(rig, "b", f"/{sha}")).status_code == 200
+    # clients still cannot make file-backed or upload-backed items through the item route
+    for content in (dict(upload=sha, media_type="image/png", name="x", bytes=1), dict(path="a.png", revision="a" * 40)):
+        r = c.post(f"/api/projects/{rig['pid']}/sessions/{rig['sids']['a']}/board/items", json=dict(
+            kind="image", title="x", content=content, x=0, y=0, width=100, height=100))
+        assert r.status_code == 422
+
+
+def test_size_limit(rig):
+    big = b"a" * (boards.MAX_UPLOAD + 1)
+    r = send(rig, "text/plain", "big.txt", big)
+    assert r.status_code == 413 and r.json()["detail"]["limit"] == boards.MAX_UPLOAD
+    assert send(rig, "text/plain", "fits.txt", b"a" * (boards.MAX_UPLOAD - 100)).status_code == 201
+
+
+def test_per_session_caps(rig):
+    c, engine = rig["client"], rig["engine"]
+    sid = rig["sids"]["caps"]
+    with Session(engine) as s, s.begin():  # 199 uploads already, then one more through the route
+        for n in range(boards.MAX_UPLOADS - 1):
+            s.add(db.BoardItem(session_id=sid, kind="document", title=f"u{n}", origin="human", source={},
+                               content=dict(upload=f"{n:064x}", media_type="text/plain", name="u", bytes=1),
+                               x=0, y=0, width=100, height=100, z=n, hidden=False))
+    assert send(rig, "text/plain", "last.txt", b"last", session="caps").status_code == 201
+    r = send(rig, "text/plain", "over.txt", b"over", session="caps")
+    assert r.status_code == 409 and r.json()["detail"] == dict(code="too_many", limit=boards.MAX_UPLOADS)
+    # the byte total: 500 MiB already stored in another session, one more byte over
+    sid = rig["sids"]["bytes"]
+    with Session(engine) as s, s.begin():
+        s.add(db.BoardItem(session_id=sid, kind="model", title="huge", origin="human", source={},
+                           content=dict(upload="f" * 64, media_type="model/gltf-binary", name="h", bytes=boards.MAX_UPLOAD_TOTAL - 3),
+                           x=0, y=0, width=100, height=100, z=0, hidden=False))
+    assert send(rig, "text/plain", "fits.txt", b"abc", session="bytes").status_code == 201
+    assert send(rig, "text/plain", "over.txt", b"a", session="bytes").status_code == 409

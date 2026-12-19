@@ -6,8 +6,13 @@ now; files and models from T-DIR-4). Items are never deleted: hiding is the dele
 sessions keep a rearrangeable board.
 """
 import json
+import math
+import os
+import re
 import logging
 import subprocess
+import tempfile
+from email.message import Message
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -15,9 +20,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from sqlalchemy import select, update
 from fastapi import Query, Response
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from . import attachments, board_mcp
 from . import database as db
 from .chat import guard
 from .gitsafe import GitError
@@ -31,6 +38,7 @@ MAX_SCENE_BYTES = 1024 * 1024
 MAX_ITEMS = 500
 MAX_TEXT = 200_000
 INLINE_KINDS = ("note", "code", "diff", "document")
+KINDS = INLINE_KINDS + ("model", "image", "compare")  # every kind a card can have (compare: T-DIR-5 before and after)
 
 # T-DIR-4: items made from changed files, and serving those files.
 MAX_AUTO_ITEMS = 300
@@ -74,9 +82,37 @@ def checkpoints(s: Session, session_id: str) -> list[dict]:
             prompt = text[:MAX_PROMPT] if isinstance(text, str) else None
         elif (isinstance(data.get("checkpoint"), int) and isinstance(data.get("tree"), str)
               and REV.fullmatch(data["tree"])):
-            found.append(dict(number=data["checkpoint"], turn=data.get("turn") if isinstance(data.get("turn"), int)
+            found.append(dict(number=data["checkpoint"], sequence=event.sequence,
+                              turn=data.get("turn") if isinstance(data.get("turn"), int)
                               else None, tree=data["tree"], prompt=prompt))
     return sorted(found, key=lambda c: c["number"])
+
+
+def post_card(data: dict, c: dict, start: str | None):
+    """(kind, title, content, source) for one `board.posted` event at checkpoint `c`, or None when the
+    recorded post does not hold up (it was validated by the adapter, but the record is read as data)."""
+    try:
+        fields = board_mcp.validate_call(data.get("tool"), {k: v for k, v in data.items() if k != "tool"})
+    except ValueError:
+        return None
+    title, tree = fields["title"][:200], c["tree"]
+    source = dict(turn=c["turn"], prompt=c["prompt"], path=None, revision=tree)
+    if "before" in fields:
+        origin = start if fields["before_from"] == "session_start" else tree
+        if not origin or not REV.fullmatch(origin) or protected(fields["before"]) or protected(fields["after"]):
+            return None
+        source["path"] = fields["after"]
+        return ("compare", title, dict(before=dict(path=fields["before"], revision=origin),
+                                       after=dict(path=fields["after"], revision=tree)), source)
+    if "text" in fields:
+        return "note", title, dict(text=fields["text"]), source
+    path = fields["path"]
+    if protected(path):
+        return None
+    given = fields.get("kind")
+    kind = given if given in ("code", "document", "image", "model") else kind_for(path) or "document"
+    source["path"] = path
+    return kind, title, dict(path=path, revision=tree, previous=None), source
 
 
 def derive(engine, session_id: str, repo) -> None:
@@ -88,10 +124,14 @@ def derive(engine, session_id: str, repo) -> None:
         last = board.auto_checkpoint if board else 0
         cps = checkpoints(s, session_id)
         start = row.start_tree if row else None
+        # T-DIR-5: the agent's own posts, in recorded order (id and sequence of the event)
+        posts = [(e.id, e.sequence, e.data) for e in s.scalars(
+            select(db.SessionEvent).filter_by(session_id=session_id, kind="board.posted")
+            .order_by(db.SessionEvent.sequence)) if isinstance(e.data, dict)]
     pending = [(i, c) for i, c in enumerate(cps) if c["number"] > last]
     if not pending:
         return
-    plan = []  # (checkpoint, previous tree, [(status, path)])
+    plan = []  # (checkpoint, previous tree, [(status, path)], [posts of this turn])
     for i, c in pending:
         previous = cps[i - 1]["tree"] if i else start
         paths = []
@@ -109,10 +149,11 @@ def derive(engine, session_id: str, repo) -> None:
                     break
                 log.warning("board: checkpoint %s of session %s has no tree any more; skipped",
                             c["number"], session_id)
-        plan.append((c, previous, paths))
+        before = cps[i - 1]["sequence"] if i else 0
+        plan.append((c, previous, paths, [p for p in posts if before < p[1] <= c["sequence"]]))
     if not plan:
         return
-    newest = max(c["number"] for c, _, _ in plan)
+    newest = max(c["number"] for c, _, _, _ in plan)
     with Session(engine) as s:
         try:
             if board is None:
@@ -129,7 +170,7 @@ def derive(engine, session_id: str, repo) -> None:
             right = max((i.x + i.width for i in items), default=None)
             z = max((i.z for i in items), default=-1)
             columns, warned = {}, False
-            for c, previous, paths in plan:
+            for c, previous, paths, made in plan:
                 turn = c["turn"]
                 for status, path in paths:
                     kind = kind_for(path)
@@ -162,6 +203,32 @@ def derive(engine, session_id: str, repo) -> None:
                     right = column[0] + width if right is None else max(right, column[0] + width)
                     s.add(item)
                     by_key[path] = item
+                for event_id, _, data in made:  # the agent's posts go below this turn's automatic cards
+                    key = f"post:{event_id}"
+                    if key in by_key:
+                        continue
+                    shown = post_card(data, c, start)
+                    if shown is None:
+                        continue
+                    if len(by_key) >= MAX_AUTO_ITEMS:
+                        if not warned:
+                            log.warning("board: session %s has %d automatic items; more are skipped",
+                                        session_id, MAX_AUTO_ITEMS)
+                            warned = True
+                        continue
+                    kind, title, content, source = shown
+                    if turn not in columns:
+                        columns[turn] = [0.0 if right is None else right + GAP, 0.0]
+                    column = columns[turn]
+                    width = 360 if kind in ("model", "image") else 400
+                    z += 1
+                    item = db.BoardItem(session_id=session_id, kind=kind, title=title, origin="agent",
+                                        source=source, content=content, x=column[0], y=column[1],
+                                        width=width, height=CARD_HEIGHT, z=z, hidden=False, auto_key=key)
+                    column[1] += CARD_HEIGHT + GAP
+                    right = column[0] + width if right is None else max(right, column[0] + width)
+                    s.add(item)
+                    by_key[key] = item
             s.commit()
         except (IntegrityError, OperationalError):
             s.rollback()  # another reader got there first: the caller re-reads what it wrote
@@ -241,6 +308,146 @@ async def finite_json(request: Request):
             if isinstance(exc, json.JSONDecodeError):
                 return  # malformed JSON: left to the normal 422
             raise HTTPException(422, "numbers must be finite") from None
+
+
+# ---- T-DIR-5: files the human drops onto the board. Stored by Foundry beside the database, never in the project.
+MAX_UPLOAD = 25 * 1024 * 1024
+MAX_UPLOADS = 200
+MAX_UPLOAD_TOTAL = 500 * 1024 * 1024
+MAX_PARTS = 8
+# What an item's `content.upload` file is served as, by the type its content proved to be.
+UPLOAD_TYPES = {"image/png": ("png", "image"), "image/jpeg": ("jpg", "image"), "image/gif": ("gif", "image"),
+                "image/webp": ("webp", "image"), "model/gltf-binary": ("glb", "model"),
+                "text/markdown": ("md", "document"), "text/plain": ("txt", "document")}
+SERVED_AS = {"text/markdown": "text/plain; charset=utf-8", "text/plain": "text/plain; charset=utf-8"}
+NAME_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+            ".webp": "image/webp", ".glb": "model/gltf-binary", ".md": "text/markdown", ".txt": "text/plain"}
+SHA = re.compile(r"[0-9a-f]{64}")
+
+
+class UploadError(Exception):
+    def __init__(self, status: int, code: str):
+        super().__init__(code)
+        self.status, self.code = status, code
+
+
+def sniff(name: str, data: bytes) -> str:
+    """The media type the bytes prove, never the client's declared type; UploadError(415) otherwise."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        found = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        found = "image/jpeg"
+    elif data[:6] in (b"GIF87a", b"GIF89a"):
+        found = "image/gif"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        found = "image/webp"
+    elif data[:4] == b"glTF":
+        if len(data) < 12 or int.from_bytes(data[4:8], "little") != 2 or int.from_bytes(data[8:12], "little") > len(data):
+            raise UploadError(415, "unsupported_type")
+        found = "model/gltf-binary"
+    else:
+        found = NAME_EXT.get(PurePosixPath(name.lower()).suffix)
+        if found not in ("text/markdown", "text/plain") or b"\x00" in data:
+            raise UploadError(415, "unsupported_type")
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise UploadError(415, "unsupported_type") from None
+        return found
+    named = NAME_EXT.get(PurePosixPath(name.lower()).suffix)
+    if named is not None and named != found:  # a .png that is not a PNG, a .glb that is an image
+        raise UploadError(415, "type_mismatch")
+    return found
+
+
+def clean_name(raw: str | None) -> str:
+    base = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
+    base = "".join(ch for ch in base if ch.isprintable()).strip()
+    return base or "upload"  # not cut here: the extension still decides what a text file is
+
+
+def multipart(content_type: str, body: bytes) -> list[tuple[dict, bytes]]:
+    """[(Content-Disposition fields, bytes)] of a multipart/form-data body, parsed with the standard
+    library (python-multipart is not a dependency). Strict: anything odd is a 422."""
+    head = Message()
+    head["content-type"] = content_type
+    boundary = head.get_param("boundary")
+    if head.get_content_type() != "multipart/form-data" or not isinstance(boundary, str) \
+            or not 1 <= len(boundary) <= 70:
+        raise UploadError(422, "not_multipart")
+    marker = b"--" + boundary.encode("latin-1", "replace")
+    pieces = body.split(marker)
+    if len(pieces) < 3 or not pieces[-1].startswith(b"--") or len(pieces) - 2 > MAX_PARTS:
+        raise UploadError(422, "malformed")
+    parts = []
+    for piece in pieces[1:-1]:
+        if not piece.startswith(b"\r\n"):
+            raise UploadError(422, "malformed")
+        piece = piece[2:]
+        raw, gap, value = piece.partition(b"\r\n\r\n")
+        if not gap or not value.endswith(b"\r\n"):
+            raise UploadError(422, "malformed")
+        part = Message()
+        for line in raw.decode("utf-8", "replace").split("\r\n"):
+            key, colon, text = line.partition(":")
+            if colon and key.strip().lower() == "content-disposition":
+                part["content-disposition"] = text.strip()
+        name = part.get_param("name", header="content-disposition")
+        if not isinstance(name, str):
+            raise UploadError(422, "malformed")
+        parts.append((dict(name=name, filename=part.get_filename()), value[:-2]))
+    return parts
+
+
+class UploadStorage:
+    """Content-addressed files under `var/board-uploads/<session id>/<sha256>.<ext>`, beside the database."""
+
+    def __init__(self, engine, session_id: str):
+        name = engine.url.database
+        if not name or name == ":memory:":
+            raise RuntimeError("board uploads need a file database")
+        self.root = Path(name).resolve().parent / "board-uploads" / session_id
+
+    def path(self, sha256: str, media_type: str) -> Path:
+        if not SHA.fullmatch(sha256) or media_type not in UPLOAD_TYPES:
+            raise ValueError("bad upload key")
+        return self.root / f"{sha256}.{UPLOAD_TYPES[media_type][0]}"
+
+    def save(self, sha256: str, media_type: str, data: bytes) -> None:
+        target = self.path(sha256, media_type)
+        if self.load(sha256, media_type) is not None:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(dir=self.root, prefix="save-", suffix=".tmp")
+        try:
+            with os.fdopen(handle, "wb") as file:
+                file.write(data)
+            os.replace(temporary, target)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def load(self, sha256: str, media_type: str) -> bytes | None:
+        try:
+            data = self.path(sha256, media_type).read_bytes()
+        except (OSError, ValueError):
+            return None
+        return data if attachments.digest(data) == sha256 else None
+
+
+def prepare_upload(name: str, raw: bytes) -> tuple[str, bytes]:
+    """(media type, bytes to store). Images go through the attachment pipeline, which drops EXIF, ICC
+    profiles and text chunks (and every GIF frame after the first); one the pipeline will not take for
+    size alone is kept as uploaded, since it was proven to be an image by its first bytes."""
+    media = sniff(name, raw)
+    if media.startswith("image/"):
+        try:
+            stored = attachments.process(media, raw)
+            return stored.media_type, stored.data
+        except attachments.AttachmentError as exc:
+            if exc.status != 413:
+                raise UploadError(415, "unsupported_type") from None
+    return media, raw
 
 
 def router(engine):
@@ -388,7 +595,96 @@ def router(engine):
         text = data.decode("utf-8", errors="replace") + ("\n[diff truncated]\n" if cut else "")
         return Response(text, headers={**FILE_HEADERS, "Content-Type": "text/plain; charset=utf-8"})
 
+    # No finite_json here: that dependency reads the whole body as JSON, and this body is a file.
+    uploads = APIRouter(prefix="/api/projects/{project_id}/sessions/{session_id}/board/uploads",
+                        dependencies=[Depends(guard)])
+
+    def store_upload(project_id: str, session_id: str, request: Request, content_type: str, body: bytes):
+        fields, file = {}, None
+        for info, value in multipart(content_type, body):
+            name = info["name"]
+            if name in ("x", "y") and name not in fields:
+                try:
+                    fields[name] = float(value.decode("ascii"))
+                except (UnicodeDecodeError, ValueError):
+                    raise UploadError(422, "bad_position") from None
+                if not math.isfinite(fields[name]) or abs(fields[name]) > 1e7:
+                    raise UploadError(422, "bad_position")
+            elif name == "file" and file is None:
+                file = (clean_name(info["filename"]), value)
+            else:
+                raise UploadError(422, "unexpected_field")
+        if file is None:
+            raise UploadError(422, "no_file")
+        name, raw = file
+        if len(raw) > MAX_UPLOAD:
+            raise UploadError(413, "too_large")
+        media, data = prepare_upload(name, raw)
+        name = name[:200]
+        sha = attachments.digest(data)
+        storage = UploadStorage(engine, session_id)
+        with Session(engine) as s:
+            check(request, s, project_id, session_id)
+            rows = list(s.scalars(select(db.BoardItem).filter_by(session_id=session_id)))
+            used = [i.content for i in rows if isinstance(i.content, dict) and "upload" in i.content]
+            total = sum(c.get("bytes", 0) for c in used if isinstance(c.get("bytes"), int))
+            if len(rows) >= MAX_ITEMS or len(used) >= MAX_UPLOADS or total + len(data) > MAX_UPLOAD_TOTAL:
+                raise UploadError(409, "too_many")
+            storage.save(sha, media, data)
+            right = max((i.x + i.width for i in rows), default=None)
+            kind = UPLOAD_TYPES[media][1]
+            width = 360 if kind in ("image", "model") else 400
+            row = db.BoardItem(
+                session_id=session_id, kind=kind, title=name, origin="human",
+                source=dict(turn=None, prompt=None, path=None, revision=None),
+                content=dict(upload=sha, media_type=media, name=name, bytes=len(data)),
+                x=fields.get("x", 0.0 if right is None else right + GAP), y=fields.get("y", 0.0),
+                width=width, height=CARD_HEIGHT, z=max((i.z for i in rows), default=-1) + 1, hidden=False)
+            s.add(row)
+            s.commit()
+            return item_view(row)
+
+    @uploads.post("", status_code=201)
+    async def upload(request: Request, project_id: str, session_id: str):
+        with Session(engine) as s:
+            check(request, s, project_id, session_id)
+        content_type = request.headers.get("content-type", "")
+        try:
+            declared = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            raise HTTPException(400) from None
+        limit = MAX_UPLOAD + 64 * 1024  # the file plus the multipart framing
+        if declared > limit:
+            raise HTTPException(413, dict(code="too_large", limit=MAX_UPLOAD))
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > limit:
+                raise HTTPException(413, dict(code="too_large", limit=MAX_UPLOAD))
+        try:
+            return await run_in_threadpool(store_upload, project_id, session_id, request, content_type, bytes(body))
+        except UploadError as exc:
+            detail = dict(code=exc.code, limit=MAX_UPLOAD) if exc.status == 413 else exc.code
+            if exc.code == "too_many":
+                detail = dict(code="too_many", limit=MAX_UPLOADS)
+            raise HTTPException(exc.status, detail) from None
+
+    @uploads.get("/{sha256}")
+    def upload_bytes(request: Request, project_id: str, session_id: str, sha256: str):
+        if not SHA.fullmatch(sha256):
+            raise HTTPException(404)
+        with Session(engine) as s:
+            check(request, s, project_id, session_id)
+            media = next((i.content.get("media_type") for i in s.scalars(
+                select(db.BoardItem).filter_by(session_id=session_id))
+                if isinstance(i.content, dict) and i.content.get("upload") == sha256), None)
+        data = UploadStorage(engine, session_id).load(sha256, media) if media in UPLOAD_TYPES else None
+        if data is None:
+            raise HTTPException(404)
+        return Response(data, headers={**FILE_HEADERS, "Content-Type": SERVED_AS.get(media, media)})
+
     outer = APIRouter()
     outer.include_router(api)
     outer.include_router(files)
+    outer.include_router(uploads)
     return outer
