@@ -8,6 +8,50 @@ The [SQLite fixtures](../backend/tests/conftest.py) give each test a fresh file 
 
 If another instance owns the default ports, use `scripts/verify.py --alternate` for startup checks on 5174 and 8001. This diagnostic exits after verification. Chat writes still require the normal 5173 origin. The script refuses occupied ports. For disposable pytest fixtures set `$env:TEMP=$env:TMP='D:\SoftwareEng\VoidFoundryWorkspaces'` in the test shell.
 
+## Writing tests
+
+This section is the one home for how tests are designed. It applies to Claude and Codex builders, the test engineer and reviewers.
+
+**The design rule: use the cheapest test that still proves the behaviour.** There is no time limit per test. Slowness is a symptom; the 2026-12-18 test audit (`D:\SoftwareEng\VoidFoundryWorkspaces\test-audit\REPORT.md`) found the cause was design. Tests rebuilt a whole system (plan, task run, real checker, review) just to assert one response. Many neighbouring tests rebuilt the same system for each case.
+
+1. **Start from existing coverage.** The ticket's coverage plan names the tests and fixtures that already cover the behaviour; read them before editing. Extend an existing test when the new assertion belongs to a flow it already builds. Add a new test only for behaviour nothing proves yet. Never add a duplicate.
+2. **Don't build a system to check a decision.** Don't start a real checker, create a Git repository or worktree, or run a full workflow just to assert a response, a status code, a validation message or a policy decision. Call the function, or use the lightest fixture in the table below.
+3. **Keep real integration checks where the interaction itself can break.** That means:
+   - subprocess validation (success, failure, timeout);
+   - Git worktree, merge and revert mechanics;
+   - database concurrency on the app's real settings;
+   - the exit gate on real change sets;
+   - one end-to-end flow per feature.
+
+   The feature's other cases test their own branch directly.
+4. **Build shared setup once.** Loop over cases inside one test, or use a module-scoped fixture when the tests don't change it. Parametrize only for genuinely different code paths.
+5. **A slow test needs a reason, not rejection.** Its docstring says what interaction it proves. If conftest doesn't already mark it `slow`, mark it.
+6. **Validation assertions opt in to the real checker** with `@pytest.mark.validation_test` and `@pytest.mark.usefixtures("real_checks")` (see Test tiers). Everything else gets prepared results.
+7. **No sleeps as waits.** Wait on a signal with a deadline of at most 60 s. Stop every thread, executor or background turn a test starts in `finally`, with a bounded wait (`hanging_sends` in `test_workbench.py` for scripted turns).
+8. **Shared fixtures live in `backend/tests/conftest.py`.** Extend them rather than copying a rig or importing a fixture from another test module. Changing a shared fixture is test-engineer work (docs/ORCHESTRATOR.md).
+9. **Assert codes and states, not copy,** unless the wording is the requirement. Name the behaviour a test protects in its name or docstring.
+
+### Which fixture to use
+
+Pick the first row that can express the test. Costs are the audit's means (2026-12-18, before prepared validation made the review-flow rows faster). They show what each fixture builds; they are not limits.
+
+| Need | Fixture | Builds per test | Cost (mean) |
+|---|---|---|---|
+| Pure function, parser, policy rule | none | nothing | ~0 s |
+| Database rows only | `schema_engine` (conftest) | a copy of the migrated schema | ~0.05 s |
+| Empty database | `empty_engine` (conftest) | a blank SQLite file | ~0.01 s |
+| Git repository, exit gate, diff rules | `rig` (test_execution_core.py) | Git repository, commit and app | ~3 s |
+| Runtime and policy checks | `rt` (test_runtime.py) | Git repository | ~2.6 s |
+| Local worker and worktrees | `lo` (test_local.py) | Git repository and LocalWorker | ~2.6 s |
+| Workbench (hand-driven) sessions | `wb`, `workbench`, `gate` | app, session and validation | ~4–6 s |
+| A reviewed branch, approvals, merge | `review_rig` (test_review.py) | full flow with prepared checks | ~6.5 s |
+| A kept branch with assets or approval | `kept` (several files) | `review_rig` plus plan, run and review | ~7–14 s |
+| Validation itself | `real_checks` + `validation_test` | a real child pytest | ~14 s |
+
+If you need a branch that has already been proposed, and the test doesn't change it, share one per module rather than building one per test. To see what a test costs, run `python -m pytest <file> -q -n 4 --durations=0 --durations-min=1`.
+
+## What the suites cover
+
 Orchestration tests (`backend/tests/test_orchestration.py`, `frontend/tests/chat.test.tsx`) use scripted providers and the labelled mock. They make no model calls. `test_acceptance_workflow` covers the full select, ask, plan, revise and restart workflow, with byte-identical project files at the end. `alembic check` compares against `var/foundry.db`. Upgrade that file with both servers stopped and backed up, or point `VF_DATABASE` at a disposable file after `alembic upgrade head`.
 
 Execution tests (`backend/tests/test_execution.py`, `frontend/tests/execution.test.tsx`) build real disposable Git repositories under the test temp folder and use scripted specialists or the labelled mock. They cover:
@@ -34,7 +78,7 @@ Execution core tests (`backend/tests/test_execution_core.py`, Milestone C0) cove
 
 **Test workspace root.** Tests build synthetic repositories under pytest's temporary folder (`TEMP`/`TMP`), and that folder must be inside the test workspace root, so a test can never write a real project. `backend/tests/conftest.py` sets `policy.WORKSPACES` (the root the app code and several test modules check against) and a session fixture ends the run with exit code 2 if pytest's temp folder is outside it. The default root is `D:\SoftwareEng\VoidFoundryWorkspaces`. To use a faster disk, create a folder on an SSD and set `VF_TEST_WORKSPACES` to it, with `TEMP` and `TMP` pointing at the same folder. The override is refused (a usage error, no tests run) if the folder is not an existing absolute local folder, is or contains the platform repository, or is or contains or lies inside `Game` (Pawns of Divinity) or `ChampionsInsight`. Failed-test folders stay under the root (`pytest-of-<user>`); delete them by hand, and keep the root itself.
 
-Hang safety (T-SUITE-1): `pytest.ini` sets `faulthandler_timeout = 300`, so a test stuck for 5 minutes prints every thread's stack (it only dumps; it does not stop the test, and under xdist the dump goes to the worker's stderr). `backend/tests/test_database_concurrency.py` opens the engine with the app's real settings (WAL plus busy timeout, no journal override) and runs 12 threads that open new pooled connections together, then create sessions, append events and read them back; the T-BE-37 bug (a journal-mode switch on every connect) fails it with "database is locked". Every test that starts a thread or executor must stop it in `finally` with a deadline (`hanging_sends` in `test_workbench.py` for scripted `{"hang": True}` turns), and the human-workbench specs built by `lo.make` use `session_timeout=60` so a stuck turn ends inside the test.
+Hang safety (T-SUITE-1): `pytest.ini` sets `faulthandler_timeout = 300`, so a test stuck for 5 minutes prints every thread's stack (it only dumps; it does not stop the test, and under xdist the dump goes to the worker's stderr). `backend/tests/test_database_concurrency.py` opens the engine with the app's real settings (WAL plus busy timeout, no journal override) and runs 12 threads that open new pooled connections together, then create sessions, append events and read them back; the T-BE-37 bug (a journal-mode switch on every connect) fails it with "database is locked". The human-workbench specs built by `lo.make` use `session_timeout=60` so a stuck turn ends inside the test.
 
 Validation, review and change approval tests (Milestone D: `backend/tests/test_validation_loop.py`, `test_review.py`, `test_change_approval.py`) run local task sessions in real Git worktrees of a synthetic repository. Since T-SUITE-2, `review_rig` returns a prepared passing validation result by default; only tests that opt in with the `real_checks` fixture run the real child pytest (correction, failed, post-merge and re-validation tests). The implementer and the reviewers are scripted mock adapters; a second mock is registered under the `codex` name in the test only, for cross-provider selection, so `VF_MODEL_CALL_BUDGET` stays 0. They cover review pass, correction of blocking findings, escalation, fail-closed reviewer output, reviewer edits, same-provider fallback, change approval, staleness after branch, target, policy and profile changes, the route guard and the merge gate.
 
@@ -43,8 +87,8 @@ Integration tests (`backend/tests/test_integration.py`) use the same rig plus di
 **Test tiers (T-SUITE-3).** `pytest.ini` registers two markers and turns on `--strict-markers`. A plain `python -m pytest backend/tests` and `scripts/check.ps1` still run every test: markers only select, nothing skips by default.
 
 * `slow`: a full-flow test (git repository, worktrees, review, merge or workbench; about 3 s or more). `backend/tests/conftest.py` marks a test slow when its fixtures include any of `review_rig`, `kept`, `escalated`, `pair_rig`, `pair`, `gate`, `wb`, `workbench` or `loop` (`SLOW_FIXTURES`); a few other tests over about 3 s carry an explicit `@pytest.mark.slow`.
-* Fast tier: `python -m pytest -m "not slow" backend/tests -q -n 4`. Builders iterate with the fast tier plus the specific slow files they touched (run in full, without a marker filter). The orchestrator's per-ticket check is the fast tier plus the slow files the ticket touched. The full gate (`scripts/check.ps1`) runs once per combined candidate before merge, unchanged.
-* `validation_test` guard: a test that asserts about validation results must carry `@pytest.mark.validation_test` and `@pytest.mark.usefixtures("real_checks")`. If it has the marker but not `real_checks`, `review_rig` fails the test at setup with a message saying so, instead of silently giving it a prepared passing result. The guard cannot detect a validation test that has neither, so add both whenever a test asserts about validation, correction rounds, failed or post-merge validation.
+* Fast tier: `python -m pytest -m "not slow" backend/tests -q -n 4`. Which tier each check uses is set in docs/ORCHESTRATOR.md; the full gate (`scripts/check.ps1`) always runs every test.
+* `validation_test` guard: a test that asserts about validation results must carry `@pytest.mark.validation_test` and `@pytest.mark.usefixtures("real_checks")`. If it has the marker but not `real_checks`, `review_rig` fails the test at setup with a message saying so, instead of silently giving it a prepared passing result. The guard cannot detect a validation test that has neither, so add both whenever a test asserts about validation, correction rounds, failed or post-merge validation (Writing tests #6).
 
 **Speed (2026-12-16).** The suite runs in parallel with `pytest-xdist` (each worker has its own temporary folders and its own copy of the schema). The full database schema is built once per worker and copied for each test (`schema_template` and `schema_copy` in `backend/tests/conftest.py`); test engines skip disk flushes and keep the rollback journal in memory. `pytest.ini` keeps temporary folders only for failed tests. Most remaining time is real Git and child processes writing small files, so the workspace drive dominates the run time: on the spinning `D:` drive a `git add` plus `git commit` takes about 0.5 s, against about 0.1 s on an SSD.
 
@@ -85,32 +129,6 @@ The last command should print nothing. The startup check uses ports 5173 and 800
 ## Prepared vs real validation in review-flow tests
 
 The `review_rig` fixture (`backend/tests/test_review.py`) returns a prepared passing validation result, the shape the real runner returns, instead of running a child `pytest` per check. Tests about approval, assets, merge, audit and review behaviour use it by default. A test that asserts about validation results, correction rounds, failed validation, post-merge validation or re-validation requests the `real_checks` fixture (`backend/tests/conftest.py`), for example `@pytest.mark.usefixtures("real_checks")`. Real subprocess validation stays covered for success, failure and timeout in `test_validation.py` and `test_validation_loop.py`, and by one end to end test, `test_supervised_review_merge_and_rollback_on_a_disposable_repo` in `test_g_rehearsal.py`.
-
-## Which fixture to use
-
-Adopted 2026-12-18 (T-SUITE-POLICY); the rules are in [AGENT_STANDARDS.md](AGENT_STANDARDS.md#tests-what-earns-a-place-in-the-suite). Costs are 2026-12-18 audit means, measured before prepared validation made the review-flow fixtures faster.
-
-Pick the first row that can express your test.
-
-| Need | Fixture | Builds | Cost (mean) | Tier |
-|---|---|---|---|---|
-| Pure function, parser, policy rule | none | nothing | ~0 s | fast |
-| Database rows only | `schema_engine` (conftest) | a copy of the migrated schema | ~0.05 s | fast |
-| Empty database | `empty_engine` (conftest) | a blank SQLite file | ~0.01 s | fast |
-| Git repository, exit gate, diff rules | `rig` (test_execution_core.py:87) | git repo, commit and app | ~3 s | fast or slow |
-| Runtime and policy checks | `rt` (test_runtime.py:46) | git repo | ~2.6 s | fast or slow |
-| Local worker and worktrees | `lo` (test_local.py:50) | git repo and LocalWorker | ~2.6 s | fast or slow |
-| Workbench (hand-driven) sessions | `wb` / `workbench` / `gate` | app, session and validation | ~4–6 s | slow |
-| A reviewed branch, approvals, merge | `review_rig` (test_review.py:40) | full flow with prepared checks | ~6.5 s | slow |
-| A kept branch with assets or approval | `kept` (several files) | review_rig plus plan, run and review | ~7–14 s | slow |
-| Validation itself (pass, fail, timeout, correction) | `real_checks` + `validation_test` | real child pytest | ~14 s | slow |
-
-**Rules of thumb:**
-- If the behaviour is decided by one function, test that function. Don't build a branch to reach it.
-- If you need a branch that has already been proposed, reuse one per module where the test doesn't change it, rather than one per test. T-SUITE-7 adds a light "proposed branch" fixture for this.
-- The `slow` marker is applied automatically for `review_rig`, `kept`, `escalated`, `pair_rig`, `pair`, `gate`, `wb`, `workbench` and `loop` (conftest `SLOW_FIXTURES`). Mark anything else over 3 s with `@pytest.mark.slow` by hand.
-
-**How to check a test's cost:** run `python -m pytest <file> -q -n 4 --durations=0 --durations-min=1`.
 
 ## One-command candidate check (`scripts/check.ps1`)
 

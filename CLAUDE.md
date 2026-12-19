@@ -1,2 +1,2 @@
 # Claude Code
-Read and apply [AGENTS.md](AGENTS.md) and [agent standards](docs/AGENT_STANDARDS.md). Default to independent read-only review. Report evidence by file and line with a reproducible check. Keep review separate from implementation.
+Read and apply [AGENTS.md](AGENTS.md), the same project rules Codex reads; it links every other rule. Your role is set by your agent file in .claude/agents/ or your brief; the main session is the orchestrator ([docs/ORCHESTRATOR.md](docs/ORCHESTRATOR.md)). Default to independent read-only review. Report evidence by file and line with a reproducible check. Keep review separate from implementation.

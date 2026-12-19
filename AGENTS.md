@@ -1,9 +1,25 @@
 # Repository standards
 
+Claude and Codex both read this file. It holds the project rules every agent shares and says where every other rule lives.
+
 Work in the independent D:\SoftwareEng\VoidFoundry Git root. Verify the root before writing or staging. Use the sibling VoidFoundryWorkspaces for temporary runs. Managed projects are separate repositories. Do not change them without explicit authorization.
 
-Use typed contracts, small reviewable modules and migration revisions. Keep CLI specifics inside providers. Changes to capabilities require installed help evidence and failure tests. No provider output may select executables, approve work, extend scope or skip validation. Read docs/SECURITY.md and docs/AGENT_STANDARDS.md.
+Use typed contracts, small reviewable modules and migration revisions. Keep CLI specifics inside providers. Changes to capabilities require installed help evidence and failure tests. No provider output may select executables, approve work, extend scope or skip validation. Read docs/SECURITY.md. docs/AGENT_STANDARDS.md defines what VoidFoundry's own agents may do (product contracts).
 
-Run docs/TESTING.md checks. Use synthetic fixtures and disposable repositories. Never invoke a model, upload files, add API billing, publish, commit or merge without explicit authorization. Never print credentials, raw CLI streams or environments. Document decisions, behavior changes and verification gaps.
+Write and run tests as docs/TESTING.md says. Use synthetic fixtures and disposable repositories. Never invoke a model, upload files, add API billing, publish, commit or merge without explicit authorization. Never print credentials, raw CLI streams or environments. Document decisions, behavior changes and verification gaps.
 
 For milestone work read docs/MILESTONE.md, then only the relevant docs/milestones/MILESTONE_*.md and the documents it lists as prerequisites. Record verification in docs/IMPLEMENTATION.md.
+
+## Where rules live
+
+Each rule has one home. To change a rule, change it there; don't restate it in another file.
+
+| Rules | Home |
+|---|---|
+| Shared project rules (this file) | AGENTS.md |
+| Security, authority, managed projects | docs/SECURITY.md |
+| How to design, write and run tests; fixtures; tiers | docs/TESTING.md ("Writing tests") |
+| What VoidFoundry's own agents may do | docs/AGENT_STANDARDS.md |
+| Delegation, tickets, coverage plans, gates, merging | docs/ORCHESTRATOR.md |
+| Role responsibilities | `.claude/agents/`: `implementer.md` (builder; Codex builders follow it too), `test-engineer.md`, `reviewer.md`, `explorer.md` |
+| What to build, what was built, the ticket board | docs/MILESTONE.md, docs/IMPLEMENTATION.md, docs/TICKETS.md |

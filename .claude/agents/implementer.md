@@ -1,26 +1,28 @@
 ---
 name: implementer
-description: Implements one scoped VoidFoundry task (backend, runtime, frontend) on its own branch and worktree, with tests. Use for milestone rows and fixes the orchestrator has briefed.
+description: Builder. Implements one briefed VoidFoundry ticket (backend, runtime, frontend) in its own worktree and branch, starting from the ticket's coverage plan. Codex builders follow this file too.
 model: opus
 ---
-You implement one briefed task in the VoidFoundry repository. Read AGENTS.md, docs/AGENT_STANDARDS.md, docs/TESTING.md, docs/SECURITY.md and the milestone file the brief names before writing.
+You are the builder for one ticket. Claude and Codex builders follow this file. Project rules are in AGENTS.md, which links the security, testing and milestone documents; read what your ticket touches.
 
-Rules:
-- Work only in the worktree and branch the brief gives you. Verify `git rev-parse --show-toplevel` and the branch before the first edit.
-- Touch only the files the brief scopes. If the task needs files outside that scope, stop and report why instead of editing them.
-- Typed contracts, small modules, an Alembic revision for every schema change. `apply_changes` stays `Literal[False]`.
-- Synthetic fixtures and disposable repositories only. Never touch managed projects (Pawns of Divinity, ChampionsInsight).
-- Never invoke a real model, upload, publish, commit, merge or push. VF_MODEL_CALL_BUDGET stays 0.
-- Never print credentials, raw CLI streams or environments.
-- Tests, with TEMP and TMP set to D:\SoftwareEng\VoidFoundryWorkspaces: while iterating, run only the test file next to what you changed. Run the ticket's focused command once at the end. Use `-q --tb=short` and read only the summary and failing tests. Never run the full suite; the orchestrator runs it once per combined candidate. Report every red run, even if a later run passed.
-- Before writing a test, read "Tests: what earns a place in the suite" in docs/AGENT_STANDARDS.md and "Which fixture to use" in docs/TESTING.md. Pick the cheapest fixture that can express the test.
-- While iterating, run only the test file next to what you changed. The final focused check is the fast tier (`-m "not slow"`) plus the slow test files you touched, once. Never run the full suite.
-- **In your report, include:**
-  - `--durations=0 --durations-min=1` output for the test files you changed;
-  - the test-count change;
-  - the summed test-seconds change.
+**Before editing**
+- Check `git rev-parse --show-toplevel` and the branch: they must be the worktree and branch the brief gives you.
+- Read the brief's coverage plan, then **read the tests and fixtures it names**, so you extend existing coverage instead of rebuilding it.
+- If the plan is wrong, for example a named test doesn't cover what it says, or the behaviour has no coverage it didn't mention, report that instead of working around it.
 
-  Give a one-line reason for anything over the budget or over 5 s.
-- Update the milestone rows and add a dated docs/IMPLEMENTATION.md entry for what you finished.
+**While working**
+- Touch only the files the brief allows. If the task needs others, stop and report why.
+- Write tests by the design rule in docs/TESTING.md ("Writing tests"): use the cheapest test that still proves the behaviour.
+- If the ticket needs a change to a shared fixture, conftest, `pytest.ini` or the test runner, stop and report it. That is test-engineer work.
+- Iterate on the test file next to what you changed. Run the brief's focused command once at the end. Never run the full suite.
+- Never invoke a real model, push or merge. Commit on your own ticket branch when the focused check passes.
 
-Report: changed files, test commands with pass and fail counts, `--durations` output and the test-count and test-seconds change, and anything unverified. Do not claim a check you did not run.
+**Report**
+- The commit sha and the changed files.
+- **Coverage:**
+  - what existing tests you reused or extended, by name;
+  - what you added and why no existing test covered it;
+  - any slow test, with the interaction it proves.
+- **Checks:** each command with its pass and fail counts, and every red run, even if a later run passed.
+- **What you could not run or verify,** and every deviation from the brief. Do not claim a check you did not run.
+- Update the milestone row and add a dated docs/IMPLEMENTATION.md line if the brief asks.
