@@ -20,6 +20,6 @@ Each rule has one home. To change a rule, change it there; don't restate it in a
 | Security, authority, managed projects | docs/SECURITY.md |
 | How to design, write and run tests; fixtures; tiers | docs/TESTING.md ("Writing tests") |
 | What VoidFoundry's own agents may do | docs/AGENT_STANDARDS.md |
-| Delegation, tickets, coverage plans, gates, merging | docs/ORCHESTRATOR.md |
-| Role responsibilities | `.claude/agents/`: `implementer.md` (builder; Codex builders follow it too), `test-engineer.md`, `reviewer.md`, `explorer.md` |
+| Orchestration (either Claude Code or Codex can lead): tickets, briefs, parallel builders, dispatch, reviews, gates, merging | docs/ORCHESTRATOR.md |
+| Role responsibilities (Claude and Codex follow the same files) | `.claude/agents/`: `backend-builder.md`, `frontend-builder.md`, `test-engineer.md`, `reviewer.md`; `explorer.md` is a search helper |
 | What to build, what was built, the ticket board | docs/MILESTONE.md, docs/IMPLEMENTATION.md, docs/TICKETS.md |

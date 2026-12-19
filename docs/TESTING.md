@@ -14,7 +14,7 @@ This section is the one home for how tests are designed. It applies to Claude an
 
 **The design rule: use the cheapest test that still proves the behaviour.** There is no time limit per test. Slowness is a symptom; the 2026-12-18 test audit (`D:\SoftwareEng\VoidFoundryWorkspaces\test-audit\REPORT.md`) found the cause was design. Tests rebuilt a whole system (plan, task run, real checker, review) just to assert one response. Many neighbouring tests rebuilt the same system for each case.
 
-1. **Start from existing coverage.** The ticket's coverage plan names the tests and fixtures that already cover the behaviour; read them before editing. Extend an existing test when the new assertion belongs to a flow it already builds. Add a new test only for behaviour nothing proves yet. Never add a duplicate.
+1. **Start from existing coverage.** The ticket's brief (docs/ORCHESTRATOR.md, "The brief") names the tests and fixtures that already cover the behaviour; read them before editing. Extend an existing test when the new assertion belongs to a flow it already builds. Add a new test only for behaviour nothing proves yet. Never add a duplicate.
 2. **Don't build a system to check a decision.** Don't start a real checker, create a Git repository or worktree, or run a full workflow just to assert a response, a status code, a validation message or a policy decision. Call the function, or use the lightest fixture in the table below.
 3. **Keep real integration checks where the interaction itself can break.** That means:
    - subprocess validation (success, failure, timeout);
