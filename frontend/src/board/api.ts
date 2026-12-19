@@ -7,7 +7,7 @@ export type ItemContent = {
   // Upload-backed items (a file the human dropped on the board; stored by Foundry, not in the project).
   upload?: string; media_type?: string; name?: string; bytes?: number;
   // Compare items (a before/after pair the agent posted).
-  before?: CompareSide; after?: CompareSide;
+  before?: CompareSide; after?: CompareSide; before_from?: "now" | "session_start";
 };
 export type BoardItem = {
   id: string; kind: ItemKind; title: string; origin: "human" | "agent" | "auto";

@@ -190,7 +190,7 @@ test("an image comparison has a slider, both files, and says when Before is the 
   filesBody["a.png@t0"] = { type: "image/png" };
   filesBody["a.png@t3"] = { type: "image/png" };
   items = [item("cmp", "compare", { title: "Logo", origin: "agent", source: { turn: 3 },
-    content: { before: { path: "a.png", revision: "t0" }, after: { path: "a.png", revision: "t3" } } })];
+    content: { before: { path: "a.png", revision: "t0" }, after: { path: "a.png", revision: "t3" }, before_from: "session_start" } })];
   await mount();
   const slider = await screen.findByRole("slider", { name: "Before and after slider" });
   expect(calls.filter((c) => c.url.startsWith(F)).map((c) => c.url).sort()).toEqual([`${F}?path=a.png&revision=t0`, `${F}?path=a.png&revision=t3`]);
@@ -202,7 +202,7 @@ test("an image comparison has a slider, both files, and says when Before is the 
   expect(before.style.clipPath).toBe("inset(0 75% 0 0)");
 });
 
-test("a text comparison diffs the two /files responses; the same tree for both sides is not session start", async () => {
+test("a text comparison diffs the two /files responses; without before_from the label is plain Before", async () => {
   filesBody["src/a.ts@t3"] = { type: "text/plain", text: "keep\nold line\nend\n" };
   filesBody["src/b.ts@t3"] = { type: "text/plain", text: "keep\nnew line\nend\n" };
   items = [item("cmp", "compare", { title: "Two files", origin: "agent", source: { turn: 1 },
@@ -220,7 +220,7 @@ test("a text comparison diffs the two /files responses; the same tree for both s
 test("each side of a text comparison is capped at 1 MiB", async () => {
   filesBody["big.txt@t0"] = { type: "text/plain", text: "same\n".repeat(300_000) }; // ~1.5 MiB
   filesBody["big.txt@t1"] = { type: "text/plain", text: "same\n".repeat(300_000) + "tail\n" };
-  items = [item("cmp", "compare", { content: { before: { path: "big.txt", revision: "t0" }, after: { path: "big.txt", revision: "t1" } } })];
+  items = [item("cmp", "compare", { content: { before: { path: "big.txt", revision: "t0" }, after: { path: "big.txt", revision: "t1" }, before_from: "session_start" } })];
   await mount();
   await screen.findByText("Comparing only the first 1 MiB of each file.");
   // The change is past the cap, so nothing differs in what is compared.

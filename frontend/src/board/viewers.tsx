@@ -137,8 +137,7 @@ function TextCompare({ before, after, name, sessionStart, enlarged }: {
 function Compare({ item, urls, enlarged }: { item: BoardItem; urls: { before: string; after: string } | null; enlarged?: boolean }) {
   const { before, after } = item.content;
   if (!urls || !before || !after) return <Missing />;
-  // The session-start side is a different tree than the after side; "now" uses the same tree for both.
-  const sessionStart = before.revision !== after.revision;
+  const sessionStart = item.content.before_from === "session_start";
   return IMAGE_EXT.test(after.path)
     ? <ImageCompare before={urls.before} after={urls.after} sessionStart={sessionStart} title={item.title} />
     : <TextCompare before={urls.before} after={urls.after} name={after.path} sessionStart={sessionStart} enlarged={enlarged} />;
