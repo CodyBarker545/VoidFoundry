@@ -6,10 +6,11 @@ from contextlib import contextmanager
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.app import local as lm
 from backend.app import main
 from backend.app.adapters.mock import MockAdapter
 from backend.app.gitsafe import git
-from backend.tests.test_local import lo  # noqa: F401 - fixture
+from backend.tests.test_local import edit, lo  # noqa: F401 - fixture
 from backend.tests.test_orchestration import HEADERS
 
 
@@ -169,6 +170,8 @@ def test_interrupt_and_reject_parallel_send_or_end(workbench, lo):
         wait_for(lambda: client.get(url).json()["interruptible"])
         assert client.post(url + "/messages", json={"text": "Second"}).json()["detail"]["code"] == "busy"
         assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 409
+        busy = client.post(url + "/rewind", json={"checkpoint": 1})  # no rewind while a turn runs
+        assert busy.status_code == 409 and busy.json()["detail"]["code"] == "busy"
         assert client.post(url + "/interrupt").json()["interrupted"]
         assert first.result(timeout=10).json()["outcome"] == "interrupted"
     assert client.get(url).json()["turns"] == 1
@@ -219,3 +222,68 @@ def test_parallel_human_sessions_interrupt_independently(workbench):
         assert sends[1].result(timeout=10).json()["outcome"] == "interrupted"
     for url in (first, second):
         assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+
+
+def test_checkpoints_and_files_only_rewind(workbench, lo):
+    """T-WB-1: a checkpoint per turn; a rewind restores files only, saves the current state first,
+    can itself be undone, and its refs end with the session."""
+    client, base, adapter = workbench
+    client.app.state.active[lo.pid] = lo.make(mode_ceiling="auto")
+    adapter.script = [[edit("src/a.py", "one\n")], [edit("src/a.py", "two\n"), edit("src/b.py", "b\n")]]
+    url, row = create(client, base, mode="auto")
+    for text in ("first", "second"):
+        assert client.post(url + "/messages", json={"text": text}).json()["outcome"] == "completed"
+
+    def checkpoints():
+        return [e["data"] for e in client.get(url + "/events").json()["events"] if e["kind"] == "turn.checkpoint"]
+
+    first, second = checkpoints()
+    assert (first["checkpoint"], first["turn"], first["files"], first["reason"]) == (1, 1, 1, "turn_end")
+    assert (second["checkpoint"], second["turn"], second["files"]) == (2, 2, 2)  # a.py changed, b.py added
+    wt = lo.worktrees / lo.pid / row["id"]
+
+    def files():
+        return {p.name: p.read_text() for p in (wt / "src").glob("[ab].py")}
+
+    assert files() == {"a.py": "two\n", "b.py": "b\n"}
+    # Refusals: wrong origin, an unknown checkpoint, a malformed body.
+    assert client.post(url + "/rewind", json={"checkpoint": 1}, headers={"origin": "http://example.invalid"}).status_code == 403
+    assert client.post(url + "/rewind", json={"checkpoint": 9}).status_code == 404
+    assert client.post(url + "/rewind", json={"turn": 1}).status_code == 422
+    assert files() == {"a.py": "two\n", "b.py": "b\n"}
+
+    done = client.post(url + "/rewind", json={"checkpoint": 1})
+    assert done.status_code == 200 and (done.json()["restored"], done.json()["removed"]) == (1, 1)
+    assert files() == {"a.py": "one\n"}
+    after_rewind = checkpoints()
+    assert [(c["checkpoint"], c["reason"]) for c in after_rewind[2:]] == [(3, "before_rewind")]
+    rewound = next(e["data"] for e in client.get(url + "/events").json()["events"] if e["kind"] == "workspace.rewound")
+    assert (rewound["checkpoint"], rewound["turn"], rewound["before"]) == (1, 1, 3)
+    # The rewind is itself undone by rewinding to the checkpoint taken just before it.
+    assert client.post(url + "/rewind", json={"checkpoint": 3}).status_code == 200
+    assert files() == {"a.py": "two\n", "b.py": "b\n"}
+    assert client.post(url + "/rewind", json={"checkpoint": 1}).status_code == 200
+    refs = git(["for-each-ref", "--format=%(refname)", "refs/vf/"], cwd=lo.repo).split()
+    assert len(refs) == 5 and all(r.startswith(f"refs/vf/checkpoints/{row['id']}/") for r in refs)
+
+    # A restore that fails midway is a 409 that names the checkpoint saved just before it.
+    worker = client.app.state.sessions.live[row["id"]].ctx.worker
+    real = worker.restore
+    worker.restore = lambda *a: (_ for _ in ()).throw(lm.RestoreFailed("x"))
+    failed = client.post(url + "/rewind", json={"checkpoint": 1})
+    worker.restore = real
+    assert failed.status_code == 409 and failed.json()["detail"]["code"] == "rewind_failed"
+    assert "partly changed" in failed.json()["detail"]["detail"] and "checkpoint 6" in failed.json()["detail"]["detail"]
+    worker.restore = lambda *a: (_ for _ in ()).throw(lm.RestoreRefused("x"))
+    refused = client.post(url + "/rewind", json={"checkpoint": 1})
+    worker.restore = real
+    assert refused.status_code == 409 and "nothing was changed" in refused.json()["detail"]["detail"]
+    assert [c["reason"] for c in checkpoints()][-2:] == ["before_rewind"] * 2
+
+    # HEAD did not move: Keep commits the rewound files.
+    assert client.post(url + "/end", json={"outcome": "keep"}).json()["outcome"] == "proposed"
+    assert git(["show", row["branch"] + ":src/a.py"], cwd=lo.repo) == "one\n"
+    assert "src/b.py" not in git(["ls-tree", "-r", "--name-only", row["branch"]], cwd=lo.repo)
+    assert git(["for-each-ref", "refs/vf/"], cwd=lo.repo).strip() == ""
+    assert client.post(url + "/rewind", json={"checkpoint": 1}).json()["detail"]["code"] == "state"
+    assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200

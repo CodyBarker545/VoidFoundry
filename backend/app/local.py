@@ -24,13 +24,14 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import uuid
 from hashlib import file_digest
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
-from .gitsafe import GitError, git, git_bytes, head
+from .gitsafe import GitError, git, git_bytes, git_env, head, safe_args
 from .local_models import LocalModelRoute
 from .policy import WORKSPACES, checked
 from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z, same_content_after_eol
@@ -313,6 +314,20 @@ class LocalWorker:
         diff = git_bytes(["diff", "--full-index", *common], cwd=path).decode("utf-8", "replace")
         return raw, numstat, diff
 
+    # ------------------------------------------------------------ checkpoints (T-WB-1)
+    def checkpoint(self, ref, label) -> str:
+        return snapshot(Path(ref.path), ref.session_id, label)
+
+    def changed_files(self, ref, old_tree, new_tree) -> int:
+        return changed_count(Path(ref.path), old_tree, new_tree)
+
+    def restore(self, ref, tree) -> tuple[int, int]:
+        with self.lock:
+            return restore_tree(Path(ref.path), tree)
+
+    def drop_checkpoints(self, ref) -> None:
+        drop_checkpoints(self._root(ref), ref.session_id)
+
     def agent_write(self, ref, rel, text):
         """Mock adapter only: the equivalent of an agent's own edit tool."""
         if not rel or rel.startswith(("/", "\\")) or ":" in rel or ".." in re.split(r"[\\/]", rel):
@@ -370,6 +385,10 @@ class LocalWorker:
         root, path = self._root(ref), Path(ref.path)
         if not _contained(path.resolve(), WORKTREES.resolve()):
             raise PermissionError("not a session worktree")
+        try:
+            drop_checkpoints(root, ref.session_id)
+        except (OSError, GitError, subprocess.SubprocessError):
+            pass  # a leftover ref only pins objects; the worktree and branch are still removed
         with self.lock:
             # Junctions (asset links, or any an agent made) are unlinked first, so nothing below
             # can follow them into live folders.
@@ -412,6 +431,128 @@ class LocalWorker:
 
 
 MAX_ASSET_FILES = 20000
+
+
+# ---------------------------------------------------------------- checkpoints (T-WB-1)
+# A checkpoint is the worktree's whole content (tracked and untracked, .gitignore respected) as a
+# Git tree. It is built in a temporary index, so the worktree's own index, HEAD and branch never
+# change. The tree is pinned by a ref outside refs/heads and refs/tags: git gc keeps it and a
+# normal `git push` (which sends only branches) does not.
+CHECKPOINTS = "refs/vf/checkpoints/"
+
+
+class RestoreFailed(GitError):
+    pass
+
+
+class RestoreRefused(RestoreFailed):
+    """A guard refused the rewind before any file was touched: nothing changed."""
+
+
+def _index_git(args, *, cwd, index, input=None, timeout=300) -> bytes:
+    proc = subprocess.run(["git", *safe_args(), *args], cwd=cwd, env={**git_env(), "GIT_INDEX_FILE": str(index)},
+                          input=input, capture_output=True, timeout=timeout,
+                          creationflags=subprocess.CREATE_NO_WINDOW)
+    if proc.returncode != 0:
+        raise GitError(f"git {args[0]} failed ({proc.returncode})")  # never echo stderr
+    return proc.stdout
+
+
+def snapshot_tree(path: Path) -> str:
+    """Tree of the worktree's current files. Seeded with HEAD so tracked files are compared even
+    when ignored, then `add -A` adds new files and records deletions."""
+    with tempfile.TemporaryDirectory(prefix="vf-index-") as folder:
+        index = Path(folder) / "index"
+        _index_git(["read-tree", "HEAD"], cwd=path, index=index)
+        _index_git(["add", "-A"], cwd=path, index=index)
+        tree = _index_git(["write-tree"], cwd=path, index=index).decode().strip()
+    if not REV.fullmatch(tree):
+        raise GitError("unexpected tree")
+    return tree
+
+
+def snapshot(path: Path, session_id: str, label) -> str:
+    """Snapshot the worktree and pin it as refs/vf/checkpoints/<session id>/<label>."""
+    if not UUID.fullmatch(session_id):
+        raise ValueError("invalid session id")
+    tree = snapshot_tree(path)
+    git(["update-ref", f"{CHECKPOINTS}{session_id}/{label}", tree], cwd=path)
+    return tree
+
+
+def changed_count(path: Path, old_tree: str, new_tree: str) -> int:
+    if not (REV.fullmatch(old_tree) and REV.fullmatch(new_tree)):
+        raise ValueError("invalid tree")
+    out = git_bytes(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old_tree, new_tree], cwd=path)
+    return len([name for name in out.split(b"\0") if name])
+
+
+def _safe_relative(rel: str) -> bool:
+    return bool(rel) and not rel.startswith(("/", "\\")) and ":" not in rel and "\\" not in rel and not any(
+        part in ("", ".", "..") or part.lower() == ".git" for part in rel.split("/"))
+
+
+def restore_tree(path: Path, tree: str) -> tuple[int, int]:
+    """Make the worktree's files equal `tree`. Only paths that differ are touched, and only
+    tracked or untracked-and-not-ignored files appear in a snapshot, so ignored files are never
+    deleted. HEAD, the branch and the real index do not move. Returns (written, removed). Any
+    failure raises RestoreFailed: the tree may then be partly restored and the caller says so."""
+    if not REV.fullmatch(tree):
+        raise ValueError("invalid tree")
+    try:
+        root = path.resolve()
+        current = snapshot_tree(path)
+        raw = git_bytes(["diff-tree", "-r", "--name-status", "--no-renames", "-z", current, tree], cwd=path)
+        fields = raw.decode("utf-8", errors="surrogateescape").split("\0")
+        pairs = [(fields[i], fields[i + 1]) for i in range(0, len(fields) - 1, 2)]
+        removed = [rel for status, rel in pairs if status == "D"]
+        written = [rel for status, rel in pairs if status != "D"]
+        for rel in (*removed, *written):
+            if not _safe_relative(rel):
+                raise RestoreRefused("unsafe path in checkpoint")
+        # Before anything is touched: a junction or symlink on the way (an agent can make one) would
+        # let git write or delete outside the worktree, so the whole rewind is refused instead.
+        for rel in (*removed, *written):
+            target = path / rel
+            if target.is_junction() or any(p.is_symlink() or p.is_junction()
+                                           for p in target.parents if p != path and path in p.parents):
+                raise RestoreRefused("link inside the worktree")
+            if not _contained(target.parent.resolve(), root):
+                raise RestoreRefused("path leaves the worktree")
+        for rel in removed:  # first, so a file can replace a folder of the same name
+            target = path / rel
+            if not _contained(target.parent.resolve(), root):
+                raise GitError("path leaves the worktree")
+            if target.is_symlink() or target.is_file():
+                os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+                target.unlink()
+            for parent in target.parents:
+                if parent == path:
+                    break
+                try:
+                    parent.rmdir()  # only empty folders
+                except OSError:
+                    break
+        if written:
+            with tempfile.TemporaryDirectory(prefix="vf-index-") as folder:
+                index = Path(folder) / "index"
+                _index_git(["read-tree", tree], cwd=path, index=index)
+                _index_git(["checkout-index", "-f", "-q", "-z", "--stdin"], cwd=path, index=index,
+                           input="\0".join(written).encode("utf-8", errors="surrogateescape") + b"\0")
+        return len(written), len(removed)
+    except RestoreRefused:
+        raise
+    except (OSError, GitError, subprocess.SubprocessError) as exc:
+        raise RestoreFailed(type(exc).__name__) from None
+
+
+def drop_checkpoints(root: Path, session_id: str) -> None:
+    """Delete every checkpoint ref of one session (session end: kept or discarded)."""
+    if not UUID.fullmatch(session_id):
+        raise ValueError("invalid session id")
+    names = git(["for-each-ref", "--format=%(refname)", f"{CHECKPOINTS}{session_id}/"], cwd=root).split()
+    if names:
+        git(["update-ref", "--stdin"], cwd=root, input="".join(f"delete {n}\n" for n in names).encode())
 
 
 class AssetError(Exception):

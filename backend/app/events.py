@@ -20,6 +20,8 @@ Kind = Literal[
     "provider.other",
     # The operator's own message from the workbench, recorded once after every refusal check.
     "message.sent",
+    # Workbench checkpoints (T-WB-1). Not checkpoint.created: branches.py reads that as the end result.
+    "turn.checkpoint", "workspace.rewound",
     # Local mode (C21, C22): platform warnings (dirty main checkout, full access, unverified
     # CLI version) and the CLI version a session actually ran.
     "session.warning", "session.cli",

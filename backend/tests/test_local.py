@@ -918,3 +918,97 @@ def test_discard_survives_long_path_prefix_and_refuses_paths_outside(lo, monkeyp
     with pytest.raises(PermissionError, match="not a session worktree"):
         lo.local.discard(SimpleNamespace(project_id=lo.pid, path=str(outside), branch=None))
     assert outside.exists()
+
+
+def test_checkpoint_snapshot_restore_and_cleanup(lo, monkeypatch):
+    """T-WB-1: a snapshot is the worktree's content in a temporary index; restore changes only
+    non-ignored files; HEAD, the branch and the real index never move."""
+    sid = str(uuid.uuid4())
+    ref = lo.local.create_workspace(lo.repo, lo.pid, sid, head(lo.repo))
+    wt = Path(ref.path)
+    put = lambda p, text: p.write_bytes(text.encode())  # noqa: E731 - exact bytes, no CRLF translation
+
+    def state():
+        return (head(wt), git(["symbolic-ref", "HEAD"], cwd=wt), git(["ls-files", "-s"], cwd=wt))
+
+    put(wt / ".gitignore", "*.log\n")
+    put(wt / "src/taunt.py", "def taunt(unit):\n    return 'one'\n")
+    put(wt / "src/new.py", "one\n")
+    put(wt / "debug.log", "ignored one\n")
+    before = state()
+    tree_one = lo.local.checkpoint(ref, 1)
+    assert state() == before  # the real index, HEAD and branch are untouched
+    assert git(["rev-parse", f"refs/vf/checkpoints/{sid}/1"], cwd=lo.repo).strip() == tree_one
+    assert git(["show", f"{tree_one}:src/new.py"], cwd=lo.repo) == "one\n"
+    with pytest.raises(GitError):
+        git(["cat-file", "-e", f"{tree_one}:debug.log"], cwd=lo.repo)  # ignored files are not snapshotted
+
+    put(wt / "src/taunt.py", "changed\n")
+    (wt / "src/new.py").unlink()
+    put(wt / "src/later.py", "later\n")
+    put(wt / "debug.log", "ignored two\n")
+    (wt / "AGENTS.md").unlink()  # a tracked file deleted after the checkpoint comes back
+    tree_two = lo.local.checkpoint(ref, 2)
+    assert lo.local.changed_files(ref, tree_one, tree_two) == 4 and lo.local.changed_files(ref, tree_one, tree_one) == 0
+
+    before = state()
+    assert lo.local.restore(ref, tree_one) == (3, 1)  # taunt, new, AGENTS.md written; later.py removed
+    assert (wt / "src/taunt.py").read_bytes().decode().endswith("'one'\n") and (wt / "src/new.py").read_bytes().decode() == "one\n"
+    assert (wt / "AGENTS.md").read_bytes().decode().strip() == "# Rules" and not (wt / "src/later.py").exists()
+    assert (wt / "debug.log").read_bytes().decode() == "ignored two\n"  # ignored files are never deleted or restored
+    assert state() == before
+    assert lo.local.restore(ref, tree_one) == (0, 0)  # already there: nothing to do
+
+    # A failed restore is reported, never silent: here the write step fails after the removals.
+    real = lm._index_git
+    monkeypatch.setattr(lm, "_index_git", lambda args, **kw: (_ for _ in ()).throw(GitError("x"))
+                        if args[0] == "checkout-index" else real(args, **kw))
+    with pytest.raises(lm.RestoreFailed):
+        lo.local.restore(ref, tree_two)
+    monkeypatch.undo()
+
+    lo.local.drop_checkpoints(ref)
+    assert git(["for-each-ref", "refs/vf/"], cwd=lo.repo).strip() == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
+def test_restore_refuses_a_junction_and_changes_nothing(lo):
+    """T-WB-1 review: an agent can replace a checkpointed folder with a junction to a folder
+    outside the worktree; git would then write through it, so the rewind is refused up front."""
+    import _winapi
+    import shutil
+    ref = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    wt, outside = Path(ref.path), lo.tmp / "outside"
+    outside.mkdir()
+    tree = lo.local.checkpoint(ref, 1)
+    shutil.rmtree(wt / "src")
+    _winapi.CreateJunction(str(outside), str(wt / "src"))
+    (wt / "notes.txt").write_bytes(b"later\n")  # would be removed by a restore: must stay
+    with pytest.raises(lm.RestoreRefused):
+        lo.local.restore(ref, tree)
+    assert list(outside.iterdir()) == [] and (wt / "src").is_junction()
+    assert (wt / "notes.txt").read_bytes() == b"later\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
+def test_restore_refuses_a_junction_to_another_folder_inside_the_worktree(lo):
+    """T-WB-1 review: a junction INSIDE the worktree passes the containment check, but a restore
+    would write or delete through it into the other tracked folder."""
+    import _winapi
+    import shutil
+    ref = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    wt = Path(ref.path)
+    (wt / "other").mkdir()
+    (wt / "other/keep.txt").write_bytes(b"keep\n")
+    tree = lo.local.checkpoint(ref, 1)
+    shutil.rmtree(wt / "src")
+    _winapi.CreateJunction(str(wt / "other"), str(wt / "src"))
+    with pytest.raises(lm.RestoreRefused):
+        lo.local.restore(ref, tree)
+    assert (wt / "other/keep.txt").read_bytes() == b"keep\n" and sorted(p.name for p in (wt / "other").iterdir()) == ["keep.txt"]
+
+
+def test_safe_relative_refuses_unsafe_paths():
+    assert lm._safe_relative("src/a.py")
+    for bad in ("", "a/../b", ".git/x", "a/.GIT/x", "C:x", "a\\b", "/abs", "a//b", "./a"):
+        assert not lm._safe_relative(bad), bad

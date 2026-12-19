@@ -42,6 +42,10 @@ class End(Strict):
     outcome: Literal["keep", "discard"]
 
 
+class Rewind(Strict):
+    checkpoint: int = Field(ge=1, le=100_000)
+
+
 @dataclass
 class Operation:
     initial_turns: int | None = None  # None reserves an end operation
@@ -218,6 +222,24 @@ def router(engine):
             if operation is not None and operation.interruptible(row.turns) and manager.interrupt(sid):
                 return dict(interrupted=True)
         raise HTTPException(409, dict(code="state", detail="There is no turn to interrupt"))
+
+    @api.post("/{sid}/rewind")
+    def rewind(request: Request, project_id: str, sid: str, data: Rewind, spec=Depends(project)):
+        """Files-only rewind to a checkpoint. The agent's memory of later turns is not rewound."""
+        manager = request.app.state.sessions
+        with lock:
+            owned(manager.row(sid), project_id)
+            idle(sid)  # refused while a turn or another operation runs
+            operations[sid] = Operation()
+        try:
+            return manager.rewind(sid, data.checkpoint)
+        except SessionError as exc:
+            if exc.code == "checkpoint":
+                raise HTTPException(404, dict(code=exc.code, detail=exc.detail)) from None
+            fail(exc)
+        finally:
+            with lock:
+                operations.pop(sid, None)
 
     @api.post("/{sid}/end")
     def end(request: Request, project_id: str, sid: str, data: End, spec=Depends(project)):

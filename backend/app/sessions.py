@@ -28,6 +28,7 @@ current approval, re-checked here at merge time.
 """
 import json
 import logging
+import subprocess
 import threading
 import time
 import uuid
@@ -126,6 +127,8 @@ class _Live:
         self.grants: dict[str, set[str]] = {}
         self.task_cancel: threading.Event | None = None
         self.failed_turn = False
+        self.checkpoints = 0  # workbench checkpoints taken so far (T-WB-1)
+        self.last_tree: str | None = None
         self.last_message: str | None = None  # the final assistant message of the latest turn
         self.write_attempts = 0  # edit or write tool calls, file changes and file_change requests
         self.lock = threading.Lock()
@@ -486,10 +489,63 @@ class SessionManager:
             outcome = "failed"
         if outcome == "failed":
             live.failed_turn = True
+        if live.driver == "human" and live.ctx.local and outcome in ("completed", "interrupted", "failed"):
+            # Every outcome is snapshotted: an interrupted or failed turn can still have changed
+            # files, and those are the ones the operator may want to undo.
+            self.snapshot(sid, live, "turn_end")
         if live.driver in ("task", "review") and self.row(sid).denials >= MAX_DENIALS:
             self.end(sid, "discard", error="denials")
             return "ended"
         return outcome
+
+    def snapshot(self, sid, live, reason: str) -> int | None:
+        """Checkpoint a local workbench worktree (T-WB-1): pin its tree and record turn.checkpoint.
+        Returns the checkpoint number, or None (with a visible warning) when Git could not do it;
+        a failed snapshot never fails the turn."""
+        number, row = live.checkpoints + 1, self.row(sid)
+        try:
+            worker, ref = live.ctx.worker, live.ctx.ref
+            tree = worker.checkpoint(ref, number)
+            files = worker.changed_files(ref, live.last_tree or row.start_tree or tree, tree)
+        except (OSError, GitError, ValueError, subprocess.SubprocessError):
+            self._record(sid, event("session.warning", code="checkpoint_failed",
+                                    text="The files could not be checkpointed after this turn."))
+            return None
+        live.checkpoints, live.last_tree = number, tree
+        self._record(sid, event("turn.checkpoint", checkpoint=number, turn=row.turns, tree=tree,
+                                files=files, reason=reason))
+        return number
+
+    def rewind(self, sid: str, checkpoint: int) -> dict:
+        """Files-only rewind: the worktree's files become the checkpoint's. HEAD, the branch and
+        the agent's own memory are untouched. The caller guarantees no turn is running."""
+        live = self.live.get(sid)
+        if live is None or live.driver != "human" or not live.ctx.local:
+            raise SessionError("state", "session is not active")
+        with Session(self.engine) as s:
+            found = [e.data for e in s.scalars(select(db.SessionEvent).filter_by(session_id=sid, kind="turn.checkpoint"))
+                     if e.data.get("checkpoint") == checkpoint]
+        if not found:
+            raise SessionError("checkpoint", "There is no such checkpoint")
+        target = found[0]
+        before = self.snapshot(sid, live, "before_rewind")  # so this rewind can itself be undone
+        if before is None:
+            raise SessionError("rewind_failed", "The current files could not be saved first, so nothing was changed.")
+        try:
+            restored, removed = live.ctx.worker.restore(live.ctx.ref, target["tree"])
+        except localmode.RestoreRefused:
+            # Refused before any file was touched. The before-rewind checkpoint is kept: it is
+            # only a saved copy of unchanged files, and dropping it would need a second ref step.
+            raise SessionError("rewind_failed", "The rewind was refused and nothing was changed: "
+                               "a folder in the workspace is a link or points outside it.") from None
+        except (OSError, GitError, ValueError, subprocess.SubprocessError):
+            raise SessionError("rewind_failed", (
+                "The files could not be fully restored and may be partly changed. The state from just before "
+                f"this rewind is saved as checkpoint {before}; rewind to it to put the files back.")) from None
+        live.last_tree = target["tree"]  # after a failed restore it stays at the before-rewind tree
+        self._record(sid, event("workspace.rewound", checkpoint=checkpoint, turn=target.get("turn"),
+                                tree=target["tree"], restored=restored, removed=removed, before=before))
+        return dict(restored=restored, removed=removed, before=before)
 
     def _turn(self, sid, live, text, tool_calls, pol, scope):
         outcome = "failed"
@@ -657,6 +713,11 @@ class SessionManager:
                     worker.discard(live.ctx.ref)
             except (OSError, GitError):
                 error = error or "cleanup"
+            if live.driver == "human" and live.ctx.local:
+                try:  # kept or discarded: the pins end with the session. A leftover ref is harmless.
+                    worker.drop_checkpoints(live.ctx.ref)
+                except (OSError, GitError, subprocess.SubprocessError):
+                    log.warning("could not remove checkpoint refs of session %s", sid)
             # State and outcome first, each step on its own: one failure must not skip the other.
             problems = []
             try:
