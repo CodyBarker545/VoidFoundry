@@ -21,20 +21,24 @@ const headers = { "Content-Type": "application/json", "X-Void-Foundry": "local" 
 
 // Plain-words text for each problem code the server can return.
 export const PROBLEMS: Record<string, string> = {
-  not_found: "That folder does not exist.",
-  not_a_directory: "That path is not a folder.",
-  not_absolute: "Enter the full path, starting with the drive letter.",
-  drive_root: "A whole drive cannot be a project. Choose a folder inside it.",
-  symlink: "That path goes through a shortcut (symlink or junction). Use the real folder path.",
-  overlaps: "That folder overlaps Void Foundry or another project.",
+  invalid_path: "Enter a full local folder path, like D:\\Projects\\MyGame (no network paths).",
   protected_location: "That location is protected. Only you can link it, by editing the project catalog.",
   secret_name: "The folder name looks like it holds a secret.",
-  refused_files: "Some files look like secrets or are too large to save in a first commit.",
+  unknown_template: "That template does not exist.",
+  not_found: "That folder does not exist.",
+  link: "That path goes through a shortcut (symlink or junction). Use the real folder path.",
+  not_directory: "That path is a file, not a folder.",
+  drive_root: "A whole drive cannot be a project. Choose a folder inside it.",
+  overlap: "That folder overlaps Void Foundry, its workspace folder, or another project.",
+  name_conflict: "A project with that name already exists.",
+  exists: "A folder with that name already exists there.",
+  git_invalid: "The folder's .git is not a normal Git repository.",
   no_git: "This folder has no Git history yet.",
   no_marker: "The folder has no README.md, package.json, pyproject.toml or project.godot to identify it.",
-  exists: "A folder with that name already exists there.",
+  refused_files: "Some files look like secrets or are too large to save in a first commit.",
   catalog_changed: "The project list changed on disk. Run the preview again.",
-  invalid_registration: "Check the fields and limits.",
+  not_confirmed: "Tick the confirmation box.",
+  invalid_project: "The project settings were refused. Check the fields.",
 };
 const problemText = (code: string) => PROBLEMS[code] ?? `The folder cannot be added (${code}).`;
 
@@ -52,9 +56,11 @@ async function post(path: string, body: object) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok) {
     const d = data?.detail;
-    const code = typeof d === "string" ? d : typeof d?.code === "string" ? d.code : undefined;
-    const refused: string[] = Array.isArray(d?.refused_files) ? d.refused_files : Array.isArray(data?.refused_files) ? data.refused_files : [];
-    throw new ApiError(code && PROBLEMS[code] ? PROBLEMS[code] : typeof d === "string" ? d : code ? problemText(code) : "Check the required fields and limits.", code ? [code] : [], refused);
+    const code = typeof d?.code === "string" ? d.code : undefined;
+    const files: string[] = Array.isArray(d?.files) ? d.files : [];
+    const text = code && PROBLEMS[code] ? PROBLEMS[code] : typeof d?.detail === "string" ? d.detail
+      : typeof d === "string" ? d : "Check the required fields and limits.";
+    throw new ApiError(text, code ? [code] : [], files);
   }
   return data;
 }
@@ -136,7 +142,7 @@ export function AddProject({ initialMode, onClose, onAdded }: {
   };
   const blocking = preview ? preview.problems.filter(c => c !== "no_git") : [];
   const blocked = !!preview && (blocking.length > 0 || preview.refused_files.length > 0 || preview.protected
-    || preview.overlaps.length > 0 || (mode === "link" && (!preview.exists || !preview.is_dir)));
+    || preview.overlaps.length > 0 || (mode === "link" && (!preview.exists || !preview.is_dir)) || (mode === "new" && preview.exists));
   const canAdd = !!preview && !blocked && confirm && (!noGit || mode === "new" || gitSetup) && !busy;
   const add = async () => {
     setBusy(true); setError(""); setRefused([]);

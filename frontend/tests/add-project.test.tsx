@@ -109,15 +109,31 @@ test("new project: body, folder defaults to the slug, and a changed field makes 
   expect(screen.getByRole("button", { name: "Preview" })).toBeTruthy();
 });
 
+test("new: an existing folder blocks, and an unknown error code shows the server text", async () => {
+  preview = gitPreview({ exists: true, git: null, problems: ["exists"] });
+  const dlg = await open("New project");
+  type("Project name", "Taken"); type("Parent folder", "D:\\Projects");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  await within(dlg).findByText("A folder with that name already exists there.");
+  expect((screen.getByRole("button", { name: "Add project" }) as HTMLButtonElement).disabled).toBe(true);
+  preview = gitPreview({ exists: false, git: null, problems: [] });
+  registerReply = { status: 422, body: { detail: { code: "brand_new", detail: "Server says no." } } };
+  fireEvent.click(screen.getByRole("button", { name: "Preview again" }));
+  await waitFor(() => expect(screen.queryByText("A folder with that name already exists there.")).toBeNull());
+  fireEvent.click(await screen.findByLabelText(/I confirm adding this project/));
+  fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("Server says no.");
+});
+
 test("refused files and problems are shown in words and block Add", async () => {
   preview = gitPreview({ git: null, refused_files: ["secrets/.env", "big.bin"], overlaps: ["D:\\SoftwareEng\\VoidFoundry"],
-    problems: ["no_git", "refused_files", "overlaps", "weird_code"] });
+    problems: ["no_git", "refused_files", "overlap", "weird_code"] });
   const dlg = await open("Link folder");
   type("Folder path", "D:\\X\\bad");
   fireEvent.click(screen.getByRole("button", { name: "Preview" }));
   const refused = await within(dlg).findByRole("list", { name: "Refused files" });
   expect(within(refused).getAllByRole("listitem").map(li => li.textContent)).toEqual(["secrets/.env", "big.bin"]);
-  expect(within(dlg).getByText("That folder overlaps Void Foundry or another project.")).toBeTruthy();
+  expect(within(dlg).getByText("That folder overlaps Void Foundry, its workspace folder, or another project.")).toBeTruthy();
   expect(within(dlg).getByText("The folder cannot be added (weird_code).")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Add project" })).toBeTruthy();
   expect((screen.getByRole("button", { name: "Add project" }) as HTMLButtonElement).disabled).toBe(true);
@@ -125,7 +141,7 @@ test("refused files and problems are shown in words and block Add", async () => 
 });
 
 test("a register refusal is announced with its files; Esc closes the dialog and focus stays inside", async () => {
-  registerReply = { status: 409, body: { detail: { code: "refused_files", refused_files: ["a.pem"] } } };
+  registerReply = { status: 409, body: { detail: { code: "refused_files", detail: "refused", files: ["a.pem"] } } };
   await open("Link folder");
   type("Folder path", "D:\\X\\game");
   fireEvent.click(screen.getByRole("button", { name: "Preview" }));
