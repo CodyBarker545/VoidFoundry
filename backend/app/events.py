@@ -18,6 +18,8 @@ Kind = Literal[
     "file.changed", "approval.requested", "approval.resolved",
     "plan.updated", "context.usage", "usage", "attachment.added", "checkpoint.created",
     "provider.other",
+    # The operator's own message from the workbench, recorded once after every refusal check.
+    "message.sent",
     # Local mode (C21, C22): platform warnings (dirty main checkout, full access, unverified
     # CLI version) and the CLI version a session actually ran.
     "session.warning", "session.cli",

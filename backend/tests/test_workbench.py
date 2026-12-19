@@ -95,6 +95,16 @@ def test_create_send_events_keep_and_discard(workbench, lo):
 
     events = client.get(url + "/events").json()["events"]
     assert {"message.delta", "reasoning.delta", "file.changed", "plan.updated", "usage"} <= {e["kind"] for e in events}
+    # The operator's message is recorded once, in this session's log, before the turn starts.
+    sent = [e for e in events if e["kind"] == "message.sent"]
+    assert [e["data"]["text"] for e in sent] == ["Write one synthetic file"]
+    assert sent[0]["sequence"] < next(e["sequence"] for e in events if e["kind"] == "turn.started")
+    # A refused send (a secret) records nothing, and a re-fetch shows the same single event.
+    refused = client.post(url + "/messages", json={"text": "token sk-" + "a1B2c3D4" * 5})
+    assert refused.status_code >= 400
+    again = client.get(url + "/events").json()["events"]
+    assert [e["data"]["text"] for e in again if e["kind"] == "message.sent"] == ["Write one synthetic file"]
+    assert not any("a1B2c3D4" in str(e["data"]) for e in again)
     started = next(e["sequence"] for e in events if e["kind"] == "turn.started")
     assert all(e["sequence"] > started for e in client.get(url + f"/events?after={started}").json()["events"])
     detail = client.get(url).json()

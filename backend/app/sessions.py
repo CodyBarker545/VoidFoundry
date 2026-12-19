@@ -468,6 +468,9 @@ class SessionManager:
             raise SessionError("time", "session time limit reached")
         if live.adapter.real and (self.budget is None or not self.budget.take()):
             raise SessionError("budget", "no approved model calls remain")
+        if live.driver == "human":
+            # Every refusal check has passed: record the operator's message before the turn starts.
+            self._record(sid, event("message.sent", text=text))
         live.ctx.cancel.clear()
         if live.task_cancel is not None:
             live.ctx.cancel = live.task_cancel
