@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { HttpError, jsonCall } from "./http";
 import { Regressions, type Regression } from "../validation/Regressions";
+import { badge } from "../validation/badge";
+import "../integrations.css";
 
 export type ValidationRun = { id: string; attempt: number; passed: boolean; revision: string; base_revision: string; regression?: Regression | null;
   seconds: number; checks: { name: string; kind: string; exit_code: number | null; total: number | null;
@@ -32,6 +34,16 @@ export const POLL_MS = 3000;
 const MAX_POLLS = 60;
 
 /** State with its validation result in words. */
+/** Badge classes for an integration: green only when merged work passed validation. */
+export function integrationBadge(i: Integration): string {
+  if (i.state === "merged") {
+    if (!i.validation.required) return badge("merged");
+    const last = i.validation.runs.at(-1);
+    return badge(last ? (last.passed ? "passed" : "failed") : "running");
+  }
+  return badge(i.state);
+}
+
 export function integrationStatus(i: Integration): string {
   const runs = i.validation.runs;
   const last = runs.at(-1);
@@ -101,13 +113,13 @@ export function IntegrationDetail({ base, id, pollMs, maxPolls, onUpdate }: {
       refresh();  // the backend records revert_failed on a refusal: show the real state, not a stale "merged"
     } finally { inFlight.current = false; setBusy(false); }
   }
-  if (!i) return error ? <p role="alert">{error}</p> : <p role="status">Loading integration…</p>;
-  return <section className="integration" aria-label={`Integration ${i.id}`}>
+  if (!i) return error ? <p className="error" role="alert">{error}</p> : <p className="muted" role="status">Loading integration…</p>;
+  return <section className="integration int-detail" aria-label={`Integration ${i.id}`}>
     <p><b>{i.kind === "merge" ? "Merge" : "Integration branch"}</b> into <code>{i.target}</code> · merge commit <code>{short(i.merge_commit)}</code>
       {" "}(target before <code>{short(i.target_before)}</code>)</p>
-    <p role="status">State: <span className={"state " + i.state}>{integrationStatus(i)}</span>{i.reason ? ` · ${i.reason}` : ""}</p>
+    <p role="status">State: <span className={integrationBadge(i)}>{integrationStatus(i)}</span>{i.reason ? ` · ${i.reason}` : ""}</p>
     {i.state === "merged" && i.validation.required && !i.validation.runs.length && !capped && <small>Post-merge validation is running.</small>}
-    {capped && <p role="status">Validation is still running; this view stopped refreshing automatically.
+    {capped && <p className="warn" role="status">Validation is still running; this view stopped refreshing automatically.
       {" "}<button className="ghost" onClick={refresh}>Refresh</button></p>}
     {(i.revert_commit || i.reverted_at) && <p>Reverted{i.reverted_by ? ` by ${i.reverted_by}` : ""}
       {i.revert_commit ? <> as <code>{short(i.revert_commit)}</code></> : null}
@@ -123,7 +135,7 @@ export function IntegrationDetail({ base, id, pollMs, maxPolls, onUpdate }: {
         {r.checks.length > 0 && <ul>{r.checks.map(c => <li key={c.name}><b>{c.name}</b> · {c.kind} · {c.missing ? "missing" : c.timed_out ? "timed out" : `exit ${c.exit_code ?? "unknown"}`}</li>)}</ul>}
       </li>)}</ul></>}
     {i.can_revert && <button className="ghost" disabled={busy} onClick={() => void revert()}>Revert this merge</button>}
-    {result && <p role="status">{result}</p>}
+    {result && <p className="notice" role="status">{result}</p>}
     {failure && (failure.code === "not_restored"
       ? <p className="error" role="alert"><strong>Operator action needed.</strong> {failure.message}</p>
       : <p className="error" role="alert">{failure.message}</p>)}
@@ -134,7 +146,7 @@ export function IntegrationDetail({ base, id, pollMs, maxPolls, onUpdate }: {
 export function IntegrationLink({ base, id }: { base: string; id?: string | null }) {
   const [open, setOpen] = useState(false);
   if (!id) return null;
-  return <div>
+  return <div className="int-link">
     <button className="ghost" aria-expanded={open} onClick={() => setOpen(!open)}>
       {open ? "Hide" : "View"} integration {id}</button>
     {open && <IntegrationDetail base={base} id={id} />}
@@ -158,20 +170,20 @@ export function IntegrationsList({ base, sessionId, runId, compact = false }: {
   }, [url]);
   useEffect(() => { void load(); }, [load]);
   if (compact && (!items || !items.length)) return null;
-  if (error) return <p role="alert">Integrations unavailable. <button onClick={() => void load()}>Retry</button></p>;
-  if (!items) return <p role="status">Loading integrations…</p>;
+  if (error) return <p className="error" role="alert">Integrations unavailable. <button onClick={() => void load()}>Retry</button></p>;
+  if (!items) return <p className="muted" role="status">Loading integrations…</p>;
   return <section aria-label="Integrations">
     {!compact && <h3>Integrations</h3>}
-    {items.length ? <ul className="exec-list">{items.map(i => <li key={i.id}>
-      <div className="exec-bar">
-        <span>{i.kind}</span> into <code>{i.target}</code> · <code>{short(i.merge_commit)}</code>
-        <span className={"state " + i.state} role="status" aria-label={`Integration ${i.id} status`}>{integrationStatus(i)}</span>
+    {items.length ? <ul className="int-list">{items.map(i => <li key={i.id}>
+      <div className="int-bar">
+        <span className="badge badge-neutral">{i.kind}</span> into <code>{i.target}</code> · <code>{short(i.merge_commit)}</code>
+        <span className={integrationBadge(i)} role="status" aria-label={`Integration ${i.id} status`}>{integrationStatus(i)}</span>
         {i.revert_commit && <small>reverted as <code>{short(i.revert_commit)}</code></small>}
         <button className="ghost" aria-expanded={open === i.id} onClick={() => setOpen(open === i.id ? "" : i.id)}>
           {open === i.id ? "Hide" : "View"} {i.id}</button>
       </div>
       {open === i.id && <IntegrationDetail base={base} id={i.id}
         onUpdate={entry => setItems(current => current?.map(item => item.id === entry.id ? entry : item) ?? null)} />}
-    </li>)}</ul> : <p>No integrations yet.</p>}
+    </li>)}</ul> : <p className="empty">No integrations yet.</p>}
   </section>;
 }

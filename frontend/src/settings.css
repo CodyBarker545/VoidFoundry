@@ -1,0 +1,63 @@
+/* Settings page and audit log (T-UI-8c). Design-system tokens only. */
+.settings-page > section {
+  display: grid;
+  gap: var(--space-3);
+  align-content: start;
+}
+.settings-page > section > * {
+  margin: 0;
+}
+.settings-page > section > h3 {
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.settings-page .cards {
+  align-items: start;
+}
+.settings-page .cards > section h4 {
+  margin-top: 0;
+}
+.settings-budget {
+  font-weight: var(--fw-medium);
+  color: var(--text);
+}
+.settings-facts {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--text-2);
+}
+.settings-facts > p {
+  margin: 0;
+}
+.settings-processes {
+  list-style: disc;
+  padding-left: var(--space-5);
+  color: var(--text-2);
+}
+.settings-page .kv dd {
+  overflow-wrap: anywhere;
+}
+.settings-page h4 {
+  margin: var(--space-2) 0 0;
+}
+
+/* Audit log */
+.audit-chain {
+  margin: 0;
+}
+.audit-table td small {
+  display: block;
+  margin: 0;
+  color: var(--text-muted);
+  max-width: 36rem;
+}
+.audit-table td small > span {
+  display: inline-block;
+  margin-right: var(--space-2);
+}
+.audit-table td:first-child {
+  white-space: nowrap;
+}
+.audit-more {
+  justify-self: start;
+}

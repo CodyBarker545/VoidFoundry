@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Lock } from "lucide-react";
+import "../projects.css";
 
 type Entry = { key: string; [field: string]: unknown };
 type PartName = "requirements" | "team" | "roadmap";
@@ -140,7 +141,7 @@ function JsonEditor({ name, part, save, disabled, changed }: {
     <textarea name="body" aria-label={name + " proposal JSON"} rows={14} defaultValue={original}
       onChange={event => changed(event.target.value !== original)} />
     <button type="reset" onClick={() => { changed(false); setInvalid(false); }}>Discard {name} JSON edits</button>
-    <button disabled={disabled}>Save {name} JSON revision</button>{invalid && <span>Invalid JSON</span>}
+    <button disabled={disabled}>Save {name} JSON revision</button>{invalid && <span className="error">Invalid JSON</span>}
   </form>;
 }
 
@@ -181,8 +182,8 @@ export function ConfigPanel({ projectId, view, refresh }: {
   }
   return <section aria-label="Project configuration" className="configPanel">
     <h3>Project configuration</h3>
-    {error && <p role="alert">{error}</p>}
-    {busy && <p role="status">Saving configuration…</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+    {busy && <p className="muted" role="status">Saving configuration…</p>}
     <h4>Current configuration</h4>
     <ul>{NAMES.map(name => {
       const part = view.parts[name];
@@ -211,11 +212,11 @@ export function ConfigPanel({ projectId, view, refresh }: {
     })}</ul>
     <small>Decision time and approver are not shown here: the overview reports only each part's current state.</small>
     <h4>Pending changes</h4>
-    {pending.length === 0 ? <p>No changes awaiting a decision.</p> : <ul>{pending.map(p => <li key={p.target} className="record">
+    {pending.length === 0 ? <p className="empty">No changes awaiting a decision.</p> : <ul>{pending.map(p => <li key={p.target} className="record">
       <strong>{p.label} awaits a decision</strong>
       <p>Impact: {impactText(view, p.target)}</p>
       {p.outdated && <p className="notice">Refresh or revise before deciding</p>}
-      <button disabled={busy || p.outdated} onClick={() => decide(p.target, p.fingerprint, "approved", p.version)}>
+      <button className="primary" disabled={busy || p.outdated} onClick={() => decide(p.target, p.fingerprint, "approved", p.version)}>
         Review and approve {p.target}</button>
       <button disabled={busy || p.outdated} onClick={() => decide(p.target, p.fingerprint, "rejected", p.version)}>
         Review and reject {p.target}</button>

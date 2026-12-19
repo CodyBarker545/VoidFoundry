@@ -1,5 +1,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { jsonCall } from "../integrations/http";
+import "../validation.css";
 
 type Baseline = {
   id: string;
@@ -21,25 +22,25 @@ export function Baselines({ projectId }: { projectId: string }) {
   });
   return <section className="panel" aria-label="Validation baselines">
     <h3>Validation baselines</h3>
-    {baselines.isPending && <p role="status">Loading validation baselines…</p>}
-    {baselines.error && <p role="alert">{baselines.error.message} <button onClick={() => void baselines.refetch()}>Retry</button></p>}
-    {measure.error && <p role="alert">{measure.error.message}</p>}
-    {measure.isPending && <p role="status">Measuring validation baseline…</p>}
-    {measure.isSuccess && <p role="status">Validation baseline recorded.</p>}
+    {baselines.isPending && <p className="muted" role="status">Loading validation baselines…</p>}
+    {baselines.error && <p className="error" role="alert">{baselines.error.message} <button onClick={() => void baselines.refetch()}>Retry</button></p>}
+    {measure.error && <p className="error" role="alert">{measure.error.message}</p>}
+    {measure.isPending && <p className="muted" role="status">Measuring validation baseline…</p>}
+    {measure.isSuccess && <p className="notice" role="status">Validation baseline recorded.</p>}
     {baselines.data && <>
-      <button type="button" disabled={measure.isPending} onClick={() => {
+      <div className="toolbar"><button type="button" className="primary" disabled={measure.isPending} onClick={() => {
         if (window.confirm("Run the configured validation checks on the current target commit and record a baseline?")) measure.mutate();
-      }}>Measure baseline</button>
-      {baselines.data.baselines.length ? <ul>{baselines.data.baselines.map(b =>
+      }}>Measure baseline</button></div>
+      {baselines.data.baselines.length ? <ul className="val-list">{baselines.data.baselines.map(b =>
         <li key={b.id}>
           <details>
             <summary><code>{b.revision.slice(0, 12)}</code> · <time dateTime={b.created_at}>{b.created_at}</time></summary>
-            <p>Validation profile digest <code>{b.profile}</code></p>
-            <ul>{b.checks.map(c => <li key={c.name}>
+            <p className="val-meta">Validation profile digest <code>{b.profile}</code></p>
+            <ul className="val-detail">{b.checks.map(c => <li key={c.name}>
               {c.name} · {c.passed ? "passed" : "failed"}{c.total != null && ` · ${c.total} tests`} · {c.seconds}s
             </li>)}</ul>
           </details>
-        </li>)}</ul> : <p>No validation baselines recorded.</p>}
+        </li>)}</ul> : <p className="empty">No validation baselines recorded.</p>}
     </>}
   </section>;
 }

@@ -1,6 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { useId, useState } from "react";
 import { ApprovalError, approvalCall } from "../workbench/approval";
+import "../validation.css";
 
 export type Regression = {
   baseline_id: string;
@@ -38,7 +39,7 @@ export function Regressions({ regression, endpoint, onAccepted }: {
   });
   const current = accept.data ?? regression;
   if (!current.findings.length) return null;
-  return <section aria-label="Regressions">
+  return <section className="val-regress" aria-label="Regressions">
     <h5>Regressions</h5>
     <p>Baseline <code>{current.baseline_id}</code></p>
     <ul>{current.findings.map((f, i) => <li key={i}>
@@ -46,7 +47,7 @@ export function Regressions({ regression, endpoint, onAccepted }: {
         : f.kind === "lost_tests" ? `test count ${f.baseline} → ${f.actual}`
         : `duration ${f.baseline}s → ${f.actual}s`}
     </li>)}</ul>
-    {current.accepted_by ? <div role="status">
+    {current.accepted_by ? <div className="notice" role="status">
       <p>Accepted by {current.accepted_by}
         {current.accepted_at && <> at <time dateTime={current.accepted_at}>{current.accepted_at}</time></>}.</p>
       {current.accepted_note && <p>{current.accepted_note}</p>}
@@ -59,6 +60,6 @@ export function Regressions({ regression, endpoint, onAccepted }: {
           accept.mutate({ url: endpoint, note: trimmedNote });
       }}>Accept regression</button>
     </>}
-    {accept.error && <p role="alert">{acceptanceError(accept.error)}</p>}
+    {accept.error && <p className="error" role="alert">{acceptanceError(accept.error)}</p>}
   </section>;
 }

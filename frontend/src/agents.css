@@ -1,0 +1,59 @@
+/* Agent registry and team versions (T-UI-8c). Builds on the design system's .row and .detail. */
+/* .row span would otherwise override a badge's colour inside a row. */
+.row .badge-success { color: var(--success-fg); }
+.row .badge-warning { color: var(--warning-fg); }
+.row .badge-danger { color: var(--danger-fg); }
+.row .badge-info { color: var(--info-fg); }
+.row .badge-neutral { color: var(--neutral-fg); }
+
+.agents-registry-title,
+.agents-team-title {
+  margin: var(--space-6) 0 var(--space-3);
+}
+.agents-registry-title:first-child {
+  margin-top: 0;
+}
+.detail .agents-revisions {
+  margin-top: var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: var(--space-3) var(--space-4);
+  line-height: var(--lh-body);
+}
+.detail .agents-revisions ul {
+  list-style: disc;
+  padding-left: var(--space-5);
+}
+.detail .agents-revisions ul ul {
+  margin-top: var(--space-1);
+  list-style: circle;
+}
+.detail .agents-authority {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-3) 0 0;
+  display: grid;
+  gap: var(--space-1);
+}
+.detail .agents-authority li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.detail .agents-authority small {
+  display: inline;
+  margin: 0;
+}
+.agents-team .detail {
+  padding-left: var(--space-5);
+}
+.agents-team .detail strong {
+  color: var(--text);
+}
+@media (max-width: 760px) {
+  .agents-team .detail {
+    padding-left: var(--space-3);
+  }
+}

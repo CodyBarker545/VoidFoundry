@@ -76,44 +76,44 @@ export function ReadinessPanel({ project }: {
 
   return <div className="studio"><section className="readiness" aria-label={`${project.name} readiness`}>
     <h2>{project.name} readiness</h2>
-    <p>{(readiness?.execution_enabled ?? project.execution_enabled) === true ? "Execution enabled" : "Execution disabled"}</p>
-    <p>Local mode does not protect files outside the repository or git-ignored assets in link mode.</p>
+    <p className={(readiness?.execution_enabled ?? project.execution_enabled) === true ? "badge badge-success" : "badge badge-neutral"}>{(readiness?.execution_enabled ?? project.execution_enabled) === true ? "Execution enabled" : "Execution disabled"}</p>
+    <p className="warn">Local mode does not protect files outside the repository or git-ignored assets in link mode.</p>
     <button type="button" disabled={busy} onClick={() => void query.refetch()}>Refresh readiness</button>
-    {query.isFetching && <p role="status">Checking readiness…</p>}
-    {query.isError && <p role="alert">{query.error.message}</p>}
-    {activation.isError && <p role="alert">{activation.error.message}</p>}
-    {activation.isSuccess && <p role="status">Level {activation.data.level} activation recorded.</p>}
+    {query.isFetching && <p className="muted" role="status">Checking readiness…</p>}
+    {query.isError && <p className="error" role="alert">{query.error.message}</p>}
+    {activation.isError && <p className="error" role="alert">{activation.error.message}</p>}
+    {activation.isSuccess && <p className="notice" role="status">Level {activation.data.level} activation recorded.</p>}
     {readiness && <>
-      <p role="status" aria-label="Readiness status"><strong>{stateLabels[readiness.state]}</strong>{readiness.level > 0 && ` · Level ${readiness.level} recorded`}</p>
+      <p className="readiness-state" role="status" aria-label="Readiness status"><strong>{stateLabels[readiness.state]}</strong>{readiness.level > 0 && ` · Level ${readiness.level} recorded`}</p>
       <ul aria-label="Readiness checklist">
         {readiness.items.map(item => {
           const { label, Icon } = itemStatuses[item.status];
           return <li className="record" key={item.id}>
-            <strong><Icon aria-hidden="true" size={16} /> {item.label} · {label}</strong>
+            <strong className={"item-" + item.status}><Icon aria-hidden="true" size={16} /> {item.label} · {label}</strong>
             {!item.auto && <small> · Operator confirmation</small>}
             <p>{item.detail}</p>
             {item.files.length > 0 && <ul>{item.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>}
           </li>;
         })}
       </ul>
-      {nextLevel !== null && <div>
+      {nextLevel !== null && <div className="activation">
         <label htmlFor="activation-note">Activation note (optional)</label>
         <textarea id="activation-note" rows={2} maxLength={1000} disabled={busy || !canActivate}
           value={note} onChange={event => setNote(event.target.value)} />
-        <button type="button" disabled={busy || !canActivate} onClick={() => {
+        <button type="button" className="primary" disabled={busy || !canActivate} onClick={() => {
           if (canActivate && !busy && window.confirm(`Record level ${nextLevel} activation for ${project.name}?`)) {
             activation.mutate({ level: nextLevel, note: note.trim() });
           }
         }}>Record level {nextLevel} activation</button>
       </div>}
-      <p>Each later level requires a separate decision.</p>
+      <p className="muted">Each later level requires a separate decision.</p>
       <ul>
         <li>Level 2 · Validated</li>
         <li>Level 3 · Assets and tools</li>
         <li>Level 4 · Isolated</li>
       </ul>
       <h3>Activation records</h3>
-      {readiness.activations.length === 0 ? <p>No activation records yet.</p> :
+      {readiness.activations.length === 0 ? <p className="empty">No activation records yet.</p> :
         <ul>{readiness.activations.map(record => <li key={record.id}>
           Level {record.level} · {record.approved_by} · <time dateTime={record.created_at}>{record.created_at}</time>
           <details><summary>Settings hash</summary><code>{record.settings_hash}</code></details>

@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import type { Execution } from "../Execution";
 import { ApprovalError, approvalCall } from "../workbench/approval";
+import { badge } from "./badge";
+import "../validation.css";
 
 type Candidate = {
   execution_id: string;
@@ -85,9 +87,9 @@ export function CandidateComparison({ projectId, execution, executions }: {
     const patch = executions.find(e => e.id === candidate.execution_id)?.patch;
     return patch?.sha256 === candidate.patch_sha256 ? patch.files : "Unavailable";
   };
-  return <section aria-label="Candidate comparison">
+  return <section className="val-compare" aria-label="Candidate comparison">
     <h4>Candidate comparison</h4>
-    <label>Other attempt <select value={other} disabled={pick.isPending} onChange={e => {
+    <div className="toolbar"><label>Other attempt <select value={other} disabled={pick.isPending} onChange={e => {
       setOther(e.target.value);
       preview.reset();
       pick.reset();
@@ -95,11 +97,11 @@ export function CandidateComparison({ projectId, execution, executions }: {
     }}>
       <option value="">Select an attempt</option>
       {choices.map(e => <option key={e.id} value={e.id}>{e.provider} · attempt {e.attempt} · {e.state}</option>)}
-    </select></label>{" "}
+    </select></label>
     <button type="button" disabled={!choices.some(e => e.id === other) || preview.isPending || pick.isPending || !!decision}
-      onClick={() => { pick.reset(); preview.mutate(other); }}>Compare candidates</button>
-    {preview.isPending && <p role="status">Loading candidate comparison…</p>}
-    {previewError && <p role={pending && pick.error ? undefined : "alert"}>{previewError.message}
+      onClick={() => { pick.reset(); preview.mutate(other); }}>Compare candidates</button></div>
+    {preview.isPending && <p className="muted" role="status">Loading candidate comparison…</p>}
+    {previewError && <p className="error" role={pending && pick.error ? undefined : "alert"}>{previewError.message}
       {incomplete && !pending && " The decision can be finished from the comparison page once the server reports which branch was kept."}
     </p>}
     {pending && <button type="button" disabled={pick.isPending} onClick={() => {
@@ -111,15 +113,15 @@ export function CandidateComparison({ projectId, execution, executions }: {
         expected_loser_revision: pending.expected_loser_revision,
       } });
     }}>Finish the decision (keep {pending.winner_execution_id} at {pending.expected_winner_revision.slice(0, 10)})</button>}
-    {pick.error && !stale && <p role="alert">{pick.error.message}</p>}
-    {changedNotice && <p role="status">{changedNotice}</p>}
-    {pick.isPending && <p role="status">Recording candidate decision…</p>}
-    {decision && <div role="status">
+    {pick.error && !stale && <p className="error" role="alert">{pick.error.message}</p>}
+    {changedNotice && <p className="warn" role="status">{changedNotice}</p>}
+    {pick.isPending && <p className="muted" role="status">Recording candidate decision…</p>}
+    {decision && <div className="notice" role="status">
       <p>Winner: <code>{winnerBranch ?? decision.winner_execution_id}</code> · Decided at{" "}
         <time dateTime={decision.decided_at}>{decision.decided_at}</time></p>
       {loserBranch && <p>Discarded: <code>{loserBranch}</code></p>}
     </div>}
-    {candidates && <table className="exec-table" aria-label="Compared candidates">
+    {candidates && <div className="table-wrap"><table className="val-table" aria-label="Compared candidates">
       <thead><tr><th scope="col">Candidate evidence</th>{candidates.map(c =>
         <th scope="col" key={c.execution_id}>{c.provider}</th>)}</tr></thead>
       <tbody>
@@ -127,8 +129,8 @@ export function CandidateComparison({ projectId, execution, executions }: {
         <tr><th scope="row">Revision</th>{candidates.map(c => <td key={c.execution_id}><code>{c.revision}</code></td>)}</tr>
         <tr><th scope="row">Patch SHA-256</th>{candidates.map(c => <td key={c.execution_id}><code>{c.patch_sha256}</code></td>)}</tr>
         <tr><th scope="row">Changed files</th>{candidates.map(c => <td key={c.execution_id}>{changedFiles(c)}</td>)}</tr>
-        <tr><th scope="row">Validation</th>{candidates.map(c => <td key={c.execution_id}>{c.validation}</td>)}</tr>
-        <tr><th scope="row">Review</th>{candidates.map(c => <td key={c.execution_id}>{c.review}</td>)}</tr>
+        <tr><th scope="row">Validation</th>{candidates.map(c => <td key={c.execution_id}><span className={badge(c.validation === "missing" ? "" : c.validation)}>{c.validation}</span></td>)}</tr>
+        <tr><th scope="row">Review</th>{candidates.map(c => <td key={c.execution_id}><span className={badge(c.review === "findings" ? "stale" : c.review === "missing" ? "" : c.review)}>{c.review}</span></td>)}</tr>
         {!decision && <tr><th scope="row">Decision</th>{candidates.map((winner, index) => {
           const loser = candidates[index === 0 ? 1 : 0];
           return <td key={winner.execution_id}>
@@ -148,6 +150,6 @@ export function CandidateComparison({ projectId, execution, executions }: {
           </td>;
         })}</tr>}
       </tbody>
-    </table>}
+    </table></div>}
   </section>;
 }

@@ -1,5 +1,6 @@
 import { type FormEvent, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import "./knowledge.css";
 
 /* Search over the active project's approved knowledge. Search only; nothing is changed. Text-only rendering. */
 
@@ -30,15 +31,15 @@ export function KnowledgePage({ projectId }: { projectId: string }) {
     if (text) setSubmitted(text);
   };
   return <div className="knowledge-page">
-    <form onSubmit={submit} role="search">
+    <form className="knowledge-search" onSubmit={submit} role="search">
       <input aria-label="Search knowledge" value={draft} maxLength={120} onChange={e => setDraft(e.target.value)} />
-      <button type="submit" disabled={!draft.trim()}>Search</button>
+      <button type="submit" className="primary" disabled={!draft.trim()}>Search</button>
     </form>
-    {!submitted ? <p>Search the approved knowledge for this project.</p>
-      : query.isError ? <p role="alert">Search unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>
-      : !query.data ? <p role="status">Searching…</p>
-      : query.data.results.length === 0 ? <p>No results for "{submitted}".</p>
-      : <ol aria-label="Results">{query.data.results.map((hit, i) => <li key={`${hit.source}-${i}`}>
+    {!submitted ? <p className="empty">Search the approved knowledge for this project.</p>
+      : query.isError ? <p className="error" role="alert">Search unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>
+      : !query.data ? <p className="muted" role="status">Searching…</p>
+      : query.data.results.length === 0 ? <p className="empty">No results for "{submitted}".</p>
+      : <ol className="knowledge-results" aria-label="Results">{query.data.results.map((hit, i) => <li key={`${hit.source}-${i}`}>
         <strong>{hit.source}</strong>{hit.heading ? <> · <span>{hit.heading}</span></> : null}
         {typeof hit.score === "number" ? <small> · score {hit.score}</small> : null}
         <p>{hit.excerpt ?? ""}</p></li>)}</ol>}

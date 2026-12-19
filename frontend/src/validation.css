@@ -1,0 +1,232 @@
+/* Validation, results, regressions, requirements, baselines (T-UI-8c). Used on the Validation page and
+   inside Workbench and Execution, so every rule is scoped to a val- class and uses design-system tokens only. */
+
+.val-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-bottom: var(--space-4);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+}
+.val-page > * + * {
+  margin-top: var(--space-4);
+}
+
+.val-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+.val-bar > b {
+  color: var(--text);
+}
+.val-bar small {
+  display: inline;
+  margin: 0;
+}
+.val-bar > .val-grow {
+  margin-left: auto;
+}
+
+/* A list of cards: runs, task entries, proposals, baselines. */
+.val-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+.val-list > li {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  min-width: 0;
+}
+.val-list .val-list > li {
+  background: var(--surface-1);
+}
+.val-list > li > .val-bar + * {
+  margin-top: var(--space-3);
+}
+
+/* Validation for one task attempt. */
+.val-panel {
+  margin-top: var(--space-2);
+  padding-left: var(--space-3);
+  border-left: 3px solid var(--accent-subtle-border);
+  display: grid;
+  gap: var(--space-3);
+}
+.val-panel > * {
+  margin: 0;
+}
+.val-attempts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.val-attempts > li {
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  min-width: 0;
+}
+.val-detail {
+  list-style: disc;
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-5);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.val-detail > li + li {
+  margin-top: var(--space-1);
+}
+.val-detail details {
+  margin-top: var(--space-1);
+}
+.val-detail pre {
+  max-height: 220px;
+  white-space: pre-wrap;
+}
+.val-corrections {
+  margin: 0;
+  padding-left: var(--space-5);
+  list-style: disc;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+
+/* Result card for one task. */
+.val-result {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.val-result > p {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+  max-width: none;
+}
+.val-result > p > strong {
+  flex: 0 0 8rem;
+  color: var(--text-muted);
+  font-weight: var(--fw-medium);
+}
+.val-result > p > button {
+  margin-left: 0;
+}
+
+/* Regressions inside an attempt. */
+.val-regress {
+  margin-top: var(--space-2);
+  padding: var(--space-3);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+.val-regress h5 {
+  color: var(--warning-fg);
+  margin-top: 0;
+}
+.val-regress > * + * {
+  margin-top: var(--space-2);
+}
+.val-regress ul {
+  list-style: disc;
+  padding-left: var(--space-5);
+}
+.val-regress textarea {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-1);
+}
+
+/* Forms on this page: label above field. */
+.val-form {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+.val-form fieldset {
+  display: grid;
+  gap: var(--space-3);
+  border: 0;
+  padding: 0;
+}
+.val-form label {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--text-2);
+}
+.val-form textarea,
+.val-form input:not([type="checkbox"]),
+.val-form select {
+  width: 100%;
+}
+
+/* Candidate comparison and re-run preview. */
+.val-compare {
+  display: grid;
+  gap: var(--space-3);
+}
+.val-compare > * {
+  margin: 0;
+}
+.val-compare th[scope="row"] {
+  color: var(--text-muted);
+  text-align: left;
+  white-space: nowrap;
+}
+.val-compare td code {
+  word-break: break-all;
+}
+.val-note {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.val-reexecute {
+  display: grid;
+  gap: var(--space-3);
+  justify-items: start;
+}
+.val-reexecute > * {
+  margin: 0;
+}
+.val-reexecute section {
+  justify-self: stretch;
+}
+
+.val-meta {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+@media (max-width: 760px) {
+  .val-result > p > strong {
+    flex-basis: 100%;
+  }
+}
