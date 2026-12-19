@@ -74,67 +74,77 @@ def by_path(body):
     return {a["path"]: a for a in body["assets"]}
 
 
-def test_lists_added_and_modified_glbs_with_size_hash_and_validity(kept):
-    r = kept["client"].get(kept["base"])
-    assert r.status_code == 200
+def test_listing_serving_and_read_only_guarantee(kept):
+    """One kept change, read many ways: the list, a served file, and that none of it writes to the project."""
+    client, base, root = kept["client"], kept["base"], kept["root"]
+    state = lambda: (git(["status", "--porcelain"], cwd=root), git(["for-each-ref"], cwd=root))
+    before = state()
+
+    r = client.get(base)
+    assert r.status_code == 200, "list"
     body = r.json()
-    assert body["read_only"] is True and body["branch_available"] is True
+    assert body["read_only"] is True and body["branch_available"] is True, "list flags"
     found = by_path(body)
-    assert sorted(found) == ["models/bad.glb", "models/mod.glb", "models/new.glb"]  # same.glb is unchanged
+    assert sorted(found) == ["models/bad.glb", "models/mod.glb", "models/new.glb"], "same.glb is unchanged"
     new = tiny_glb(b"abcd")
     assert found["models/new.glb"] == dict(path="models/new.glb", size=len(new), sha256=hashlib.sha256(new).hexdigest(),
-                                           valid=True, too_large=False, reason=None)
-    assert found["models/mod.glb"]["valid"] is True
-    assert found["models/mod.glb"]["sha256"] == hashlib.sha256(tiny_glb(b"changed!")).hexdigest()
-    assert found["models/bad.glb"]["valid"] is False and found["models/bad.glb"]["reason"]
+                                           valid=True, too_large=False, reason=None), "new.glb entry"
+    assert found["models/mod.glb"]["valid"] is True, "mod.glb valid"
+    assert found["models/mod.glb"]["sha256"] == hashlib.sha256(tiny_glb(b"changed!")).hexdigest(), "mod.glb hash"
+    assert found["models/bad.glb"]["valid"] is False and found["models/bad.glb"]["reason"], "bad.glb entry"
+
+    r = client.get(f"{base}/models/new.glb")
+    assert r.status_code == 200 and r.content == tiny_glb(b"abcd"), "serve new.glb"
+    assert r.headers["content-type"] == "model/gltf-binary", "content-type"
+    assert r.headers["x-content-type-options"] == "nosniff", "nosniff"
+    assert r.headers["cache-control"] == "no-store", "cache-control"
+    assert client.get(f"{base}/models/bad.glb").status_code == 409, "invalid header refused for preview"
+
+    assert state() == before, "listing and serving wrote to the project checkout or refs"
 
 
-def test_a_valid_glb_is_served_from_the_branch_with_safe_headers(kept):
-    r = kept["client"].get(f"{kept['base']}/models/new.glb")
-    assert r.status_code == 200 and r.content == tiny_glb(b"abcd")
-    assert r.headers["content-type"] == "model/gltf-binary"
-    assert r.headers["x-content-type-options"] == "nosniff" and r.headers["cache-control"] == "no-store"
-
-
-def test_the_working_tree_is_not_the_source(kept, review_rig):
+def test_the_working_tree_is_not_the_source(kept):
     (kept["root"] / "models" / "new.glb").write_bytes(b"in the project checkout only")
     r = kept["client"].get(f"{kept['base']}/models/new.glb")
     assert r.status_code == 200 and r.content == tiny_glb(b"abcd")
 
 
-def test_invalid_header_is_listed_but_refused_for_preview(kept):
-    assert kept["client"].get(f"{kept['base']}/models/bad.glb").status_code == 409
-
-
-@pytest.mark.parametrize("path", ["models/same.glb", "notes.txt", "models/missing.glb", "../models/new.glb",
-                                  "models/%2e%2e/models/new.glb", "%2e%2e/models/new.glb", "/models/new.glb",
-                                  "models%5Cnew.glb", "C:/x.glb", "models//new.glb"])
-def test_traversal_and_paths_outside_the_diff_are_404(kept, path):
-    assert kept["client"].get(f"{kept['base']}/{path}").status_code == 404
-
-
-def test_oversize_is_listed_as_too_large_and_refused_with_413(kept, monkeypatch):
-    monkeypatch.setattr(assets, "MAX_ASSET_BYTES", len(tiny_glb(b"abcd")) - 1)
-    item = by_path(kept["client"].get(kept["base"]).json())["models/new.glb"]
-    assert item["too_large"] is True and item["valid"] is False and item["sha256"] is None
-    assert kept["client"].get(f"{kept['base']}/models/new.glb").status_code == 413
-
-
-def test_guard_and_unknown_ids(kept):
+def test_refusals_share_one_kept_change(kept):
+    """Every refusal reads the same kept change: bad paths, 409, 413, 403, unknown ids and a git timeout."""
     from fastapi.testclient import TestClient
-    bare = TestClient(kept["client"].app, base_url="http://localhost")
-    assert bare.get(kept["base"]).status_code == 403
-    assert bare.get(f"{kept['base']}/models/new.glb").status_code == 403
-    pid = kept["pid"]
-    assert kept["client"].get(f"/api/projects/{pid}/changes/nope/assets").status_code == 404
-    assert kept["client"].get(f"/api/projects/nope/changes/{kept['patch_id']}/assets").status_code == 404
+    client, base, pid = kept["client"], kept["base"], kept["pid"]
 
+    for path in ["models/same.glb", "notes.txt", "models/missing.glb", "../models/new.glb",
+                 "models/%2e%2e/models/new.glb", "%2e%2e/models/new.glb", "/models/new.glb",
+                 "models%5Cnew.glb", "C:/x.glb", "models//new.glb"]:
+        assert client.get(f"{base}/{path}").status_code == 404, f"404 expected for path {path!r}"
 
-def test_nothing_is_written_to_the_project(kept):
-    before = (git(["status", "--porcelain"], cwd=kept["root"]), git(["for-each-ref"], cwd=kept["root"]))
-    kept["client"].get(kept["base"])
-    kept["client"].get(f"{kept['base']}/models/new.glb")
-    assert (git(["status", "--porcelain"], cwd=kept["root"]), git(["for-each-ref"], cwd=kept["root"])) == before
+    # The server decodes %2f to "/" before routing, so it names the same listed path, nothing else.
+    assert client.get(f"{base}/models%2fnew.glb").content == tiny_glb(b"abcd"), "encoded slash names the listed path"
+    assert client.get(f"{base}/models%2fsame.glb").status_code == 404, "encoded slash, unchanged file"
+    assert client.get(f"{base}/models%2F..%2Fmodels%2Fnew.glb").status_code == 404, "encoded traversal"
+
+    bare = TestClient(client.app, base_url="http://localhost")
+    assert bare.get(base).status_code == 403, "list without the guard header"
+    assert bare.get(f"{base}/models/new.glb").status_code == 403, "serve without the guard header"
+    assert client.get(f"/api/projects/{pid}/changes/nope/assets").status_code == 404, "unknown change id"
+    assert client.get(f"/api/projects/nope/changes/{kept['patch_id']}/assets").status_code == 404, "unknown project id"
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(assets, "MAX_ASSET_BYTES", len(tiny_glb(b"abcd")) - 1)
+        item = by_path(client.get(base).json())["models/new.glb"]
+        assert item["too_large"] is True and item["valid"] is False and item["sha256"] is None, "oversize listing"
+        assert client.get(f"{base}/models/new.glb").status_code == 413, "oversize refused with 413"
+
+    import subprocess
+
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git", 30)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(assets, "git_bytes", slow)
+        assert client.get(base).status_code == 409, "git timeout on list is 409"
+        assert client.get(f"{base}/models/new.glb").status_code == 409, "git timeout on serve is 409"
 
 
 def test_a_discarded_branch_lists_nothing(kept):
@@ -162,13 +172,6 @@ def test_valid_path_rules(path, ok):
     assert assets.valid_path(path) is ok
 
 
-def test_an_encoded_slash_is_decoded_before_validation(kept):
-    # The server decodes %2f to "/" before routing, so it names the same listed path, nothing else.
-    assert kept["client"].get(f"{kept['base']}/models%2fnew.glb").content == tiny_glb(b"abcd")
-    assert kept["client"].get(f"{kept['base']}/models%2fsame.glb").status_code == 404
-    assert kept["client"].get(f"{kept['base']}/models%2F..%2Fmodels%2Fnew.glb").status_code == 404
-
-
 def test_a_symlink_glb_on_the_branch_is_neither_listed_nor_served(kept, review_rig):
     with Session(review_rig.engine) as s:
         worktree = Path(s.get(db.AgentSession, kept["out"]["session_id"]).workspace["path"])
@@ -184,14 +187,3 @@ def test_a_tag_with_the_branch_name_does_not_shadow_the_branch(kept):
     git(["tag", branch, "HEAD"], cwd=kept["root"])  # a tag named like the branch, at the base commit
     assert "models/new.glb" in by_path(kept["client"].get(kept["base"]).json())
     assert kept["client"].get(f"{kept['base']}/models/new.glb").content == tiny_glb(b"abcd")
-
-
-def test_a_git_timeout_is_a_409_not_a_500(kept, monkeypatch):
-    import subprocess
-
-    def slow(*args, **kwargs):
-        raise subprocess.TimeoutExpired("git", 30)
-
-    monkeypatch.setattr(assets, "git_bytes", slow)
-    assert kept["client"].get(kept["base"]).status_code == 409
-    assert kept["client"].get(f"{kept['base']}/models/new.glb").status_code == 409
