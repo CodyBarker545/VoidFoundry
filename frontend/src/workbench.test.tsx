@@ -144,6 +144,7 @@ test("labels a before-rewind checkpoint as an undo only after the rewind happene
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   expect(await screen.findByRole("button", { name: "Files saved before a failed rewind" })).toBeTruthy();
   expect(screen.getAllByRole("button", { name: "Undo that rewind" })).toHaveLength(1);
+  expect(screen.getByText(/Files rewound to just before the earlier rewind/)).toBeTruthy();
 });
 
 test("hides the rewind control while a turn runs", async () => {

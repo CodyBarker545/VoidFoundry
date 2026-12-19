@@ -273,8 +273,12 @@ def test_checkpoints_and_files_only_rewind(workbench, lo):
     failed = client.post(url + "/rewind", json={"checkpoint": 1})
     worker.restore = real
     assert failed.status_code == 409 and failed.json()["detail"]["code"] == "rewind_failed"
-    assert "checkpoint 6" in failed.json()["detail"]["detail"]
-    assert [c["reason"] for c in checkpoints()][-1] == "before_rewind"
+    assert "partly changed" in failed.json()["detail"]["detail"] and "checkpoint 6" in failed.json()["detail"]["detail"]
+    worker.restore = lambda *a: (_ for _ in ()).throw(lm.RestoreRefused("x"))
+    refused = client.post(url + "/rewind", json={"checkpoint": 1})
+    worker.restore = real
+    assert refused.status_code == 409 and "nothing was changed" in refused.json()["detail"]["detail"]
+    assert [c["reason"] for c in checkpoints()][-2:] == ["before_rewind"] * 2
 
     # HEAD did not move: Keep commits the rewound files.
     assert client.post(url + "/end", json={"outcome": "keep"}).json()["outcome"] == "proposed"

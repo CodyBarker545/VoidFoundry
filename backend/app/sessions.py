@@ -533,6 +533,11 @@ class SessionManager:
             raise SessionError("rewind_failed", "The current files could not be saved first, so nothing was changed.")
         try:
             restored, removed = live.ctx.worker.restore(live.ctx.ref, target["tree"])
+        except localmode.RestoreRefused:
+            # Refused before any file was touched. The before-rewind checkpoint is kept: it is
+            # only a saved copy of unchanged files, and dropping it would need a second ref step.
+            raise SessionError("rewind_failed", "The rewind was refused and nothing was changed: "
+                               "a folder in the workspace is a link or points outside it.") from None
         except (OSError, GitError, ValueError, subprocess.SubprocessError):
             raise SessionError("rewind_failed", (
                 "The files could not be fully restored and may be partly changed. The state from just before "

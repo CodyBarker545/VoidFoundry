@@ -196,7 +196,7 @@ function timeline(events: Entry[]): Turn[] {
     } else if (kind === "workspace.rewound") {
       const before = typeof data.before === "number" ? saved.get(data.before) : undefined;
       if (before?.kind === "checkpoint") before.undoes = true;
-      turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, "turn_end")} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
+      turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, (typeof data.checkpoint === "number" && saved.get(data.checkpoint)?.kind === "checkpoint" ? (saved.get(data.checkpoint) as { reason: string }).reason : ""))} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
     } else if (kind === "provider.other" || kind === "session.cli") {
       const last = turn.items.at(-1);
       if (last?.kind === "collapsed") last.entries.push({ label: kind, data });

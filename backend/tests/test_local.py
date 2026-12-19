@@ -984,7 +984,7 @@ def test_restore_refuses_a_junction_and_changes_nothing(lo):
     shutil.rmtree(wt / "src")
     _winapi.CreateJunction(str(outside), str(wt / "src"))
     (wt / "notes.txt").write_bytes(b"later\n")  # would be removed by a restore: must stay
-    with pytest.raises(lm.RestoreFailed):
+    with pytest.raises(lm.RestoreRefused):
         lo.local.restore(ref, tree)
     assert list(outside.iterdir()) == [] and (wt / "src").is_junction()
     assert (wt / "notes.txt").read_bytes() == b"later\n"
