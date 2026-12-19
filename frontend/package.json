@@ -8,6 +8,10 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
+    "@excalidraw/excalidraw": "0.18.1",
+    "@git-diff-view/core": "0.1.8",
+    "@git-diff-view/react": "0.1.8",
+    "@google/model-viewer": "4.4.0",
     "@tanstack/react-query": "^5",
     "lucide-react": "^0.545.0",
     "react": "^19",
@@ -25,5 +29,10 @@
     "typescript": "^5",
     "vite": "^6.4",
     "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "@google/model-viewer": {
+      "three": "$three"
+    }
   }
 }

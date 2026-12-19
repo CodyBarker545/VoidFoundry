@@ -67,7 +67,7 @@ export function SessionScreen({ projectId }: { projectId: string }) {
   }
   const showBoard = !narrow || boardView;
   return <div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}>
-    {showBoard && <BoardPanel />}
+    {showBoard && <BoardPanel projectId={projectId} sessionId={sessionId} />}
     <div className="sh-dock">
       {!hidden && <aside className="sh-list" aria-label="Sessions">
         <header>
