@@ -1,0 +1,16 @@
+/* Add project dialog (T-DIR-10b). Tokens only. */
+.ap-backdrop { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: rgb(0 0 0 / 60%); }
+.ap-dialog { width: min(560px, 94vw); max-height: 90vh; overflow: auto; padding: var(--space-5, 20px); display: grid; gap: var(--space-3);
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; color: var(--text); }
+.ap-dialog h2 { margin: 0; font-size: var(--fs-lg); }
+.ap-dialog form { display: grid; gap: var(--space-3); }
+.ap-dialog label { display: grid; gap: var(--space-1); font-size: var(--fs-sm); color: var(--text-2); }
+.ap-dialog label.ap-check { display: flex; align-items: center; gap: var(--space-2); }
+.ap-dialog fieldset { border: 1px solid var(--border-subtle); border-radius: 8px; display: grid; gap: var(--space-2); margin: 0; }
+.ap-dialog [role="tablist"] { display: flex; gap: var(--space-2); }
+.ap-dialog [role="tab"][aria-selected="true"] { background: var(--accent-subtle); border-color: var(--accent-subtle-border); color: var(--on-accent-subtle); }
+.ap-preview { display: grid; gap: var(--space-2); padding: var(--space-3); background: var(--surface-2); border-radius: 8px; }
+.ap-preview p, .ap-preview ul { margin: 0; }
+.ap-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
+.ap-dialog .error { color: var(--danger-fg); }
+.topbar .add-project-buttons { display: inline-flex; gap: var(--space-2); }
