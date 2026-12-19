@@ -327,3 +327,93 @@ def test_transient_failure_is_retried_not_skipped(rig, monkeypatch):
     assert sorted(i["source"]["path"] for i in again) == ["t/a.py", "t/b.py"]
     with Session(rig.engine) as s:
         assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=sid)) == 2
+
+
+# ---- T-DIR-5a: the agent's own posts (`board.posted` events) become cards in the turn's column
+
+def record(rig, sid, data):  # a post may carry a `kind` field, which Rig.event takes for itself
+    with Session(rig.engine) as s, s.begin():
+        last = s.scalar(select(func.max(db.SessionEvent.sequence)).filter_by(session_id=sid)) or 0
+        s.add(db.SessionEvent(session_id=sid, sequence=last + 1, kind="board.posted", data=data))
+
+
+def post_turn(rig, sid, number, prompt, files, posts):
+    """A turn like `rig.turn`, with the agent's posts recorded during it (before its checkpoint)."""
+    rig.event(sid, "message.sent", text=prompt, attachments=[])
+    put(rig.repo, files)
+    for data in posts:
+        record(rig, sid, data)
+    tree = snapshot(rig.repo, sid, number)
+    rig.event(sid, "turn.checkpoint", checkpoint=number, turn=number, tree=tree, files=len(files), reason="turn_end")
+    return tree
+
+
+def test_agent_posts_become_cards_in_their_turn(rig):
+    sid = rig.session(rig.start)
+    on, cmp = "show_on_board", "show_comparison"
+    t1 = post_turn(rig, sid, 1, "make art", {"art/a.png": PNG, "src/m.py": "print(1)\n"}, [
+        dict(tool=on, title="Render", path="art/a.png"),
+        dict(tool=on, title="Thoughts", text="line one\nline two"),
+        dict(tool=cmp, title="Now vs then", before="src/m.py", after="src/m.py"),
+        dict(tool=cmp, title="Since start", before="old.txt", after="src/m.py", before_from="session_start"),
+        dict(tool=on, title="Forced", path="src/m.py", kind="document"),
+        dict(tool=on, title="Odd", path="data.bin"),
+        dict(tool=on, title="Secret", path=".env"),            # protected: never a card
+        dict(tool="show_something_else", title="Junk"),         # not a recorded post that holds up
+    ])
+    board = rig.board(sid)
+    by_title = {i["title"]: i for i in board["items"]}
+    assert set(by_title) == {"a.png", "m.py", "Render", "Thoughts", "Now vs then", "Since start", "Forced", "Odd"}
+    with Session(rig.engine) as s:
+        ids = {e.data["title"]: e.id for e in s.scalars(select(db.SessionEvent).filter_by(session_id=sid, kind="board.posted"))}
+        keys = {i.title: i.auto_key for i in s.scalars(select(db.BoardItem).filter_by(session_id=sid))}
+    for title in ("Render", "Thoughts", "Now vs then", "Since start", "Forced", "Odd"):
+        assert keys[title] == f"post:{ids[title]}" and by_title[title]["origin"] == "agent"
+        assert by_title[title]["source"]["turn"] == 1 and by_title[title]["source"]["prompt"] == "make art"
+    assert by_title["a.png"]["origin"] == "auto"
+    render = by_title["Render"]
+    assert render["kind"] == "image" and render["content"] == dict(path="art/a.png", revision=t1, previous=None)
+    assert render["source"] == dict(turn=1, prompt="make art", path="art/a.png", revision=t1)
+    assert by_title["Thoughts"]["kind"] == "note" and by_title["Thoughts"]["content"] == dict(text="line one\nline two")
+    assert by_title["Forced"]["kind"] == "document" and by_title["Odd"]["kind"] == "document"
+    assert by_title["Now vs then"]["kind"] == "compare"
+    assert by_title["Now vs then"]["content"] == dict(before=dict(path="src/m.py", revision=t1), before_from="now",
+                                                      after=dict(path="src/m.py", revision=t1))
+    assert by_title["Since start"]["content"] == dict(before=dict(path="old.txt", revision=rig.start), before_from="session_start",
+                                                      after=dict(path="src/m.py", revision=t1))
+    # one column, the turn's automatic cards first and the posts below them in the order made
+    column = sorted(board["items"], key=lambda i: i["y"])
+    assert [i["title"] for i in column] == ["a.png", "m.py", "Render", "Thoughts", "Now vs then", "Since start",
+                                            "Forced", "Odd"]
+    assert {i["x"] for i in column} == {0.0} and [i["y"] for i in column] == [n * 324.0 for n in range(8)]
+    assert rig.board(sid)["items"] == board["items"]  # reading again adds nothing
+
+    # a post made during turn 2 belongs to turn 2, and one made after the last checkpoint waits for the next
+    record(rig, sid, dict(tool=on, title="Late", text="after the turn"))
+    t2 = post_turn(rig, sid, 2, "more", {"src/m.py": "print(2)\n"}, [dict(tool=on, title="Second", text="two")])
+    second = {i["title"]: i for i in rig.board(sid)["items"]}
+    assert second["Late"]["source"]["turn"] == 2 and second["Second"]["source"]["turn"] == 2
+    assert second["Late"]["source"]["revision"] == t2
+    assert len(second) == 8 + 2  # Late and Second; src/m.py keeps its one automatic card, updated in place
+
+
+def test_posts_count_towards_the_cap_and_two_readers_make_no_duplicates(rig):
+    sid = rig.session(rig.start)
+    posts = [dict(tool="show_on_board", title=f"p{i}", text=str(i)) for i in range(305)]
+    post_turn(rig, sid, 1, "many", {f"gen/f{i}.py": f"{i}\n" for i in range(5)}, posts)
+    gate, results = threading.Barrier(4), []
+
+    def read():
+        gate.wait()
+        results.append(rig.client.get(f"/api/projects/{rig.pid}/sessions/{sid}/board").status_code)
+
+    threads = [threading.Thread(target=read) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert results == [200] * 4
+    with Session(rig.engine) as s:
+        keys = s.scalars(select(db.BoardItem.auto_key).filter_by(session_id=sid)).all()
+        assert len(keys) == len(set(keys)) == 300  # 5 automatic cards and 295 of the 305 posts
+        assert sum(k.startswith("post:") for k in keys) == 295
