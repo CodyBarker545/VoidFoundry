@@ -4,7 +4,8 @@ Process: [ORCHESTRATOR.md](ORCHESTRATOR.md). One active ticket per builder. Stat
 
 ## State at 2026-12-19
 
-- `main` at `b5e2697` (pushed). The last gate on `b5e2697` passed: backend 1122 passed / 15 skipped, frontend 268 passed, build passed, 652 s.
+- `main` at `798a9df` (pushed 2026-12-19, T-WB-2). The gate on `798a9df` passed: backend 1144 passed / 15 skipped, alembic one head (`t660`), frontend 271 tests in 32 files, build passed, 1011 s (`runs\check-798a9dff-3a2afb-20261219-140340.json`). From now on merges into local `main` get light checks and the full gate runs before each push (docs/ORCHESTRATOR.md, human 2026-12-19).
+- Earlier: `main` at `b5e2697`, gate passed: backend 1122 passed / 15 skipped, frontend 268 passed, build passed, 652 s.
 - The 2026-12-16 checkpoint (main `8981608`, branches `c5-ui`, `c-local`, `c-tools`) is superseded and removed. This board sits on `c-tools` at `714b75b`, one commit after `b5e2697`.
 - Status cells below that said built, implemented, started or active for work that is on main now read `merged (on main; <sha>)`; the old text follows `was:`, shortened. Statuses were set by T-DOC-2 from `git log` and `git merge-base --is-ancestor <sha> b5e2697`, not re-run.
 
@@ -118,110 +119,12 @@ New tickets come from the open rows of the current milestones (D, G level 1, the
 | T-ROLES | Development workflow: one orchestrator and four roles (backend builder, frontend builder, test engineer, reviewer); the brief; at most two builders by default, more only with a distinct outcome, separate files and no unsettled contract; provider and model shown before dispatch; different-provider review where required | orchestrator | AGENTS.md, docs/ORCHESTRATOR.md, docs/TESTING.md (one reference), .claude/agents/*.md, docs/TICKETS.md | - | human reviews the role map and the T-WB-2 brief | merged (on main; f2cef5d). Role map and brief adopted by the human 2026-12-19 with revisions. |
 | T-DOC-2 | Milestone docs and board in line with main; purge of outdated docs (human's choices 2026-12-19) | Claude builder | docs/**, README.md | - | UTF-8/NUL check; diff limited to docs | merged (on main; f2cef5d) |
 | T-WB-1 | Workbench checkpoints per turn and files-only rewind (C5) | Claude backend builder (it also did the UI; written before the role split) | see VoidFoundryWorkspaces/ticket-T-WB-1.md | - | focused backend and frontend checks; review (Git operations); deliberate-bug check | merged (on main; f2cef5d). Final revision 1567d36; gate f2cef5d passed 2026-12-19 (backend 1127 passed / 15 skipped, alembic one head, frontend 270 tests, build). Same-provider (Claude) review of 1567d36: nothing to fix. **Cross-provider review: not done.** **Same-provider exception** granted by the human 2026-12-19, words: "Merge, rewind exception". It does not satisfy the cross-provider check: a Codex review of 1567d36 is still owed when Codex usage returns. |
-| T-WB-2a | Image input, backend: upload, validate, re-encode and store images; attach them to the next message (C5) | Claude backend builder (Sonnet 5.5) | see "Coverage plans: T-WB-2" | T-WB-1 merged | see the brief | ready (T-WB-1 merged); not approved to start |
-| T-WB-2b | Image input, frontend: paste, drop and picker, thumbnails, send with the message (C5) | Claude frontend builder (Sonnet 5.5) | see "Coverage plans: T-WB-2" | T-WB-1 merged; the API contract in the brief | see the brief | ready (T-WB-1 merged); not approved to start |
+| T-WB-2a | Image input, backend: upload, validate, re-encode and store images; attach them to the next message (C5) | Claude backend builder (Sonnet 5.5) | backend/app/attachments.py (new), workbench.py, sessions.py, events.py, adapters/mock.py, requirements.in/.txt, tests test_attachments.py (new), test_workbench.py, test_adapters.py, docs/IMPLEMENTATION.md | T-WB-1 merged | focused check (test_attachments, test_workbench, test_adapters); same-provider review (untrusted input, new dependency; not on the cross-provider list) | merged (on main; 798a9df, pushed). Human yes to start 2026-12-19. Built 9324d81 (orchestrator rerun 108 passed); review 1 (Claude claude-sonnet-5-5): no must-fix, 3 should-fix (upload race, memory on large images, unbounded body read); human chose "Fix first". Final revision 0b90a2c: Operation reservation during upload, JPEG draft + in-place shrink, Content-Length and streamed body cap (413 before parse), Pillow formats allowlist; orchestrator rerun 111 passed; re-review: no must-fix. Pillow 13.0.0 pinned. Deviations accepted: shrink below 1568 px to fit 512 KiB; 413 for a side over 8000 px; 422 `malformed` for bad base64; >4 ids give pydantic 422; 413/422 now precede the session 404. Process note: the builder once piped an empty heredoc into `python -` (stopped, no effect). Follow-ups: T-WB-3. |
+| T-WB-2b | Image input, frontend: paste, drop and picker, thumbnails, send with the message (C5) | Claude frontend builder (Sonnet 5.5) | frontend/src/Workbench.tsx, workbench/Attachments.tsx (new), workbench.test.tsx | T-WB-1 merged; the API contract in the brief | focused check (workbench, workbench-review vitest; tsc); same-provider review | merged (on main; 798a9df, pushed). Built 1da151b (rerun 46 passed). Orchestrator fake-vs-real comparison found thumbnails would 403 (plain `<img src>` cannot send the guard header): fixed in 89db081 with guarded fetch + blob URLs, fake refuses the GET without the header; also `malformed` and send-side `images_unsupported` messages. Review nit fixed in e68f133 (notice when an image can't be attached). Final revision e68f133: rerun 46 passed, tsc clean; re-review: no findings. Candidate 798a9df = 0b90a2c + e68f133 + c-tools 6bbaa8f; gate passed (see State). |
+| T-WB-3 | T-WB-2 follow-ups from review: pixel cap on uploads (needs the human's decision: an extra refusal beyond the contract; full 8000x8000 non-JPEG still decodes ~192-256 MB); 500 on a non-numeric Content-Length; 422 body echoes pydantic `input` (use include_input=False); ids consumed when a turn never attaches them, and Claude adapter images leaking into the next turn if a turn fails before exchange; Storage.save never repairs a corrupt file, no temp cleanup, no GC of orphan images; no Cache-Control on the attachment GET; 16-bit PNG clipping; real Claude/ACP adapter and real-browser checks of image input | backend builder (+ frontend if UI copy changes) | backend/app/attachments.py, workbench.py, sessions.py, adapters/claude.py, tests | T-WB-2 merged | focused check; review if storage or adapter behaviour changes | not approved to start |
 | T-SUITE-POLICY | Adopt the anti-bloat testing policy (draft below) into docs/AGENT_STANDARDS.md and builder briefs | Claude | docs/AGENT_STANDARDS.md, ORCHESTRATOR.md | - | human approves the text | no | SUPERSEDED 2026-12-18 by the human: no time limits; "tests need to be better engineered". Replaced by the orchestration revision on t-policy: the design rule in docs/TESTING.md "Writing tests", four roles, coverage plans, one home per rule. The draft below is kept only as history. |
 | T-UI-7 | Workbench UI gaps found in the 2026-12-18 frog rerun: (1) Session diff panel (validation, approval, merge) renders clipped inside the session header strip and Approve/Merge are unreachable even at 1800 px; (2) the 3D asset preview is mounted only on task Changes cards (Execution.tsx:513), not on workbench branches, though the assets API accepts session ids; (3) during Keep the poll shows the T-BE-35 keep_failed pre-mark as "The branch could not be checked ()" before the real outcome lands; (4) Review branch with the mock reviewer only errors (malformed output) - hide or explain. | Claude | frontend/src/Workbench.tsx, workbench/*, workbench.css, tests | - | vitest focused + gate | no | done: human yes 2026-12-18; builder started in worktree VoidFoundry-ui7 (t-ui7 from main 3ddf6c8), brief ticket-T-UI-7.md; frontend only. Built 6b00c43 (panels moved out of header into .wb-panels; ChangeAssets on kept proposed/blocked sessions with GP-ASSET-1 findings; Checking the branch status while own Keep in flight + reason not recorded; mock review note). Orchestrator UI7-focused-1: 57 passed. Browser: app runs on the branch (budget 0); diff panel not clickable-checked (no kept branch without a model call). Candidate s13-cand c89340d = main 3ddf6c8 + t-ui7. GATE PASSED (check-c89340dc-...-180902): backend 1114/15 skipped, frontend, build, 1030 s. Gate-time check: same 5 heavy files on a88950c vs main = 376 s vs 378 s (no code regression); new T-BE-35/36 tests ~35 s of wall; slowdown since 15:06 matches a game (PathOfExile) using ~2 of 8 cores. MERGED: local main fast-forwarded 3ddf6c8 -> c89340d on the human yes (2026-12-18); ui7/s13cand worktrees and branches removed. PUSHED on the human yes: origin/main = c89340d (ls-remote verified) |
 
 ## Coverage plans
 
 Plans for open tickets go here; finished plans are removed (decisions stay in the ticket row).
-
-### T-WB-2: image input in the workbench (two builders, one API contract)
-
-Written 2026-12-19 by the orchestrator after reading `backend/app/adapters/claude.py` (`attach`, lines 110-114 and 259-263), `adapters/acp.py` (`attach`, line 222), `adapters/codex.py` (no `attach`), `adapters/mock.py`, `workbench.py` and the tests named below. Milestone row: MILESTONE_C5 "Image input". Runtime rules: docs/AGENT_RUNTIME.md §9.
-
-**Owners and outcome**
-
-| Ticket | Owner, provider and model | Outcome (what is true when done) |
-|---|---|---|
-| T-WB-2a | backend builder. Chosen: Claude, `claude-sonnet-5-5`. Alternative: Codex `gpt-6.2-sol`, effort medium (`codex exec -m gpt-6.2-sol -s workspace-write -c model_reasoning_effort=medium`), currently unavailable. | An operator can upload PNG, JPEG, WebP or GIF images to an active Claude workbench session. Each is checked by content, re-encoded without metadata, stored by SHA-256 outside the project, and sent with the next message. Providers without image support refuse clearly. |
-| T-WB-2b | frontend builder. Chosen: Claude, `claude-sonnet-5-5`. Alternative: Codex `gpt-6.2-sol`, effort medium (same command), currently unavailable. | In the composer, the operator can paste, drop or pick images, sees thumbnails, can remove one before sending, and sends them with the message. Errors show the refusal code's message; the UI says attachments go to the provider's service. |
-
-- **Dependencies:** T-WB-1 merged first, because both tickets change `workbench.py`, `sessions.py`, `Workbench.tsx` and their tests. Then 2a and 2b run in parallel in separate worktrees from that main, against the contract below.
-- **Who verifies the combined result:** the orchestrator (the main session). It reruns each focused check on its revision, combines both branches into one candidate, and runs the full gate. It also checks that the frontend's faked server matches the backend's real responses field by field.
-- **Review:** independent review of the final revision of each ticket, by Claude `claude-sonnet-5-5`. It covers untrusted file input and a new dependency (Pillow). That is security-sensitive, but not on the cross-provider list (approvals, migrations, Git operations), so a same-provider review satisfies it. There is no migration.
-
-**Human decisions (2026-12-19), binding**
-- Add Pillow, pinned, to re-encode images and strip metadata.
-- Images are stored by SHA-256 in platform storage and are never written into the project.
-- Rewind and other features are not in scope.
-
-**API contract** (both builders build exactly this; a change goes back to the orchestrator):
-1. `POST /api/projects/{pid}/sessions/{sid}/attachments`
-   - **Body** (strict): `{"media_type": "image/png" | "image/jpeg" | "image/webp" | "image/gif", "data": "<base64>", "name": "<optional, at most 120 characters>"}`.
-   - **201 response:** `{"attachment_id": "<uuid>", "sha256": "<hex of the stored bytes>", "media_type": "<stored type>", "width": int, "height": int, "bytes": int}`.
-   - **Limits:** decoded upload at most 5 MiB, at most 8000 px per side. The stored image is re-encoded, scaled down to at most 1568 px on the longest side: PNG when the source has transparency, otherwise JPEG quality 85. GIF keeps only its first frame.
-   - **Errors:**
-     - 403: guard or origin;
-     - 404: unknown session;
-     - 409 `state`: session not active; 409 `busy`: a turn or operation is running;
-     - 409 `images_unsupported`: the session's adapter has no image input, today Codex app-server;
-     - 413 `too_large`;
-     - 422: malformed body, or `unsupported_image` (not decodable, or not one of the four types by content), or `media_type_mismatch` (the declared type differs from the content).
-   - **Record:** the upload is recorded as a new platform event `attachment.uploaded` (`attachment_id`, `sha256`, `media_type`, `width`, `height`, `bytes`, `name`) in the session's event log. That event is the session link, so **no new table and no migration**.
-2. `GET /api/projects/{pid}/sessions/{sid}/attachments/{attachment_id}`
-   - Returns the stored bytes with the stored media type and `X-Content-Type-Options: nosniff`.
-   - 404 if the id isn't linked to this session.
-3. `POST /api/projects/{pid}/sessions/{sid}/messages` (existing): the body gains optional `"attachments": ["<attachment_id>", ...]`, at most 4.
-   - Each id must be linked to this session and not sent before, or the send gets 409 `attachment_unknown`. The combined stored size must fit the adapter's limit, 4 images and 512 KiB, or the send gets 413 `too_large`.
-   - The attachment checks run with the other refusal checks, before `message.sent` is recorded. The platform then calls the adapter's `attach` for each, and runs the turn.
-   - `message.sent` gains `"attachments": [ids]`. The adapter's existing `attachment.added` event follows.
-4. `GET /api/projects/{pid}/sessions/{sid}` (existing): the response gains `"images": bool`, which is true when the session's adapter supports image input. The UI hides the picker when it is false.
-
-**Allowed files**
-- **T-WB-2a:**
-  - `backend/app/attachments.py` (new: validation, re-encoding, storage under `var/attachments/<sha256>.<ext>`);
-  - `backend/app/workbench.py`, `backend/app/sessions.py`, `backend/app/events.py`;
-  - `backend/app/adapters/mock.py` (an `attach` that records what it got, for tests);
-  - `backend/requirements.in`, `backend/requirements.txt` (Pillow pinned, in the file's uv-compiled format);
-  - `backend/tests/test_attachments.py` (new);
-  - `backend/tests/test_workbench.py`;
-  - `backend/tests/test_adapters.py` (the kind guard only);
-  - one appended line in `docs/IMPLEMENTATION.md`.
-- **T-WB-2b:**
-  - `frontend/src/Workbench.tsx`;
-  - `frontend/src/workbench/Attachments.tsx` (new);
-  - `frontend/src/workbench.test.tsx`.
-- **Out of scope:** text attachments, image generation, Codex image input, rewind.
-
-**Existing tests and fixtures**
-- `backend/tests/test_adapters.py::test_claude_mode_model_and_prevalidated_image`: Claude's `attach` sends a pre-validated image block and never logs the bytes.
-- `backend/tests/test_acp.py::test_image_prompt_is_sent_once_without_logging_bytes` and `::test_image_requires_agent_capability`: the ACP adapter's image path and its capability refusal.
-- `backend/tests/test_adapters.py:94`: the guard that every event kind is classified. `attachment.uploaded` goes in its `platform` set.
-- `backend/tests/test_workbench.py`: the `workbench` fixture (lines 16-31), the `create` and `wait_for` helpers, `test_create_send_events_keep_and_discard` and `test_guards`. These are real local worktrees with the mock adapter.
-- `frontend/src/workbench.test.tsx`: the `fake()` server helper and "creates and sends, then renders streamed output…", which covers sending and the `message.sent` rendering from T-UI-6.
-
-**Still needs proof:** that nothing above proves yet.
-- Checking by content, including a mismatched declared type.
-- That metadata is stripped: a JPEG with EXIF data comes back without it.
-- Size and dimension limits and the downscale.
-- GIF first frame only.
-- Storage by SHA-256 outside the project.
-- The session link and the GET.
-- The send attaching exactly the uploaded bytes.
-- The refusals.
-- The `images` flag.
-- The UI: paste, drop, picker, thumbnails, remove, errors.
-
-**Decision per behaviour**
-- **Validation, re-encoding, limits, EXIF and GIF:** cheap unit tests in `test_attachments.py` on bytes built in memory with Pillow. No HTTP, no session, no Git.
-- **Routes, link, send, events, refusals and the `images` flag:** extend ONE workbench flow, the existing test or one new test on the `workbench` fixture.
-  - Upload, then GET the thumbnail, then send with the id. The mock adapter received the stored bytes. Check `message.sent.attachments` and `attachment.added`.
-  - Re-sending the same id gives 409 `attachment_unknown`.
-  - Put the guard and state refusals where `test_guards` already sets them up.
-  - Check `images_unsupported` by giving the session an adapter without `attach` (a monkeypatched mock), not a real Codex.
-- **Frontend:**
-  - extend "creates and sends…" for the picker, thumbnail, remove and send body (`attachments` ids);
-  - add one new case for paste and drop and an error code;
-  - fake exactly the contract above;
-  - hide the picker when `images` is false.
-- **No real model, Codex or validation run:** none of these interactions is what the tests prove.
-
-**Focused checks**
-- **T-WB-2a:** `python -m pytest backend/tests/test_attachments.py backend/tests/test_workbench.py backend/tests/test_adapters.py -q -n 4 -p no:cacheprovider`.
-- **T-WB-2b:** `npx vitest run src/workbench.test.tsx src/workbench-review.test.tsx` in `frontend`, then `npx tsc --noEmit`.
-
-**Worktrees:** `D:\SoftwareEng\VoidFoundry-wb2a` (`t-wb2a`) and `D:\SoftwareEng\VoidFoundry-wb2b` (`t-wb2b`), both from main after T-WB-1 merges. Setup and binding rules are as in docs/ORCHESTRATOR.md.
-
-**Report:** as docs/ORCHESTRATOR.md "The builder's report" says. T-WB-2b also lists every contract field it uses.
