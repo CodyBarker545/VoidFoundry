@@ -1,0 +1,89 @@
+/* Session screen (T-DIR-1 revision): the board fills the screen; sessions and chat panels float docked on the left. */
+.shell > main > article.wide {
+  max-width: none;
+  padding: 0;
+}
+.sh-screen {
+  --dock: calc(min(440px, 45%) + 24px);
+  position: relative;
+  height: calc(100vh - 5rem);
+  min-height: 28rem;
+  overflow: hidden;
+  background: var(--bg);
+}
+.sh-screen.has-list { --dock: calc(min(440px, 45%) + 260px + 36px); }
+.sh-board { position: absolute; inset: 0; }
+.sh-board-hint {
+  position: absolute; top: 50%; left: var(--dock); right: 0; margin: 0; text-align: center; transform: translateY(-50%);
+}
+.sh-dock {
+  position: absolute; inset: var(--space-3) auto var(--space-3) var(--space-3);
+  display: flex; gap: var(--space-3); max-width: calc(100% - var(--space-5)); pointer-events: none;
+}
+.sh-dock > * { pointer-events: auto; }
+.sh-list, .sh-chat {
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+  overflow-y: auto;
+}
+.sh-list { width: 260px; flex: none; padding: var(--space-3); }
+.sh-list header { display: flex; align-items: center; justify-content: space-between; margin-bottom: var(--space-3); }
+.sh-list h2 { margin: 0; font-size: var(--fs-md); }
+.sh-chat { width: min(440px, 45vw); flex: 0 1 auto; padding: var(--space-3); }
+.sh-chat[hidden] { display: none; }
+.sh-show { align-self: flex-start; padding: var(--space-2); }
+.sh-sessions { display: flex; flex-direction: column; gap: var(--space-3); }
+.sh-sessions label { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--fs-sm); color: var(--text-2); }
+.sh-sessions ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
+.sh-sessions li button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3);
+  color: var(--text);
+}
+.sh-sessions li button:hover { background: var(--surface-2); }
+.sh-sessions li button[aria-current] { background: var(--accent-subtle); border-color: var(--accent-subtle-border); color: var(--on-accent-subtle); }
+.sh-sessions li small { color: var(--text-muted); font-size: var(--fs-xs); }
+.workbench.embedded { display: block; }
+.sh-view { position: absolute; top: var(--space-3); right: var(--space-3); z-index: 3; }
+
+/* Narrow: the chat takes the full width; the sessions list floats over it; the board is reached with a button. */
+.sh-screen.narrow .sh-dock { inset: var(--space-2); max-width: none; }
+.sh-screen.narrow .sh-chat { flex: 1; width: auto; }
+.sh-screen.narrow .sh-list { position: absolute; z-index: 2; top: 0; bottom: 0; left: 0; width: min(85%, 300px); box-shadow: var(--shadow-lg); }
+
+/* Sidebar "Older pages" disclosure. */
+.older-toggle {
+  display: flex; align-items: center; gap: var(--space-3); width: 100%; margin-top: var(--space-4);
+  padding: var(--space-2) var(--space-3); background: transparent; border: 0; border-radius: var(--radius);
+  color: var(--text-muted); font-size: var(--fs-sm); text-align: left;
+}
+.older-toggle:hover { background: var(--surface-3); color: var(--text); }
+.older-toggle svg { width: 16px; height: 16px; }
+.shell nav .older-item button { padding-left: var(--space-5); }
+.menu-toggle { display: none; }
+@media (max-width: 760px) {
+  .older-toggle { width: auto; margin-top: var(--space-2); white-space: nowrap; }
+}
+
+/* Icon rail while the Sessions screen is open (not on phones, where the menu is already a strip). */
+@media (min-width: 761px) {
+  .menu-toggle {
+    display: flex; align-items: center; gap: var(--space-3); width: 100%; margin-top: var(--space-2);
+    padding: var(--space-2) var(--space-3); background: transparent; border: 0; border-radius: var(--radius);
+    color: var(--text-muted); font-size: var(--fs-sm);
+  }
+  .menu-toggle:hover { background: var(--surface-3); color: var(--text); }
+  .menu-toggle svg { width: 16px; height: 16px; }
+  .shell.rail { grid-template-columns: 60px minmax(0, 1fr); }
+  .shell.rail > aside { padding: var(--space-4) var(--space-2); overflow-x: hidden; }
+  .shell.rail .brand { justify-content: center; margin: 0 0 var(--space-3); }
+  .shell.rail .brand > div,
+  .shell.rail .nav-label,
+  .shell.rail nav button small,
+  .shell.rail nav h4,
+  .shell.rail > aside > footer { display: none; }
+  .shell.rail nav button, .shell.rail .older-toggle, .shell.rail .menu-toggle { justify-content: center; padding-left: 0; padding-right: 0; }
+}

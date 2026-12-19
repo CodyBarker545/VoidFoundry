@@ -1,0 +1,87 @@
+import { useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import Workbench from "../Workbench";
+import { BoardPanel } from "./BoardPanel";
+import { SessionList, type SessionRow } from "./SessionList";
+import "./shell.css";
+
+const PREFIX = "#/session/";
+const HIDDEN = "vf.sessions.hidden";
+export function hashSession() {
+  return window.location.hash.startsWith(PREFIX) ? decodeURIComponent(window.location.hash.slice(PREFIX.length)) : "";
+}
+function useSessionHash(): [string, (id: string | null) => void] {
+  const [id, setId] = useState(hashSession);
+  useEffect(() => {
+    const sync = () => setId(hashSession());
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+  function change(next: string | null) {
+    const hash = next ? PREFIX + encodeURIComponent(next) : "";
+    if (window.location.hash !== hash) history.pushState(null, "", window.location.pathname + window.location.search + hash);
+    setId(next ?? "");
+  }
+  return [id, change];
+}
+function useNarrow() {
+  const [narrow, setNarrow] = useState(() => window.innerWidth < 760);
+  useEffect(() => {
+    const sync = () => setNarrow(window.innerWidth < 760);
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, []);
+  return narrow;
+}
+
+// The board is the bottom layer and fills the screen; the sessions and chat panels float docked on the left over it.
+export function SessionScreen({ projectId }: { projectId: string }) {
+  const [sessionId, setSessionId] = useSessionHash();
+  const client = useQueryClient();
+  const key = ["shell-sessions", projectId];
+  const sessions = useQuery({
+    queryKey: key,
+    queryFn: async (): Promise<SessionRow[]> => {
+      const r = await fetch("/api/projects/" + encodeURIComponent(projectId) + "/sessions",
+        { headers: { "X-Void-Foundry": "local" } });
+      if (!r.ok) throw Error();
+      return ((await r.json()) as { sessions?: SessionRow[] }).sessions ?? [];
+    },
+    retry: false, refetchInterval: 5000, refetchOnWindowFocus: false,
+  });
+  const narrow = useNarrow();
+  const [hidden, setHidden] = useState(() => {
+    const saved = localStorage.getItem(HIDDEN);
+    return saved === null ? window.innerWidth < 1100 : saved === "1";
+  });
+  const [boardView, setBoardView] = useState(false);
+  function hide(value: boolean) {
+    localStorage.setItem(HIDDEN, value ? "1" : "0");
+    setHidden(value);
+  }
+  function choose(next: string | null) {
+    setSessionId(next);
+    if (narrow) hide(true);
+    void client.invalidateQueries({ queryKey: key });
+  }
+  const showBoard = !narrow || boardView;
+  return <div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}>
+    {showBoard && <BoardPanel />}
+    <div className="sh-dock">
+      {!hidden && <aside className="sh-list" aria-label="Sessions">
+        <header>
+          <h2>Sessions</h2>
+          <button className="icon-button" aria-label="Hide sessions" title="Hide sessions" onClick={() => hide(true)}><PanelLeftClose /></button>
+        </header>
+        <SessionList rows={sessions.data} selected={sessionId} loading={sessions.isPending} error={sessions.isError}
+          onSelect={choose} onNew={() => choose(null)} />
+      </aside>}
+      {hidden && <button className="sh-show" aria-label="Show sessions" title="Show sessions" onClick={() => hide(false)}><PanelLeftOpen /></button>}
+      <section className="sh-chat" aria-label="Session" hidden={narrow && boardView}>
+        <Workbench key={projectId} embedded projectId={projectId} sessionId={sessionId} onSessionChange={choose} />
+      </section>
+    </div>
+    {narrow && <button className="sh-view" onClick={() => setBoardView(v => !v)}>{boardView ? "Chat" : "Board"}</button>}
+  </div>;
+}

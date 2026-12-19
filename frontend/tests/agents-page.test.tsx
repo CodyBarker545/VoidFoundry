@@ -77,6 +77,8 @@ test("Overview still lists the registry and the Agents page adds panels", async 
     return ok(routes[url]);
   });
   mount(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Older pages" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Overview" }));
   fireEvent.click(await screen.findByText("Developer"));
   expect(screen.getByText(/Timeout 30s/)).toBeTruthy();
   expect(screen.queryByText("Team versions")).toBeNull();

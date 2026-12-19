@@ -9,6 +9,8 @@ import { KnowledgePage } from "./Knowledge";
 import { AgentsPage, type Agent } from "./agents/AgentsPage";
 import { ChangesPage, TasksPage } from "./Execution";
 import { useQuery } from "@tanstack/react-query";
+import { SessionScreen } from "./shell/SessionScreen";
+import "./shell/shell.css";
 import {
   LayoutDashboard,
   MessagesSquare,
@@ -28,20 +30,28 @@ import {
   FlaskConical,
   Asterisk,
   LockKeyhole,
+  Terminal as SessionsIcon,
+  History,
+  PanelLeftOpen,
+  PanelLeftClose,
 } from "lucide-react";
 
 const nav = [
-  ["Overview", LayoutDashboard],
-  ["Main Chat", MessagesSquare],
-  ["Agents", Users],
-  ["Tasks", Layers],
+  ["Sessions", SessionsIcon],
   ["Projects", FolderOpen],
-  ["Assets", Box],
   ["Changes", GitBranch],
   ["Validation", ShieldCheck],
   ["Knowledge", BookOpen],
   ["Analytics", ChartColumn],
   ["Settings", Settings],
+] as const;
+// Retired from the main menu, kept reachable until they are archived (T-DIR-9).
+const older = [
+  ["Overview", LayoutDashboard],
+  ["Main Chat", MessagesSquare],
+  ["Agents", Users],
+  ["Tasks", Layers],
+  ["Assets", Box],
 ] as const;
 type Project = {
   id: string;
@@ -105,22 +115,25 @@ function Mesh() {
 export default function App() {
   const [requested, set] = useState(""),
     [open, toggle] = useState("");
+  const [olderOpen, setOlderOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [taskRun, setTaskRun] = useState("");
   const health = useData<{ status: string; database: string }>("health", 15000);
   const workspace = useData<{ agents: Agent[]; projects: Project[]; chat_available?: boolean }>(
     "workspace",
   );
   const providers = useData<Provider[]>("providers");
-  const page = requested || (workspace.data?.chat_available ? "Main Chat" : "Overview");
+  const page = requested || (workspace.data?.chat_available && workspace.data.projects.length ? "Sessions" : "Overview");
   const [selection, selectProject] = useState(() => localStorage.getItem("vf.project") ?? "");
   const projects = workspace.data?.projects ?? [];
   const active =
     projects.find((p) => p.id === selection) ?? projects.find((p) => p.default);
+  const rail = page === "Sessions" && !menuOpen;
   const overview = page === "Overview",
     online = health.data?.status === "online" && !health.isError;
   const busy = [health, workspace, providers].some((q) => q.isFetching);
   return (
-    <div className="shell">
+    <div className={rail ? "shell rail" : "shell"}>
       <aside>
         <div className="brand">
           <svg className="brand-mark" aria-hidden="true" width="32" height="32" viewBox="0 0 36 36" fill="#ba96ff">
@@ -132,29 +145,34 @@ export default function App() {
           </div>
         </div>
         <nav>
-          {nav.map(([label, Icon], i) => {
+          {[...nav, ...(olderOpen ? older : [])].map(([label, Icon]) => {
             const planned = !["Overview", "Projects", "Agents", "Settings"].includes(label)
-              && !(["Main Chat", "Tasks", "Changes", "Validation", "Analytics", "Knowledge"].includes(label) && workspace.data?.chat_available && active);
+              && !(["Sessions", "Main Chat", "Tasks", "Changes", "Validation", "Analytics", "Knowledge"].includes(label) && workspace.data?.chat_available && active);
+            const isOlder = older.some(([name]) => name === label);
             return (
-              <div key={label}>
-                {[0, 4, 8].includes(i) && (
-                  <h4>
-                    {i === 0 ? "Workspace" : i === 4 ? "Development" : "System"}
-                  </h4>
-                )}
+              <div key={label} className={isOlder ? "older-item" : undefined}>
+                {label === "Overview" && olderOpen && <h4>Older pages</h4>}
                 <button
                   disabled={planned}
                   aria-current={page === label ? "page" : undefined}
+                  {...(rail ? { "aria-label": label, title: label } : {})}
                   onClick={() => { setTaskRun(""); set(label); }}
                 >
                   <Icon />
-                  {label}
+                  <span className="nav-label">{label}</span>
                   {planned && <small>Planned</small>}
                 </button>
               </div>
             );
           })}
         </nav>
+        <button className="older-toggle" {...(rail ? { "aria-label": "Older pages", title: "Older pages" } : {})} aria-expanded={olderOpen} onClick={() => setOlderOpen(v => !v)}>
+          <History /> <span className="nav-label">Older pages</span>
+        </button>
+        {page === "Sessions" && <button className="menu-toggle" aria-label={menuOpen ? "Collapse menu" : "Expand menu"}
+          title={menuOpen ? "Collapse menu" : "Expand menu"} onClick={() => setMenuOpen(v => !v)}>
+          {menuOpen ? <PanelLeftClose /> : <PanelLeftOpen />} <span className="nav-label">{menuOpen ? "Collapse menu" : "Expand menu"}</span>
+        </button>}
         <footer>
           <LockKeyhole /> Local workspace
         </footer>
@@ -204,16 +222,18 @@ export default function App() {
             </button>
           </span>
         </header>
-        <article>
-          <div className="page-header">
+        <article className={page === "Sessions" ? "wide" : undefined}>
+          {page !== "Sessions" && <div className="page-header">
             <h1>{page}</h1>
-          </div>
+          </div>}
           {workspace.isError ? (
             <p role="alert" className="error">
               Workspace unavailable. Check the local backend and refresh.
             </p>
           ) : (
             <>
+              {page === "Sessions" && !active && <p className="muted">Select a project to see its sessions.</p>}
+              {page === "Sessions" && active && <SessionScreen key={active.id} projectId={active.id} />}
               {page === "Main Chat" && active && <Chat key={active.id} project={active} />}
               {page === "Tasks" && active && <TasksPage key={active.id} projectId={active.id} initialRunId={taskRun} />}
               {page === "Validation" && active && <ValidationPage key={active.id} projectId={active.id} />}

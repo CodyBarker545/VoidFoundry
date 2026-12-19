@@ -67,6 +67,7 @@ test("renders server data, expands registry and disables future pages", async ()
   fireEvent.click(screen.getByText("Projects"));
   expect(screen.getAllByText("Execution disabled")).toHaveLength(2);
   await screen.findByText("Not ready");
+  fireEvent.click(screen.getByRole("button", { name: "Older pages" }));
   fireEvent.click(screen.getByText("Overview"));
   expect(screen.getByRole("heading", { name: "Second" })).toBeTruthy();
   await screen.findByText("Signed out");
@@ -96,6 +97,7 @@ test("project switching clears history and changes team", async () => {
       if (url.endsWith("workspace")) return { projects, agents: [], chat_available: true };
       if (url.endsWith("providers")) return [];
       if (url.endsWith("health")) return { status: "online" };
+      if (url.endsWith("/sessions")) return { sessions: [], providers: [], enabled: false };
       if (url.endsWith("chat")) return url.includes("Alpha")
         ? { team: { qa: { name: "QA" } }, conversations: [{ id: "a", title: "First", archived: false }] }
         : { team: {}, conversations: [] };
@@ -104,6 +106,7 @@ test("project switching clears history and changes team", async () => {
   }));
   mount();
   await screen.findByText("Backend online");
+  fireEvent.click(screen.getByRole("button", { name: "Older pages" }));
   fireEvent.click(screen.getByRole("button", { name: "Main Chat" }));
   fireEvent.click(await screen.findByText("First"));
   await screen.findByText("Private draft");

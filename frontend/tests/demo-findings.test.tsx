@@ -140,7 +140,6 @@ test.each(["listed", "unlisted"])("links only kept branches from Changes and ope
     throw new Error(`Unexpected request ${path}`);
   });
   mount(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
   const changes = screen.getByRole<HTMLButtonElement>("button", { name: /Changes/ });
   await waitFor(() => expect(changes.disabled).toBe(false));
   fireEvent.click(changes);
