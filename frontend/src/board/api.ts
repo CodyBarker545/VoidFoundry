@@ -1,7 +1,9 @@
 // Client for the per-session board API (T-DIR-3 contract). Every call carries the local guard header.
 export type ItemKind = "model" | "image" | "code" | "diff" | "document" | "note";
 export type Viewport = { x: number; y: number; zoom: number };
-export type ItemContent = { text?: string; language?: string; path?: string; revision?: string };
+export type ItemContent = {
+  text?: string; language?: string; path?: string; revision?: string; previous?: string | null; deleted?: boolean;
+};
 export type BoardItem = {
   id: string; kind: ItemKind; title: string; origin: "human" | "agent" | "auto";
   source: { turn?: number | null; prompt?: string | null; path?: string | null; revision?: string | null };
@@ -33,6 +35,11 @@ export const boardUrl = (projectId: string, sessionId: string) =>
 export function itemFileUrl(item: BoardItem, projectId: string, sessionId: string) {
   const base = `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/files`;
   return `${base}?path=${encodeURIComponent(item.content.path ?? "")}&revision=${encodeURIComponent(item.content.revision ?? "")}`;
+}
+/** The unified diff of one file between two revisions the session recorded; no previous revision means the file was added (from= is sent empty). */
+export function itemDiffUrl(item: BoardItem, projectId: string, sessionId: string) {
+  const base = `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/files/diff`;
+  return `${base}?path=${encodeURIComponent(item.content.path ?? "")}&from=${encodeURIComponent(item.content.previous ?? "")}&to=${encodeURIComponent(item.content.revision ?? "")}`;
 }
 export const isFileBacked = (item: BoardItem) => typeof item.content.path === "string";
 

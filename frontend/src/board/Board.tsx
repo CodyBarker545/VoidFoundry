@@ -9,7 +9,7 @@ import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/t
 import type { ExcalidrawElement, NonDeleted, ExcalidrawEmbeddableElement } from "@excalidraw/excalidraw/element/types";
 import { Eye, Plus } from "lucide-react";
 import {
-  createItem, itemFileUrl, isFileBacked, loadBoard, patchItem, saveScene, StaleBoard, TooLarge,
+  createItem, itemDiffUrl, itemFileUrl, isFileBacked, loadBoard, patchItem, saveScene, StaleBoard, TooLarge,
   type BoardData, type BoardItem, type ItemPatch, type Viewport,
 } from "./api";
 import { EnlargedItem, ItemCard } from "./viewers";
@@ -23,6 +23,12 @@ const GEOMETRY = ["x", "y", "width", "height"] as const;
 const itemIdOf = (link: string | null | undefined) => (link?.startsWith(SCHEME) ? link.slice(SCHEME.length) : null);
 const isCard = (el: { link?: string | null }) => itemIdOf(el.link) !== null;
 const elementId = (itemId: string) => "item-" + itemId;
+const POLL_MS = 4000;
+const FRESH_MS = 3000;
+export type Filter = "all" | "files" | "notes";
+const FILTERS: [Filter, string][] = [["all", "All"], ["files", "Files"], ["notes", "Notes"]];
+/** Local view filter (not saved): Files = items made from files, Notes = everything else. */
+const passes = (item: BoardItem, filter: Filter) => filter === "all" || (filter === "files") === isFileBacked(item);
 
 /** Excalidraw's skeleton API has no embeddable shortcut: build a rectangle and retype it. */
 function cardElement(item: BoardItem): ExcalidrawElement {
@@ -36,13 +42,16 @@ function cardElement(item: BoardItem): ExcalidrawElement {
 const byOrder = (a: BoardItem, b: BoardItem) => a.z - b.z || a.created_at.localeCompare(b.created_at);
 const viewportOf = (s: Pick<AppState, "scrollX" | "scrollY" | "zoom">): Viewport => ({ x: s.scrollX, y: s.scrollY, zoom: s.zoom.value });
 
-function Scene({ projectId, sessionId, data, reload }: {
-  projectId: string; sessionId: string; data: BoardData; reload: () => Promise<BoardData>;
+function Scene({ projectId, sessionId, data, reload, live }: {
+  projectId: string; sessionId: string; data: BoardData; reload: () => Promise<BoardData>; live: boolean;
 }) {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const items = useRef(new Map<string, BoardItem>(data.items.map((i) => [i.id, i])));
-  const [, bump] = useReducer((n: number) => n + 1, 0);
+  const [tick, bump] = useReducer((n: number) => n + 1, 0);
+  const [filter, setFilter] = useState<Filter>("all");
+  const filterRef = useRef<Filter>("all");
+  const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
   const [enlargedId, setEnlargedId] = useState<string | null>(null);
   const [humanCount, setHumanCount] = useState(() => data.scene.length);
   const [note, setNote] = useState<string | null>(null);
@@ -133,16 +142,69 @@ function Scene({ projectId, sessionId, data, reload }: {
       const item = id ? items.current.get(id) : undefined;
       if (!item) return el;
       known.add(item.id);
-      const same = el.isDeleted === item.hidden && GEOMETRY.every((k) => el[k] === item[k]);
+      const gone = item.hidden || !passes(item, filterRef.current);
+      const same = el.isDeleted === gone && GEOMETRY.every((k) => el[k] === item[k]);
       if (same) return el;
       changed = true;
-      return { ...el, isDeleted: item.hidden, x: item.x, y: item.y, width: item.width, height: item.height,
+      return { ...el, isDeleted: gone, x: item.x, y: item.y, width: item.width, height: item.height,
         version: el.version + 1, versionNonce: Math.floor(Math.random() * 2 ** 31) } as ExcalidrawElement;
     });
-    const fresh = [...items.current.values()].filter((i) => !i.hidden && !known.has(i.id)).sort(byOrder).map(cardElement);
+    const fresh = [...items.current.values()].filter((i) => !i.hidden && passes(i, filterRef.current) && !known.has(i.id)).sort(byOrder).map(cardElement);
     if (!changed && !fresh.length) return;
     board.updateScene({ elements: [...fresh, ...next], captureUpdate: CaptureUpdateAction.IMMEDIATELY });
   }
+
+  // Live refresh: read the board again, add what the server made, update what changed; geometry and hiding stay the user's.
+  const mounted = useRef(true);
+  const polling = useRef(false);
+  const again = useRef(false);
+  const pollOnce = useCallback(async () => {
+    if (polling.current) { again.current = true; return; }
+    polling.current = true;
+    try {
+      const latestBoard = await reload();
+      if (!mounted.current) return;
+      const added: string[] = [];
+      let changed = false;
+      for (const next of latestBoard.items) {
+        const have = items.current.get(next.id);
+        if (!have) { items.current.set(next.id, next); changed = true; if (next.origin === "auto") added.push(next.id); continue; }
+        if (have.title !== next.title || JSON.stringify(have.content) !== JSON.stringify(next.content)
+          || JSON.stringify(have.source) !== JSON.stringify(next.source)) {
+          items.current.set(next.id, { ...have, title: next.title, content: next.content, source: next.source });
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      applyItems();
+      bump();
+      if (added.length) {
+        setFresh((s) => new Set([...s, ...added]));
+        setTimeout(() => mounted.current && setFresh((s) => new Set([...s].filter((id) => !added.includes(id)))), FRESH_MS);
+      }
+    } catch { /* the next tick tries again */ } finally {
+      polling.current = false;
+      if (again.current && mounted.current) { again.current = false; void pollOnce(); }
+    }
+  }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  useEffect(() => {
+    if (!live) return;
+    const visible = () => document.visibilityState === "visible";
+    const timer = setInterval(() => { if (visible()) void pollOnce(); }, POLL_MS);
+    const onVisible = () => { if (visible()) void pollOnce(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
+  }, [live, pollOnce]);
+  // When the session ends, one last read picks up what its final turn produced.
+  const wasLive = useRef(live);
+  useEffect(() => {
+    if (wasLive.current && !live) void pollOnce();
+    wasLive.current = live;
+  }, [live, pollOnce]);
+
+  useEffect(() => { filterRef.current = filter; applyItems(); bump(); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function setHidden(id: string, hidden: boolean) {
     const item = items.current.get(id);
@@ -160,7 +222,7 @@ function Scene({ projectId, sessionId, data, reload }: {
       const id = itemIdOf(el.link);
       if (!id) { own.push(el.id + ":" + el.version); continue; }
       const item = items.current.get(id);
-      if (!item) continue;
+      if (!item || !passes(item, filterRef.current)) continue; // filtered out: the view hides it, nothing to save
       if (el.isDeleted !== item.hidden) {
         // Deleting a card in Excalidraw hides the item (rows are never removed); undo restores it.
         items.current.set(id, { ...item, hidden: el.isDeleted });
@@ -241,13 +303,15 @@ function Scene({ projectId, sessionId, data, reload }: {
 
   const fileUrl = useCallback((item: BoardItem) => (isFileBacked(item) ? itemFileUrl(item, projectId, sessionId) : null), [projectId, sessionId]);
 
+  const diffUrl = useCallback((item: BoardItem) => (isFileBacked(item) && item.kind === "code" ? itemDiffUrl(item, projectId, sessionId) : null), [projectId, sessionId]);
+
   const renderEmbeddable = useCallback((element: NonDeleted<ExcalidrawEmbeddableElement>) => {
     const id = itemIdOf(element.link);
     const item = id ? items.current.get(id) : undefined;
     if (!item) return null;
-    return <ItemCard item={item} fileUrl={fileUrl(item)} onEnlarge={() => setEnlargedId(item.id)}
+    return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} fresh={fresh.has(item.id)} onEnlarge={() => setEnlargedId(item.id)}
       onHide={() => setHidden(item.id, true)} />;
-  }, [fileUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fileUrl, diffUrl, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
   const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
@@ -315,6 +379,10 @@ function Scene({ projectId, sessionId, data, reload }: {
       </Excalidraw>
       {empty && <p className="bd-empty muted">Items this session produces will appear here.</p>}
       <div className="bd-controls">
+        <div className="bd-filter" role="group" aria-label="Show">
+          {FILTERS.map(([value, label]) => <button key={value} type="button" aria-pressed={filter === value}
+            onClick={() => setFilter(value)}>{label}</button>)}
+        </div>
         <button type="button" className="bd-control" onClick={() => setNote(note === null ? "" : null)}><Plus size={14} /> Note</button>
         {hiddenItems.length > 0 && <button type="button" className="bd-control" aria-expanded={hiddenOpen}
           onClick={() => setHiddenOpen(!hiddenOpen)}><Eye size={14} /> Show hidden ({hiddenItems.length})</button>}
@@ -330,13 +398,13 @@ function Scene({ projectId, sessionId, data, reload }: {
         </form>}
         {problem && <p className="bd-problem" role="alert">{problem}</p>}
       </div>
-      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} onClose={() => setEnlargedId(null)} />}
+      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} onClose={() => setEnlargedId(null)} />}
     </div>
   );
 }
 
 /** Loads the session's board, then shows it. Remounted (key) per session, which flushes the old one's saves. */
-export default function Board({ projectId, sessionId }: { projectId: string; sessionId: string }) {
+export default function Board({ projectId, sessionId, live = false }: { projectId: string; sessionId: string; live?: boolean }) {
   const [state, setState] = useState<{ data?: BoardData; error?: boolean }>({});
   const load = useCallback(() => loadBoard(projectId, sessionId), [projectId, sessionId]);
   const start = useCallback(() => {
@@ -349,5 +417,5 @@ export default function Board({ projectId, sessionId }: { projectId: string; ses
   if (state.error) return <div className="bd-status"><p className="muted">The board could not be loaded.</p>
     <button type="button" className="bd-control" onClick={start}>Retry</button></div>;
   if (!state.data) return <div className="bd-status"><p className="muted">Loading board…</p></div>;
-  return <Scene projectId={projectId} sessionId={sessionId} data={state.data} reload={load} />;
+  return <Scene projectId={projectId} sessionId={sessionId} data={state.data} reload={load} live={live} />;
 }

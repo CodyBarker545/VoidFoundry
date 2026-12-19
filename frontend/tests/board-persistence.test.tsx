@@ -130,7 +130,7 @@ test("loads the scene and items: each kind has its viewer, hidden items wait, fi
   expect(screen.getByTestId("diff").getAttribute("data-mode")).toBe("4"); // unified at card size
   expect(screen.queryByText("Old idea")).toBeNull();
   // File-backed: the viewer asks the reserved files route (with the guard header) and shows the fallback.
-  await screen.findByText("File not available yet");
+  await screen.findByText("File not available");
   const asked = calls.find((c) => c.url.startsWith("/api/projects/p/sessions/load/files"))!;
   expect(asked.url).toBe("/api/projects/p/sessions/load/files?path=src%2Fa.ts&revision=abc");
   expect(asked.headers).toEqual({ "X-Void-Foundry": "local" });
