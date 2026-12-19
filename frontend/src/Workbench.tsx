@@ -3,6 +3,7 @@ import { IntegrationLink } from "./integrations/Integrations";
 import { ApprovalError, ChangeApproval, type MergeResult, OPERATOR_PREFIX, approvalCall, approvalReason, useChangeApproval } from "./workbench/approval";
 import { ContextMeter } from "./workbench/ContextMeter";
 import { ChangeAssets } from "./changes/AssetPreview";
+import { AttachmentTray, type Attachment, MAX_ATTACHMENTS, attachmentMessage, imageFiles, uploadImage } from "./workbench/Attachments";
 import { ReviewPanel, type ReviewRequest } from "./workbench/ReviewPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
@@ -12,7 +13,7 @@ type Telemetry = Record<string, number | null | string[]>;
 type AgentSession = {
   id: string; provider: string; model: string | null; effort: string | null; mode: string;
   state: string; outcome: string | null; branch: string | null; turns: number;
-  running: boolean; interruptible: boolean; telemetry: Telemetry; error?: string | null;
+  running: boolean; interruptible: boolean; telemetry: Telemetry; error?: string | null; images?: boolean;
 };
 type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
 type Model = { id: string | null; modes: string[] };
@@ -27,7 +28,7 @@ type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "file"; key: number; path: string; change: string; diff: string } |
   { kind: "plan"; key: number; data: Record<string, unknown> } |
   { kind: "notice"; key: number; text: string } |
-  { kind: "sent"; key: number; text: string } |
+  { kind: "sent"; key: number; text: string; images: number } |
   { kind: "checkpoint"; key: number; checkpoint: number; turn: number; reason: string; undoes?: boolean } |
   { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] };
 type Turn = { key: number; number?: number; items: Item[]; outcome?: string };
@@ -100,8 +101,9 @@ async function request<T>(path: string, { data, signal }: { data?: unknown; sign
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = object(body).detail;
-    throw new Error(text(detail) || text(object(detail).detail) ||
-      (response.status === 422 ? "Session request was rejected." : "Session request failed."));
+    const code = text(object(detail).code);
+    throw Object.assign(new Error((code === "too_large" || code === "attachment_unknown" || code === "images_unsupported" ? attachmentMessage(code, true) : undefined) ?? (text(detail) || text(object(detail).detail) ||
+      (response.status === 422 ? "Session request was rejected." : "Session request failed."))), { code });
   }
   return body as T;
 }
@@ -126,7 +128,7 @@ function timeline(events: Entry[]): Turn[] {
       if (seen.has(key)) continue;
       seen.add(key);
       if (sent) turns.push(turn = { key: sent.key, items: [sent] });
-      sent = { kind: "sent", key, text: text(data.text) };
+      sent = { kind: "sent", key, text: text(data.text), images: Array.isArray(data.attachments) ? data.attachments.length : 0 };
     } else if (kind === "turn.started") {
       turn = { key, number: turns.length, items: sent ? [sent] : [] };
       sent = undefined;
@@ -266,7 +268,7 @@ function TimelineItem({ item, canApprove, approve, busy, rewind }: { item: Item;
         {item.reason !== "before_rewind" ? "Rewind files to here" : item.undoes ? "Undo that rewind" : "Files saved before a failed rewind"}</button></div>;
     case "message":
     case "notice": return <p className="wb-text">{item.text}</p>;
-    case "sent": return <p className="wb-text wb-sent">{item.text}</p>;
+    case "sent": return <p className="wb-text wb-sent">{item.text}{item.images > 0 && <small> · {item.images} image{item.images === 1 ? "" : "s"} attached</small>}</p>;
     case "collapsed": return <details className="wb-card">
       <summary>{item.entries.length === 1 ? item.entries[0].label : item.entries.length + " provider events"}</summary>
       {item.entries.map((entry, index) => <pre key={index}>{JSON.stringify(entry.data, null, 2)}</pre>)}
@@ -316,6 +318,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   function setMessage(value: string | ((old: string) => string)) {
     setDrafts(previous => ({ ...previous, [id]: typeof value === "string" ? value : value(previous[id] ?? "") }));
   }
+  const [attached, setAttached] = useState<Record<string, Attachment[]>>({});
+  const [uploads, setUploads] = useState<Record<string, number>>({});
+  const attachments = attached[id] ?? [];
+  const uploading = uploads[id] ?? 0;
   const [tabs, setTabs] = useState<string[]>(() => id ? [id] : []);
   const [cuts, setCuts] = useState<Record<string, number>>({});
   const [panel, setPanel] = useState<Record<string, string>>({});
@@ -344,6 +350,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   const url = base + "/" + encodeURIComponent(id);
   const working = selected?.running || pending.has("send:" + id);
   const ending = pending.has("end:" + id);
+  const canAttach = selected?.state === "active" && selected.images !== false && !working && !ending;
 
   useEffect(() => {
     const control = new AbortController();
@@ -455,17 +462,37 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       else setPanel(previous => ({ ...previous, [id]: input === "/cost" ? "cost" : "help" }));
       return;
     }
-    if (!input || working || ending) return;
+    if (!input || working || ending || uploading > 0) return;
+    const sending = attachments;
     void act("send:" + id, async () => {
       setMessage("");
+      setAttached(previous => ({ ...previous, [id]: [] }));
       try {
-        const reply = await request<{ outcome: string }>(url + "/messages", { data: { text: input } });
+        const reply = await request<{ outcome: string }>(url + "/messages", {
+          data: sending.length ? { text: input, attachments: sending.map(item => item.id) } : { text: input } });
         if (current.current === id && reply.outcome === "failed") setError("The agent turn failed. See the timeline.");
       } catch (e) {
         if (current.current === id) setMessage(previous => previous || input);
+        if ((e as { code?: string }).code !== "attachment_unknown") setAttached(previous => ({ ...previous, [id]: previous[id]?.length ? previous[id] : sending }));
         throw e;
       }
     });
+  }
+
+  function addImages(files: File[]) {
+    if (!files.length || selected?.images === false) return;
+    if (!canAttach) { setError("Images can be attached when the session is active and idle."); return; }
+    const room = MAX_ATTACHMENTS - attachments.length - uploading;
+    const target = id, targetUrl = url;
+    setError(room < files.length ? "At most " + MAX_ATTACHMENTS + " images can be attached to one message." : "");
+    for (const file of files.slice(0, Math.max(room, 0))) {
+      setUploads(previous => ({ ...previous, [target]: (previous[target] ?? 0) + 1 }));
+      uploadImage(targetUrl, file).then(item => {
+        setAttached(previous => ({ ...previous, [target]: [...(previous[target] ?? []), item] }));
+      }, e => {
+        if (current.current === target) setError(failure(e));
+      }).finally(() => setUploads(previous => ({ ...previous, [target]: Math.max((previous[target] ?? 1) - 1, 0) })));
+    }
   }
 
   useEffect(() => {
@@ -646,7 +673,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           </section>)}
           <div ref={bottom} />
         </div>
-        {selected.state === "active" && <form className="wb-composer" onSubmit={send}>
+        {selected.state === "active" && <form className="wb-composer" onSubmit={send}
+          onPaste={e => { const files = imageFiles(e.clipboardData?.files); if (files.length) { e.preventDefault(); addImages(files); } }}
+          onDragOver={e => { if (canAttach && Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault(); }}
+          onDrop={e => { const files = imageFiles(e.dataTransfer?.files); if (files.length) { e.preventDefault(); addImages(files); } }}>
           <label>Message<textarea disabled={working || ending} rows={3} maxLength={90_000}
             value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
@@ -660,7 +690,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
               setMessage(message.slice(0, message.lastIndexOf("@")) + (path.includes(" ") ? '@"' + path + '"' : "@" + path) + " ");
             }}>{item.path}{item.folder ? "/" : ""}</button></li>)}
           </ul>}
-          <button className="primary" disabled={working || ending || !message.trim()}>{working ? "Running…" : "Send"}</button>
+          {selected.images !== false && <AttachmentTray url={url} items={attachments} uploading={uploading} disabled={!canAttach}
+            provider={directory?.providers.find(p => p.id === selected.provider)?.name ?? selected.provider} onPick={addImages}
+            onRemove={removed => setAttached(previous => ({ ...previous, [id]: (previous[id] ?? []).filter(item => item.id !== removed) }))} />}
+          <button className="primary" disabled={working || ending || uploading > 0 || !message.trim()}>{working ? "Running…" : "Send"}</button>
         </form>}
       </>}
     </section>
