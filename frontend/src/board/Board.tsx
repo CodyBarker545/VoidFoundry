@@ -9,9 +9,11 @@ import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/t
 import type { ExcalidrawElement, NonDeleted, ExcalidrawEmbeddableElement } from "@excalidraw/excalidraw/element/types";
 import { Eye, Plus } from "lucide-react";
 import {
-  createItem, itemDiffUrl, itemFileUrl, isFileBacked, loadBoard, patchItem, saveScene, StaleBoard, TooLarge,
+  compareUrls as itemCompareUrls, createItem, itemDiffUrl, itemFileUrl, isFileBacked, isProjectFile, itemPath, loadBoard, patchItem,
+  saveScene, StaleBoard, TooLarge, UploadRefused, uploadFile,
   type BoardData, type BoardItem, type ItemPatch, type Viewport,
 } from "./api";
+import { deliver, referenceText, useReferenceBridge, type BoardReference } from "../shell/reference";
 import { EnlargedItem, ItemCard } from "./viewers";
 import "./board.css";
 
@@ -25,10 +27,14 @@ const isCard = (el: { link?: string | null }) => itemIdOf(el.link) !== null;
 const elementId = (itemId: string) => "item-" + itemId;
 const POLL_MS = 4000;
 const FRESH_MS = 3000;
+export const MAX_DROP = 10; // files uploaded from one drop
+const TOAST_MS = 8000;
+const STAGGER = 24; // each further file of a drop sits this far down and right of the one before
 export type Filter = "all" | "files" | "notes";
 const FILTERS: [Filter, string][] = [["all", "All"], ["files", "Files"], ["notes", "Notes"]];
 /** Local view filter (not saved): Files = items made from files, Notes = everything else. */
-const passes = (item: BoardItem, filter: Filter) => filter === "all" || (filter === "files") === isFileBacked(item);
+const passes = (item: BoardItem, filter: Filter) => filter === "all" || (filter === "files") === (isFileBacked(item) || item.kind === "compare");
+const hasFiles = (e: { dataTransfer: DataTransfer | null }) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
 
 /** Excalidraw's skeleton API has no embeddable shortcut: build a rectangle and retype it. */
 function cardElement(item: BoardItem): ExcalidrawElement {
@@ -61,6 +67,10 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const [note, setNote] = useState<string | null>(null);
   const [hiddenOpen, setHiddenOpen] = useState(false);
   const [problem, setProblem] = useState("");
+  const [uploading, setUploading] = useState(0);
+  const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
+  const toastId = useRef(0);
+  const bridge = useReferenceBridge();
 
   // Pending saves.
   const patches = useRef(new Map<string, { patch: ItemPatch; timer: ReturnType<typeof setTimeout> }>());
@@ -173,7 +183,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
       let changed = false;
       for (const next of latestBoard.items) {
         const have = items.current.get(next.id);
-        if (!have) { items.current.set(next.id, next); changed = true; if (next.origin === "auto") added.push(next.id); continue; }
+        if (!have) { items.current.set(next.id, next); changed = true; if (next.origin !== "human") added.push(next.id); continue; }
         if (have.title !== next.title || JSON.stringify(have.content) !== JSON.stringify(next.content)
           || JSON.stringify(have.source) !== JSON.stringify(next.source)) {
           items.current.set(next.id, { ...have, title: next.title, content: next.content, source: next.source });
@@ -349,15 +359,64 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 
   const fileUrl = useCallback((item: BoardItem) => (isFileBacked(item) ? itemFileUrl(item, projectId, sessionId) : null), [projectId, sessionId]);
 
-  const diffUrl = useCallback((item: BoardItem) => (isFileBacked(item) && item.kind === "code" ? itemDiffUrl(item, projectId, sessionId) : null), [projectId, sessionId]);
+  const diffUrl = useCallback((item: BoardItem) => (isProjectFile(item) && item.kind === "code" ? itemDiffUrl(item, projectId, sessionId) : null), [projectId, sessionId]);
+  const compareUrls = useCallback((item: BoardItem) => (item.kind === "compare" ? itemCompareUrls(item, projectId, sessionId) : null), [projectId, sessionId]);
+
+  const toast = useCallback((text: string) => {
+    const id = ++toastId.current;
+    setToasts((list) => [...list, { id, text }]);
+    setTimeout(() => mounted.current && setToasts((list) => list.filter((t) => t.id !== id)), TOAST_MS);
+  }, []);
+
+  /** What a card puts in the chat: its reference text, plus the picture for an image card (fetched when it is used). */
+  const referenceOf = useCallback((item: BoardItem): BoardReference => {
+    const url = item.kind === "image" ? fileUrl(item) : null;
+    return {
+      text: referenceText(item.title, itemPath(item), item.source.turn),
+      image: url ? async () => {
+        const r = await fetch(url, { headers: { "X-Void-Foundry": "local" } });
+        if (!r.ok) return null;
+        const blob = await r.blob();
+        const type = blob.type || item.content.media_type || "";
+        return new File([blob], item.content.name ?? itemPath(item)?.split("/").pop() ?? "board-image", { type });
+      } : undefined,
+    };
+  }, [fileUrl]);
+  useEffect(() => {
+    if (!bridge) return;
+    const resolve = (id: string) => { const item = items.current.get(id); return item ? referenceOf(item) : null; };
+    bridge.resolve = resolve;
+    return () => { if (bridge.resolve === resolve) bridge.resolve = null; };
+  }, [bridge, referenceOf]);
+  const sendToChat = useCallback(async (item: BoardItem) => {
+    if (!(await deliver(bridge, referenceOf(item)))) toast("Open a session in the chat to send this card.");
+  }, [bridge, referenceOf, toast]);
+
+  /** Files dropped on the board become cards at the drop point; one request per file, a few at a time is not needed. */
+  async function dropFiles(dropped: File[], clientX: number, clientY: number) {
+    const board = apiRef.current;
+    if (!board || !dropped.length) return;
+    const files = dropped.slice(0, MAX_DROP);
+    if (dropped.length > MAX_DROP) toast(`Only the first ${MAX_DROP} of ${dropped.length} files were added.`);
+    const at = viewportCoordsToSceneCoords({ clientX, clientY }, board.getAppState());
+    setUploading((n) => n + files.length);
+    for (const [i, file] of files.entries()) {
+      try {
+        const item = await uploadFile(projectId, sessionId, file, at.x + i * STAGGER, at.y + i * STAGGER);
+        if (mounted.current) { items.current.set(item.id, item); applyItems(); bump(); }
+      } catch (error) {
+        toast(error instanceof UploadRefused ? error.message : `${file.name} could not be uploaded.`);
+      } finally { if (mounted.current) setUploading((n) => n - 1); }
+    }
+  }
 
   const renderEmbeddable = useCallback((element: NonDeleted<ExcalidrawEmbeddableElement>) => {
     const id = itemIdOf(element.link);
     const item = id ? items.current.get(id) : undefined;
     if (!item) return null;
-    return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} fresh={fresh.has(item.id)} onEnlarge={() => setEnlargedId(item.id)}
-      onHide={() => setHidden(item.id, true)} />;
-  }, [fileUrl, diffUrl, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
+    return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} compareUrls={compareUrls(item)} fresh={fresh.has(item.id)}
+      onEnlarge={() => setEnlargedId(item.id)} onHide={() => setHidden(item.id, true)} onSend={() => void sendToChat(item)} />;
+  }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
   const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
@@ -404,7 +463,14 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const empty = humanCount === 0 && all.every((i) => i.hidden);
 
   return (
-    <div className="bd-root" ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}>
+    <div className="bd-root" ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}
+      onDragOverCapture={(e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
+      onDropCapture={(e) => {
+        if (!hasFiles(e)) return;
+        // Excalidraw would also take a dropped image into the scene: the board makes cards instead.
+        e.preventDefault(); e.stopPropagation();
+        void dropFiles(Array.from(e.dataTransfer.files), e.clientX, e.clientY);
+      }}>
       <Excalidraw
         excalidrawAPI={(a) => { apiRef.current = a; setApi(a); }}
         initialData={initialData}
@@ -443,8 +509,10 @@ function Scene({ projectId, sessionId, data, reload, live }: {
             <button type="button" className="bd-control" onClick={() => setNote(null)}>Cancel</button></div>
         </form>}
         {problem && <p className="bd-problem" role="alert">{problem}</p>}
+        {uploading > 0 && <p className="bd-chip" role="status">Uploading {uploading} {uploading === 1 ? "file" : "files"}…</p>}
+        {toasts.map((t) => <p key={t.id} className="bd-problem bd-toast" role="alert">{t.text}</p>)}
       </div>
-      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} onClose={() => setEnlargedId(null)} />}
+      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)} />}
     </div>
   );
 }
