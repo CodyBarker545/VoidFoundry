@@ -1,0 +1,66 @@
+/* Analytics and benchmarks (T-UI-8c). Wide tables sit in .table-wrap; numbers use .num. */
+.analytics-totals {
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--space-3);
+}
+.analytics-totals > div {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+.analytics-totals dt {
+  font-size: var(--fs-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.analytics-totals dd {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+  overflow-wrap: anywhere;
+}
+.analytics-page > section > * + * {
+  margin-top: var(--space-3);
+}
+.analytics-page tfoot th,
+.analytics-page tfoot td {
+  color: var(--text);
+  font-weight: var(--fw-semibold);
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.analytics-page td:has(> input[type="checkbox"]) {
+  text-align: center;
+}
+.analytics-page td > input[type="checkbox"] {
+  margin: 0;
+}
+.analytics-page .bench-detail {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+.analytics-page .bench-detail > * {
+  margin: 0;
+}
+.analytics-page .bench-detail section {
+  background: var(--surface-1);
+}
+.analytics-pager {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.analytics-note {
+  display: block;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}

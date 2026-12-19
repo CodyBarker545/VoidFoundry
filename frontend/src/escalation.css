@@ -1,0 +1,44 @@
+/* Escalation panel (T-UI-8c). Renders in Validation, Workbench and Execution. */
+.esc-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: var(--fs-sm);
+}
+.esc-panel > * {
+  margin: 0;
+}
+.esc-panel p[role="alert"]:not(.error) {
+  color: var(--warning-fg);
+}
+.esc-panel small {
+  color: var(--text-2);
+  margin: 0;
+}
+.esc-panel b {
+  color: var(--warning-fg);
+}
+.esc-note {
+  display: grid;
+  gap: var(--space-1);
+}
+.esc-note textarea {
+  width: 100%;
+}
+.esc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.esc-panel p.error {
+  margin: 0;
+}
+.esc-panel > .badge {
+  justify-self: start;
+}

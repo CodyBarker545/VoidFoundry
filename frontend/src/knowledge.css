@@ -1,0 +1,53 @@
+/* Knowledge search (T-UI-8c). */
+.knowledge-page {
+  display: grid;
+  gap: var(--space-4);
+}
+.knowledge-page > * {
+  margin: 0;
+}
+.knowledge-search {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+.knowledge-search input {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+.knowledge-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-3);
+}
+.knowledge-results > li {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.knowledge-results > li > p {
+  margin: var(--space-2) 0 0;
+  color: var(--text-2);
+  max-width: var(--readable-max);
+}
+.knowledge-results strong {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.knowledge-results li > span,
+.knowledge-results li > small {
+  color: var(--text-muted);
+}
+.knowledge-results small {
+  display: inline;
+  margin: 0;
+  font-size: var(--fs-sm);
+}

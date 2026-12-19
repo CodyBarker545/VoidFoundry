@@ -2,6 +2,8 @@ import { queryOptions, useQuery } from "@tanstack/react-query";
 import type { Execution } from "../Execution";
 import { jsonCall } from "../integrations/http";
 import { validationStatus, type Validation } from "./ValidationPanel";
+import { badge } from "./badge";
+import "../validation.css";
 
 export type ReviewVerdict = { status: "passed" | "failed" | "findings"; blocking: number; findings: number };
 
@@ -49,14 +51,14 @@ export function ResultCard({ base, execution, taskKey, validation, validationId,
   const reviewText = review ? `${review.status} (${review.blocking} blocking, ${review.findings - review.blocking} other)`
     : gateFindings ? `${gateFindings} blocking` : null;
 
-  return <section className="result-card" aria-label={`Result for ${execution.title || taskKey}`}>
+  return <section className="val-result" aria-label={`Result for ${execution.title || taskKey}`}>
     <p><strong>Assigned to</strong> {provider} · {model ?? "default model"} · {source}</p>
     <p><strong>Changes</strong> {patch ? <>
       {patch.files} {patch.files === 1 ? "file" : "files"} · <code>{patch.sha256.slice(0, 12)}</code>
       <button type="button" className="ghost" aria-expanded={diffOpen} aria-controls={diffOpen ? diffId : undefined}
         onClick={() => onOpenDiff(patch.id)}>{diffOpen ? "Hide diff" : "Open diff"}</button>
     </> : "No changes"}</p>
-    <p><strong>Validation</strong> {validationId ? <a href={`#${validationId}`}>{validationText}</a> : validationText}</p>
+    <p><strong>Validation</strong> <span className={badge(verdict)}>{validationId ? <a href={`#${validationId}`}>{validationText}</a> : validationText}</span></p>
     {reviewText && <p><strong>Review</strong> {reviewId ? <a href={`#${reviewId}`}>{reviewText}</a> : reviewText}</p>}
     <p><strong>Status</strong> {COMPLETED_OUTPUT.has(status) ? "completed" : status}</p>
     {execution.error_text && <p className="error">{execution.error_text}</p>}

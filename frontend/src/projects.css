@@ -1,21 +1,226 @@
-.studio { min-width:0; margin-bottom:32px; overflow-wrap:anywhere; }
-.studio section { background:#15151d; border:1px solid #30303b; padding:20px; border-radius:12px; margin:14px 0; }
-.studio h3 { margin:0 0 12px; font-size:18px; text-transform:capitalize; }
-.studio h3 span { font-size:13px; color:#cbb3fe; }
-.studio details,.studio p { margin:9px 0; }
-.studio summary { cursor:pointer; color:#cbb3fe; }
-.studio pre { white-space:pre-wrap; font-size:12px; }
-.studio .record { border-top:1px solid #34343e; padding:13px 0; }
-.studio form,.studio .actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:16px 0; }
-.studio :is(button,textarea,select,input:not([type=checkbox])) { max-width:100%; border:1px solid #41414f; border-radius:7px; padding:8px 12px; background:#101016; }
-.studio textarea { display:block; width:100%; margin:6px 0; }
-.studio button { background:#332748; color:#e6d7ff; }
-.studio button:hover:enabled { background:#50396f; }
-.studio button:disabled { opacity:.5; }
-.studio .gridRoles { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin:18px 0; }
-.studio .notice,.studio [role=alert] { color:#f0c485; }
-.studio [role=alert],.studio [role=status] { position:sticky; top:8px; background:#28232e; padding:12px; z-index:2; }
-.readiness h2 { margin-top:0; }
-.readiness ul { padding-left:1.4rem; }
-.readiness ul[aria-label="Readiness checklist"] { list-style:none; padding-left:0; }
-.readiness .record svg { display:inline-block; vertical-align:text-bottom; }
+/* Projects: intelligence studio, readiness and configuration (T-UI-8c). Tokens only.
+   Bare sections inside the content area already render as panels (style.css). */
+.studio {
+  min-width: 0;
+  margin: 0 0 var(--space-7);
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: var(--space-4);
+  overflow-wrap: anywhere;
+}
+.studio > * {
+  margin: 0;
+  min-width: 0;
+}
+.studio > h2 {
+  font-size: var(--fs-lg);
+}
+.studio h3 {
+  margin: 0 0 var(--space-3);
+  font-size: var(--fs-md);
+  text-transform: capitalize;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.studio h4 {
+  margin: var(--space-4) 0 var(--space-2);
+}
+.studio section > * + * {
+  margin-top: var(--space-3);
+}
+.studio details {
+  margin: var(--space-2) 0;
+}
+.studio pre {
+  white-space: pre-wrap;
+}
+.studio ul {
+  list-style: disc;
+  padding-left: var(--space-5);
+}
+.studio .record {
+  list-style: none;
+  margin: 0;
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--border-subtle);
+}
+.studio li.record {
+  margin-left: calc(-1 * var(--space-5));
+}
+.studio :is(.record:first-child, h4 + .record) {
+  border-top: 0;
+}
+.studio .record > * + * {
+  margin-top: var(--space-1);
+}
+.studio .record small {
+  display: block;
+}
+.studio form,
+.studio .actions {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+  flex-wrap: wrap;
+  margin: var(--space-4) 0;
+}
+.studio textarea {
+  display: block;
+  width: 100%;
+  margin: var(--space-1) 0;
+}
+.studio label:has(> textarea),
+.studio label:has(> select) {
+  display: block;
+}
+.studio .gridRoles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-3);
+  margin: var(--space-4) 0;
+}
+.studio .gridRoles > div {
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+.studio .gridRoles details textarea {
+  margin-top: var(--space-2);
+}
+/* Alerts and status lines: a callout in a section, sticky only when it belongs to the page itself. */
+.studio [role="alert"]:not(.error):not(.notice):not(.warn) {
+  padding: var(--space-2) var(--space-3);
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  border-left-width: 3px;
+  border-radius: var(--radius);
+  font-size: var(--fs-sm);
+}
+.studio [role="status"] {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.studio > [role="alert"],
+.studio > [role="status"] {
+  position: sticky;
+  top: var(--space-2);
+  z-index: 2;
+  padding: var(--space-3);
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+}
+.studio > [role="alert"] {
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.readiness {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+.readiness > * {
+  margin: 0;
+}
+.readiness > :is(ul, details, textarea, div, p.warn, p[role="alert"]) {
+  align-self: stretch;
+}
+.readiness h2 {
+  margin-top: 0;
+}
+.readiness ul {
+  padding-left: var(--space-5);
+}
+.readiness ul[aria-label="Readiness checklist"] {
+  list-style: none;
+  padding-left: 0;
+  display: grid;
+  gap: 0;
+}
+.readiness ul[aria-label="Readiness checklist"] > .record {
+  margin-left: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  margin-top: var(--space-2);
+}
+.readiness ul[aria-label="Readiness checklist"] > .record:first-child {
+  margin-top: 0;
+  border: 1px solid var(--border-subtle);
+}
+.readiness .record strong {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text);
+}
+.readiness .item-ok svg {
+  color: var(--success-fg);
+}
+.readiness .item-warning svg {
+  color: var(--warning-fg);
+}
+.readiness .item-missing svg,
+.readiness .item-blocked svg {
+  color: var(--danger-fg);
+}
+.readiness .record p {
+  margin: var(--space-1) 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.readiness .record svg {
+  display: inline-block;
+  vertical-align: text-bottom;
+}
+.readiness .activation {
+  display: grid;
+  gap: var(--space-2);
+}
+.readiness .activation > * {
+  margin: 0;
+}
+.readiness .activation button {
+  justify-self: start;
+}
+.readiness label {
+  color: var(--text-2);
+}
+.readiness details code {
+  word-break: break-all;
+}
+
+.configPanel h4 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.configPanel > ul {
+  margin: 0;
+  padding-left: var(--space-5);
+}
+.configPanel form {
+  display: grid;
+  gap: var(--space-3);
+  margin: var(--space-2) 0;
+}
+.configPanel form label {
+  display: grid;
+  gap: var(--space-1);
+}
+.configPanel form :is(select, textarea) {
+  width: 100%;
+}
+.configPanel .record > button + button {
+  margin-left: var(--space-2);
+}
