@@ -1,4 +1,4 @@
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Workbench from "./Workbench";
@@ -18,6 +18,7 @@ type EventData = { sequence: number; kind: string; data: Record<string, unknown>
 function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; images?: boolean; uploadRefusal?: { status: number; code: string }; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
   const uploads: { media_type: string; data: string; name?: string }[] = [];
+  const thumbnails: string[] = [];
   const row = { id: "session", state: fixtures.failedKeep ? "failed" : fixtures.ended || fixtures.outcome ? "ended" : "active", outcome: fixtures.failedKeep ? "keep_failed" : fixtures.outcome ?? null, error: fixtures.failedKeep ? "keep_failed: git output limit" : null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0, images: fixtures.images ?? true,
     running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 } } };
@@ -48,6 +49,12 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
       const upload = data as { media_type: string; data: string; name?: string };
       uploads.push(upload);
       return { ok: true, status: 201, json: async () => ({ attachment_id: "att-" + uploads.length, sha256: "f".repeat(64), media_type: upload.media_type, width: 10, height: 20, bytes: 5 }) };
+    }
+    if (target.startsWith(path + "/attachments/") && method === "GET") {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      thumbnails.push(headers["X-Void-Foundry"] ?? "");
+      if (headers["X-Void-Foundry"] !== "local") return { ok: false, status: 403, json: async () => ({ detail: "guard" }) };
+      return { ok: true, status: 200, blob: async () => new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }) };
     }
     if (target === path + "/messages" && fixtures.refuseSend) {
       return { ok: false, status: 409, json: async () => ({ detail: { code: "secret", detail: "The message contains a credential." } }) };
@@ -82,9 +89,17 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
     if (target === path + "/end") return result({ ...row, state: "ended", outcome: "discarded", branch: null });
     throw new Error("Unexpected request");
   });
-  return Object.assign(calls, { uploads });
+  return Object.assign(calls, { uploads, thumbnails });
 }
 
+const revoked: string[] = [];
+let blobs = 0;
+beforeEach(() => {
+  revoked.length = 0;
+  blobs = 0;
+  URL.createObjectURL = () => "blob:thumb-" + ++blobs;
+  URL.revokeObjectURL = (url: string) => { revoked.push(url); };
+});
 const image = (name: string, type = "image/png") => new File([new Uint8Array([137, 80, 78, 71])], name, { type });
 
 test("creates and sends, then renders streamed output, tools, diffs, plans and usage", async () => {
@@ -105,10 +120,15 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(screen.getByText(/sent to Mock's service/)).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("a.png"), image("b.png")] } });
   await screen.findByAltText("b.png");
-  expect(screen.getByAltText("a.png").getAttribute("src")).toBe(path + "/attachments/att-1");
+  // The guarded GET is fetched with the header (the fake answers 403 without it) and shown from a blob URL, revoked on remove.
+  await screen.findByAltText("a.png");
+  expect(calls.some(call => call.path === path + "/attachments/att-1" && call.method === "GET")).toBe(true);
+  expect(calls.thumbnails).toEqual(["local", "local"]);
+  expect(screen.getByAltText("a.png").getAttribute("src")).toBe("blob:thumb-1");
   expect(calls.uploads[0]).toEqual({ media_type: "image/png", data: "iVBORw==", name: "a.png" });
   fireEvent.click(screen.getByRole("button", { name: "Remove a.png" }));
   expect(screen.queryByAltText("a.png")).toBeNull();
+  expect(revoked).toEqual(["blob:thumb-1"]);
   fireEvent.keyDown(composer, { key: "Enter", shiftKey: true });
   fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
   expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(0);
@@ -122,6 +142,7 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
     JSON.stringify({ text: "Synthetic prompt", attachments: ["att-2"] }))).toBe(true);
   expect(screen.getByText("1 image attached", { exact: false })).toBeTruthy();
   expect(screen.queryByAltText("b.png")).toBeNull();
+  expect(revoked).toContain("blob:thumb-2");
   expect(screen.getByText("Reasoning").parentElement?.hasAttribute("open")).toBe(false);
   expect(screen.getByText(/pytest.*Exit 0/)).toBeTruthy();
   expect(screen.getByText("+pass")).toBeTruthy();
@@ -587,9 +608,20 @@ test("pastes and drops images, caps at four, shows refusal messages, and hides t
   expect(refused.filter(call => call.path === path + "/messages").map(call => call.data)).toEqual([{ text: "look", attachments: ["att-1"] }]);
   expect(screen.queryByAltText("c.png")).toBeNull();
   expect((box as HTMLTextAreaElement).value).toBe("look");
+  // A refused send of images shows the same message as the upload refusal.
+  cleanup();
+  fake([], false, { extra: (target) => target === path + "/messages"
+    ? { ok: false, status: 409, json: async () => ({ detail: { code: "images_unsupported", detail: "x" } }) } as Response : undefined });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const again = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("d.png")] } });
+  await screen.findByAltText("d.png");
+  fireEvent.change(again, { target: { value: "look" } });
+  fireEvent.keyDown(again, { key: "Enter" });
+  expect((await screen.findByRole("alert")).textContent).toMatch(/does not accept images/);
   // Upload refusals show each code's message, not the server's wording.
-  for (const [code, status, message] of [["unsupported_image", 422, /not a PNG, JPEG, WebP or GIF/], ["media_type_mismatch", 422, /do not match/],
-    ["too_large", 413, /at most 5 MiB/], ["images_unsupported", 409, /does not accept images/], ["busy", 409, /agent is busy/], ["state", 409, /not active/]] as const) {
+  for (const [code, status, message] of [["unsupported_image", 422, /not a PNG, JPEG, WebP or GIF/], ["media_type_mismatch", 422, /do not match/], ["malformed", 422, /could not be read/],
+    ["too_large", 413, /shrink under 512 KiB/], ["images_unsupported", 409, /does not accept images/], ["busy", 409, /agent is busy/], ["state", 409, /not active/]] as const) {
     cleanup();
     fake([], false, { uploadRefusal: { status, code } });
     render(<Workbench projectId="synthetic" onBack={() => {}} />);

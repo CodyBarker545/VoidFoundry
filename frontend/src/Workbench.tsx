@@ -102,7 +102,7 @@ async function request<T>(path: string, { data, signal }: { data?: unknown; sign
   if (!response.ok) {
     const detail = object(body).detail;
     const code = text(object(detail).code);
-    throw Object.assign(new Error((code === "too_large" || code === "attachment_unknown" ? attachmentMessage(code, true) : undefined) ?? (text(detail) || text(object(detail).detail) ||
+    throw Object.assign(new Error((code === "too_large" || code === "attachment_unknown" || code === "images_unsupported" ? attachmentMessage(code, true) : undefined) ?? (text(detail) || text(object(detail).detail) ||
       (response.status === 422 ? "Session request was rejected." : "Session request failed."))), { code });
   }
   return body as T;
