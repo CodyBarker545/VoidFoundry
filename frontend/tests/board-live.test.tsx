@@ -183,14 +183,14 @@ test("a model that fails to load says a glTF references other files", async () =
   await screen.findByText("This glTF references other files");
 });
 
-test("code shows File and Changes; Changes asks the diff route (added file: from empty)", async () => {
+test("code shows File and Changes; Changes asks the diff route (added file: empty from)", async () => {
   board = { scene: [], viewport: null, revision: 1, items: [
     auto("c", "code", "src/c.ts", 2, { content: { path: "src/c.ts", revision: "t2", previous: "t1", deleted: false } }),
     auto("d", "code", "src/new.ts", 2, { x: 450 })] };
   files[`${FILES}?path=src%2Fc.ts&revision=t2`] = { status: 200, body: "const c = 2;" };
   files[`${FILES}?path=src%2Fnew.ts&revision=t2`] = { status: 200, body: "let n = 1;" };
   files[`${FILES}/diff?path=src%2Fc.ts&from=t1&to=t2`] = { status: 200, body: "--- a/src/c.ts\n+++ b/src/c.ts\n-const c = 1;\n+const c = 2;\n" };
-  files[`${FILES}/diff?path=src%2Fnew.ts&from=empty&to=t2`] = { status: 200, body: "" };
+  files[`${FILES}/diff?path=src%2Fnew.ts&from=&to=t2`] = { status: 200, body: "" };
   await mount();
   await screen.findByText("const c = 2;".split(" ")[0]);
   const tabs = screen.getAllByRole("tab", { name: "Changes" });
@@ -200,7 +200,7 @@ test("code shows File and Changes; Changes asks the diff route (added file: from
   expect(diffCall.headers).toEqual(GUARD);
   fireEvent.click(tabs[1]);
   await screen.findByText("No changes");
-  expect(calls.some((x) => x.url === `${FILES}/diff?path=src%2Fnew.ts&from=empty&to=t2`)).toBe(true);
+  expect(calls.some((x) => x.url === `${FILES}/diff?path=src%2Fnew.ts&from=&to=t2`)).toBe(true);
   fireEvent.click(screen.getAllByRole("tab", { name: "File" })[0]);
   expect(screen.queryByTestId("diff")).toBeNull();
 });

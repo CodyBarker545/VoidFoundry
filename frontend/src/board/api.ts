@@ -36,11 +36,10 @@ export function itemFileUrl(item: BoardItem, projectId: string, sessionId: strin
   const base = `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/files`;
   return `${base}?path=${encodeURIComponent(item.content.path ?? "")}&revision=${encodeURIComponent(item.content.revision ?? "")}`;
 }
-/** The unified diff of one file between two revisions the session recorded; no previous revision means the file was added. */
-export const FROM_NOTHING = "empty";
+/** The unified diff of one file between two revisions the session recorded; no previous revision means the file was added (from= is sent empty). */
 export function itemDiffUrl(item: BoardItem, projectId: string, sessionId: string) {
   const base = `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/files/diff`;
-  return `${base}?path=${encodeURIComponent(item.content.path ?? "")}&from=${encodeURIComponent(item.content.previous ?? FROM_NOTHING)}&to=${encodeURIComponent(item.content.revision ?? "")}`;
+  return `${base}?path=${encodeURIComponent(item.content.path ?? "")}&from=${encodeURIComponent(item.content.previous ?? "")}&to=${encodeURIComponent(item.content.revision ?? "")}`;
 }
 export const isFileBacked = (item: BoardItem) => typeof item.content.path === "string";
 
