@@ -287,3 +287,125 @@ def test_checkpoints_and_files_only_rewind(workbench, lo):
     assert git(["for-each-ref", "refs/vf/"], cwd=lo.repo).strip() == ""
     assert client.post(url + "/rewind", json={"checkpoint": 1}).json()["detail"]["code"] == "state"
     assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+
+
+def png(color, size=(24, 16)):
+    import base64
+    import io
+
+    from PIL import Image
+    out = io.BytesIO()
+    Image.new("RGB", size, color).save(out, "PNG")
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def test_image_upload_link_send_and_refusals(workbench, lo, tmp_path):
+    client, base, _ = workbench
+    url, row = create(client, base)
+    manager = client.app.state.sessions
+    assert client.get(url).json()["images"] is True
+
+    # Upload: 201 body, stored by SHA-256 beside the database and never inside the project.
+    sent = client.post(url + "/attachments", json={"media_type": "image/png", "data": png((200, 0, 0)), "name": "shot.png"})
+    assert sent.status_code == 201, sent.text
+    one = sent.json()
+    assert set(one) == {"attachment_id", "sha256", "media_type", "width", "height", "bytes"}
+    assert (one["media_type"], one["width"], one["height"]) == ("image/jpeg", 24, 16)
+    stored = tmp_path / "attachments" / (one["sha256"] + ".jpg")
+    assert stored.is_file() and stored.stat().st_size == one["bytes"]
+    assert not list(lo.repo.rglob("*.jpg")) and not list(lo.local.roots[lo.pid].rglob(one["sha256"] + "*"))
+    uploaded = next(e for e in client.get(url + "/events").json()["events"] if e["kind"] == "attachment.uploaded")
+    assert uploaded["data"] == dict(one, name="shot.png")
+
+    # GET returns the stored bytes only inside the session that uploaded them.
+    got = client.get(f"{url}/attachments/{one['attachment_id']}")
+    assert got.content == stored.read_bytes() and got.headers["content-type"] == "image/jpeg"
+    assert got.headers["x-content-type-options"] == "nosniff"
+    other, _ = create(client, base)
+    assert client.get(f"{other}/attachments/{one['attachment_id']}").status_code == 404
+    assert client.get(f"{url}/attachments/unknown").status_code == 404
+
+    # Refusals of the upload itself.
+    bad = {"media_type": "image/jpeg", "data": png((0, 0, 0))}
+    assert client.post(url + "/attachments", json=bad).json()["detail"]["code"] == "media_type_mismatch"
+    notimage = {"media_type": "image/png", "data": "bm90IGFuIGltYWdl"}
+    assert client.post(url + "/attachments", json=notimage).status_code == 422
+    assert client.post(url + "/attachments", json={**bad, "extra": 1}).status_code == 422
+    assert client.post(url + "/attachments", json={"media_type": "image/bmp", "data": "AA=="}).status_code == 422
+    assert client.post(url + "/attachments", json={**bad, "media_type": "image/png", "name": "n" * 121}).status_code == 422
+    assert client.post(url + "/attachments", json=bad, headers={"origin": "http://example.invalid"}).status_code == 403
+    assert client.post(f"{base}/missing/attachments", json=bad).status_code == 404
+
+    # Send: the adapter received exactly the stored bytes, and the events record it.
+    assert client.post(url + "/messages", json={"text": "Look", "attachments": ["nope"]}).json()["detail"]["code"] \
+        == "attachment_unknown"
+    assert client.post(url + "/messages", json={"text": "Look", "attachments": [one["attachment_id"]] * 2}
+                       ).json()["detail"]["code"] == "attachment_unknown"
+    assert client.post(url + "/messages", json={"text": "Look", "attachments": ["a"] * 5}).status_code == 422
+    assert not [e for e in client.get(url + "/events").json()["events"] if e["kind"] == "message.sent"]
+    assert client.post(url + "/messages", json={"text": "Look", "attachments": [one["attachment_id"]]}
+                       ).json()["outcome"] == "completed"
+    assert manager.live[row["id"]].adapter.received == [(one["attachment_id"], "image/jpeg", stored.read_bytes())]
+    events = client.get(url + "/events").json()["events"]
+    assert next(e for e in events if e["kind"] == "message.sent")["data"] == dict(text="Look",
+                                                                              attachments=[one["attachment_id"]])
+    added = next(e for e in events if e["kind"] == "attachment.added")
+    assert added["data"] == dict(attachment_id=one["attachment_id"], media_type="image/jpeg", sha256=one["sha256"])
+    assert next(e["sequence"] for e in events if e["kind"] == "message.sent") < added["sequence"]
+    # An attachment is sent once.
+    again = client.post(url + "/messages", json={"text": "Again", "attachments": [one["attachment_id"]]})
+    assert again.status_code == 409 and again.json()["detail"]["code"] == "attachment_unknown"
+    # A plain send still works and records no attachments.
+    client.post(url + "/messages", json={"text": "Plain"})
+    plain = [e for e in client.get(url + "/events").json()["events"] if e["kind"] == "message.sent"][-1]
+    assert plain["data"] == dict(text="Plain", attachments=[])
+
+    # The combined size limit refuses the whole send, and records and consumes nothing.
+    import io
+    import random
+
+    from PIL import Image
+    big = []
+    for seed in (1, 2):
+        rng = random.Random(seed)
+        image = Image.new("RGB", (700, 700))
+        image.putdata([(rng.randrange(256), rng.randrange(256), rng.randrange(256)) for _ in range(490_000)])
+        out = io.BytesIO()
+        image.save(out, "PNG")
+        import base64
+        made = client.post(url + "/attachments", json={"media_type": "image/png",
+                                                       "data": base64.b64encode(out.getvalue()).decode()}).json()
+        assert 262_144 < made["bytes"] <= 512 * 1024
+        big.append(made["attachment_id"])
+    count = len(client.get(url + "/events").json()["events"])
+    refused = client.post(url + "/messages", json={"text": "Too much", "attachments": big})
+    assert refused.status_code == 413 and refused.json()["detail"]["code"] == "too_large"
+    assert len(client.get(url + "/events").json()["events"]) == count
+
+    # Ended sessions take no uploads.
+    assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+    ended = client.post(url + "/attachments", json=bad | {"media_type": "image/png"})
+    assert ended.status_code == 409 and ended.json()["detail"]["code"] == "state"
+    assert client.get(url).json()["images"] is False
+
+
+def test_images_unsupported_and_busy(workbench, monkeypatch):
+    client, base, adapter = workbench
+    adapter.script = [[{"hang": True}]]
+    url, _ = create(client, base)
+    body = {"media_type": "image/png", "data": png((1, 2, 3))}
+    with hanging_sends(client, [url]) as (pool, sends):
+        sends.append(pool.submit(client.post, url + "/messages", json={"text": "Wait"}))
+        wait_for(lambda: client.get(url).json()["running"])
+        busy = client.post(url + "/attachments", json=body)
+        assert busy.status_code == 409 and busy.json()["detail"]["code"] == "busy"
+    # An adapter without attach (Codex app-server today) refuses upload and send, and the flag is false.
+    adapter.script = [[{"say": "ok"}]]
+    monkeypatch.setattr(adapter, "attach", None)
+    other, _ = create(client, base)
+    assert client.get(other).json()["images"] is False
+    refused = client.post(other + "/attachments", json=body)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "images_unsupported"
+    refused = client.post(other + "/messages", json={"text": "Look", "attachments": ["x"]})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "images_unsupported"
+    assert client.post(other + "/messages", json={"text": "Plain"}).json()["outcome"] == "completed"

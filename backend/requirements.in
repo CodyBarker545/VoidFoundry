@@ -6,5 +6,6 @@ alembic
 langgraph
 pytest
 pytest-xdist
+pillow
 httpx
 pywin32; sys_platform=="win32"

@@ -103,6 +103,8 @@ packaging==26.4
     #   langchain-core
     #   langsmith
     #   pytest
+pillow==13.0.0
+    # via -r backend/requirements.in
 pluggy==1.7.0
     # via
     #   pytest
