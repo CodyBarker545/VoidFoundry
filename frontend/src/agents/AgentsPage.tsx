@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import "../agents.css";
+import { badge } from "../validation/badge";
 import { ChevronDown, ChevronRight, CodeXml, Hexagon, Lock, Orbit, ScanSearch } from "lucide-react";
 
 export type Agent = {
@@ -49,10 +51,10 @@ function Revisions({ role }: { role: string }) {
     queryFn: () => read<{ revisions: Revision[] }>(`/api/agents/${encodeURIComponent(role)}/revisions`) });
   const items = q.data?.revisions;
   return (
-    <section aria-label={`Revisions of ${role}`}>
+    <section className="agents-revisions" aria-label={`Revisions of ${role}`}>
       <h4>Profile revisions</h4>
-      {q.isError && <p role="alert">Revisions unavailable</p>}
-      {items && items.length === 0 && <p>No profile revisions</p>}
+      {q.isError && <p className="error" role="alert">Revisions unavailable</p>}
+      {items && items.length === 0 && <p className="muted">No profile revisions</p>}
       <ul>
         {items?.map((r) => (
           <li key={r.id}>
@@ -79,14 +81,14 @@ function TeamVersions({ projectId }: { projectId: string }) {
   const versions = q.data?.versions;
   return (
     <>
-      <h3>Team versions</h3>
-      <section aria-label="Team versions">
-        {q.isError && <p role="alert">Team versions unavailable</p>}
-        {versions && versions.length === 0 && <p>No team versions</p>}
+      <h3 className="agents-team-title">Team versions</h3>
+      <section className="agents-team" aria-label="Team versions">
+        {q.isError && <p className="error" role="alert">Team versions unavailable</p>}
+        {versions && versions.length === 0 && <p className="empty">No team versions</p>}
         {versions?.map((v) => (
           <div key={v.version} className="row">
             <div className="detail">
-              <strong>Version {v.version}</strong> <span>{v.status}</span> · {v.created_at}
+              <strong>Version {v.version}</strong> <span className={badge(v.status)}>{v.status}</span> · {v.created_at}
               {v.decided_by && <> · decided by {v.decided_by}</>}
               <br />
               <span>{v.members.map((m) => m.role).join(", ")}</span>
@@ -106,8 +108,8 @@ export function AgentsPage({ agents, projectId, full }: { agents: Agent[]; proje
   const detail = new Map((registry.data?.agents ?? []).map((a) => [a.role, a]));
   return (
     <>
-      <h3>Agent registry</h3>
-      <section>
+      <h3 className="agents-registry-title">Agent registry</h3>
+      <section className="agents-registry">
         {agents.map((a, i) => {
           const Icon = icons[i] || Hexagon;
           const extra = detail.get(a.role);
@@ -133,7 +135,7 @@ export function AgentsPage({ agents, projectId, full }: { agents: Agent[]; proje
                   {a.tools.length} tools · {a.approval ? "Approval required" : "No approval"}
                   {full && extra && (
                     <>
-                      <ul aria-label={`Authority fields of ${a.role}`}>
+                      <ul className="agents-authority" aria-label={`Authority fields of ${a.role}`}>
                         {extra.fields
                           .filter((f) => f.authority)
                           .map((f) => (

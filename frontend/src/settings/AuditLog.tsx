@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import "../settings.css";
 
 /* Read-only audit log: entries newest first, paged with before_seq, plus a chain check. */
 
@@ -51,20 +52,20 @@ export function AuditLog() {
   const entries = log.data?.pages.flat() ?? [];
   return <section aria-label="Audit log">
     <h3>Audit log</h3>
-    <label>Action{" "}
+    <div className="toolbar"><label>Action{" "}
       <select value={action} onChange={e => setAction(e.target.value)}>
         <option value="">All actions</option>
         {ACTIONS.map(a => <option key={a} value={a}>{LABELS[a]}</option>)}
       </select>
-    </label>{" "}
-    <button type="button" onClick={() => void chain.refetch()} disabled={chain.isFetching}>Verify chain</button>
-    {chain.isError ? <p role="alert">Chain check unavailable.</p>
-      : chain.data ? <p role="status">{chain.data.ok ? `Chain intact (${chain.data.rows} entries)`
+    </label>
+    <button type="button" onClick={() => void chain.refetch()} disabled={chain.isFetching}>Verify chain</button></div>
+    {chain.isError ? <p className="error audit-chain" role="alert">Chain check unavailable.</p>
+      : chain.data ? <p className={chain.data.ok ? "notice audit-chain" : "error audit-chain"} role="status">{chain.data.ok ? `Chain intact (${chain.data.rows} entries)`
         : `Chain broken at entry ${chain.data.first_bad_seq}: ${chain.data.reason}`}</p> : null}
-    {log.isError ? <p role="alert">Audit log unavailable.</p>
-      : !log.data ? <p role="status">Loading audit log…</p>
-      : entries.length === 0 ? <p>No audit entries.</p>
-      : <table aria-label="Audit entries">
+    {log.isError ? <p className="error" role="alert">Audit log unavailable.</p>
+      : !log.data ? <p className="muted" role="status">Loading audit log…</p>
+      : entries.length === 0 ? <p className="empty">No audit entries.</p>
+      : <div className="table-wrap"><table className="audit-table" aria-label="Audit entries">
         <thead><tr><th>Time</th><th>Action</th><th>Project</th><th>Subject</th><th>Details</th><th>Hash</th></tr></thead>
         <tbody>{entries.map(e => <tr key={e.seq}>
           <td><time dateTime={e.created_at}>{new Date(e.created_at).toLocaleString()}</time></td>
@@ -73,8 +74,8 @@ export function AuditLog() {
           <td>{e.subject_type} {e.subject_id}</td>
           <td><small>{Object.entries(e.data ?? {}).map(([k, v]) => <span key={k}>{`${k}: ${shown(v)}`}{" "}</span>)}</small></td>
           <td><code>{e.hash.slice(0, 8)}</code></td>
-        </tr>)}</tbody></table>}
-    {log.hasNextPage ? <button type="button" onClick={() => void log.fetchNextPage()} disabled={log.isFetchingNextPage}>Older</button> : null}
+        </tr>)}</tbody></table></div>}
+    {log.hasNextPage ? <button type="button" className="audit-more" onClick={() => void log.fetchNextPage()} disabled={log.isFetchingNextPage}>Older</button> : null}
   </section>;
 }
 export default AuditLog;

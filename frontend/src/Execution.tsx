@@ -7,6 +7,7 @@ import { isFinishedExecution, ResultCard, taskDetailQuery, type ReviewVerdict } 
 export { ValidationPanel, type Validation } from "./validation/ValidationPanel";
 import { ChangeApproval, type MergeResult, approvalReason, conflictMessage, OPERATOR_PREFIX, useChangeApproval } from "./workbench/approval";
 import { IntegrationLink, IntegrationsList } from "./integrations/Integrations";
+import "./execution.css";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChangeAssets } from "./changes/AssetPreview";
@@ -440,7 +441,7 @@ export function TasksPage({ projectId, initialRunId = "" }: { projectId: string;
     <section className="panel">
       <h3>Task executions</h3>
       {!data?.executions.length && <small>No task executions yet.</small>}
-      <table className="exec-table"><tbody>
+      <div className="table-wrap"><table className="exec-table"><tbody>
         {data?.executions.map(e => <tr key={e.id} aria-selected={open === e.id} onClick={() => setOpen(open === e.id ? "" : e.id)}>
           <td><span className={"state " + e.state}>{e.state}</span></td>
           <td><button type="button" aria-expanded={open === e.id} onClick={event => {
@@ -451,7 +452,7 @@ export function TasksPage({ projectId, initialRunId = "" }: { projectId: string;
           <td>v{e.plan_version} · #{e.attempt}</td>
           <td>{e.patch ? <code>{short(e.patch.sha256)}</code> : e.error_text ?? "—"}</td>
         </tr>)}
-      </tbody></table>
+      </tbody></table></div>
     </section>
     {open && detail.data && <section className="panel" aria-label="Task detail">
       <h3>{detail.data.task_key} · attempt {detail.data.attempt}</h3>

@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { HttpError, jsonCall } from "../integrations/http";
+import "../escalation.css";
 
 export type Escalation = {
   id?: string; execution_id?: string; session_id?: string; trigger: string; reason: string; options: string[];
@@ -40,20 +41,20 @@ export function EscalationPanel({ base, escalation: e, onResolved }: {
     } finally { inFlight.current = false; setBusy(false); }
   }
   const open = e.resolution === null;
-  return <section className="escalation" aria-label="Escalation">
+  return <section className="escalation esc-panel" aria-label="Escalation">
     <p role="alert"><b>Escalated</b> ({e.trigger.replaceAll("_", " ")}): {e.reason}</p>
     <small> Options: {e.options.join(" · ")}</small>
-    <p role="status" aria-label="Escalation status">{open ? "Awaiting resolution" : `Resolution: ${e.resolution}`}</p>
+    <p role="status" aria-label="Escalation status" className={open ? "badge badge-warning" : "badge badge-success"}>{open ? "Awaiting resolution" : `Resolution: ${e.resolution}`}</p>
     {!open && e.note && <p>Note: {e.note}</p>}
     {!open && (e.resolved_by || e.resolved_at) && <small>Resolved{e.resolved_by ? ` by ${e.resolved_by}` : ""}
       {e.resolved_at ? <> at <time dateTime={e.resolved_at}>{e.resolved_at}</time></> : null}. </small>}
     {e.branch && <small>Branch state: {BRANCH[e.branch] ?? e.branch}.</small>}
-    {open && e.id && <div>
+    {open && e.id && <div className="esc-note">
       <label>Note <textarea value={note} maxLength={2000} onChange={ev => setNote(ev.target.value)}
         aria-label="Resolution note" /></label>
-      <div className="exec-bar">
-        <button disabled={busy} onClick={() => void resolve("accept_and_hold")}>Accept and hold</button>
-        <button className="ghost" disabled={busy} onClick={() => void resolve("discard")}>Discard branch</button>
+      <div className="esc-actions">
+        <button className="primary" disabled={busy} onClick={() => void resolve("accept_and_hold")}>Accept and hold</button>
+        <button className="danger" disabled={busy} onClick={() => void resolve("discard")}>Discard branch</button>
         <button disabled={busy} onClick={() => void resolve("resume_with_note")}>Resume with note</button>
       </div>
     </div>}

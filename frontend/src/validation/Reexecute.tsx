@@ -2,6 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
 import type { Run, RunDetail } from "../Execution";
 import { conflictCode, HttpError } from "../integrations/http";
+import "../validation.css";
 
 type Preview = {
   run_id: string; plan_version: number; base_revision: string; selection_hash: string;
@@ -42,8 +43,8 @@ async function reexecuteCall<T>(url: string, method = "GET", data?: { selection_
 
 function ReexecuteAlert({ error }: { error: Error }) {
   const problems = error instanceof ReexecuteError ? error.problems : [];
-  if (!problems.length) return <p role="alert">{error.message}</p>;
-  return <div role="alert">
+  if (!problems.length) return <p className="error" role="alert">{error.message}</p>;
+  return <div className="error" role="alert">
     <p>{error.message}</p>
     <ul>{problems.slice(0, PROBLEM_LIMIT).map((problem, i) => <li key={i}>{problem}</li>)}</ul>
     {problems.length > PROBLEM_LIMIT && <p>and {problems.length - PROBLEM_LIMIT} more</p>}
@@ -75,27 +76,27 @@ export function Reexecute({ base, run, onQueued, onOpen }: {
   const stale = retry.error instanceof HttpError && retry.error.status === 409 && retry.error.code === "selection_stale";
   const retryHasProblems = retry.error instanceof ReexecuteError && retry.error.problems.length > 0;
   const selection = preview.data;
-  return <div>
+  return <div className="val-reexecute">
     {failed.length > 0 && <p>Failed, cancelled or held tasks: {failed.map(e => e.task_key).join(", ")}.</p>}
-    {!selection && !retry.isSuccess && <button type="button" disabled={preview.isPending || retry.isPending}
+    {!selection && !retry.isSuccess && <button type="button" className="primary" disabled={preview.isPending || retry.isPending}
       onClick={() => { retry.reset(); preview.mutate(); }}>Re-run failed/affected tasks</button>}
-    {preview.isPending && <p role="status">Loading re-run preview…</p>}
+    {preview.isPending && <p className="muted" role="status">Loading re-run preview…</p>}
     {preview.error && <ReexecuteAlert error={preview.error} />}
-    {selectionChanged && <p role="status">The re-run selection changed. Review the updated preview before confirming.</p>}
-    {selection && !retry.isSuccess && <section aria-label="Re-run preview">
+    {selectionChanged && <p className="warn" role="status">The re-run selection changed. Review the updated preview before confirming.</p>}
+    {selection && !retry.isSuccess && <section className="val-compare" aria-label="Re-run preview">
       <h5>Re-run preview</h5>
-      <ul>{selection.tasks.map(task => <li key={task.key}>
+      <ul className="val-detail">{selection.tasks.map(task => <li key={task.key}>
         <code>{task.key}</code> · {reasons[task.reason]}
         {task.because.length > 0 && <> · Because {task.because.join(", ")}</>}
       </li>)}</ul>
       <p>Retained tasks: {selection.retained.join(", ") || "None"}.</p>
-      <button type="button" disabled={retry.isPending || preview.isPending}
+      <button type="button" className="primary" disabled={retry.isPending || preview.isPending}
         onClick={() => retry.mutate(selection.selection_hash)}>Confirm re-run</button>
     </section>}
     {retry.error && (!stale || retryHasProblems) && <ReexecuteAlert error={retry.error} />}
-    {retry.isPending && <p role="status">Queuing re-run…</p>}
+    {retry.isPending && <p className="muted" role="status">Queuing re-run…</p>}
     {retry.data && <>
-      <p role="status">Queued tasks: {retry.data.tasks.join(", ")}.</p>
+      <p className="notice" role="status">Queued tasks: {retry.data.tasks.join(", ")}.</p>
       <button type="button" onClick={() => onOpen(retry.data.id)}>View new attempts in run {retry.data.id}</button>
     </>}
   </div>;

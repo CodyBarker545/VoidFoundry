@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { badge } from "./validation/badge";
+import "./analytics.css";
 import { BenchmarksSection } from "./analytics/Benchmarks";
 import { type AnalyticsSession, type Metric, type SortKey, type Summary, aggregate, sessionTokens, sortSessions } from "./analytics/aggregate";
 
@@ -22,14 +24,14 @@ const dollars = (n: number) => "$" + n.toFixed(4);
 const single = (n: number | null | undefined, format = (v: number) => String(v)) => typeof n === "number" ? format(n) : UNAVAILABLE;
 
 function Breakdown({ label, rows, name }: { label: string; rows: Summary[]; name: (s: Summary) => string }) {
-  return <table aria-label={label}>
-    <thead><tr><th>{label.startsWith("By provider") ? "Provider" : "Provider / model"}</th><th>Sessions</th><th>Turns</th>
-      <th>Tool calls</th><th>Denials</th><th>Tokens</th><th>CLI cost (USD)</th></tr></thead>
+  return <div className="table-wrap"><table aria-label={label}>
+    <thead><tr><th>{label.startsWith("By provider") ? "Provider" : "Provider / model"}</th><th className="num">Sessions</th><th className="num">Turns</th>
+      <th className="num">Tool calls</th><th className="num">Denials</th><th className="num">Tokens</th><th className="num">CLI cost (USD)</th></tr></thead>
     <tbody>{rows.map(s => <tr key={s.key}>
-      <th scope="row">{name(s)}</th><td>{s.sessions}</td><td>{show(s.turns, s.sessions)}</td>
-      <td>{show(s.toolCalls, s.sessions)}</td><td>{show(s.denials, s.sessions)}</td>
-      <td>{show(s.tokens, s.sessions)}</td><td>{show(s.cost, s.sessions, dollars)}</td></tr>)}</tbody>
-  </table>;
+      <th scope="row">{name(s)}</th><td className="num">{s.sessions}</td><td className="num">{show(s.turns, s.sessions)}</td>
+      <td className="num">{show(s.toolCalls, s.sessions)}</td><td className="num">{show(s.denials, s.sessions)}</td>
+      <td className="num">{show(s.tokens, s.sessions)}</td><td className="num">{show(s.cost, s.sessions, dollars)}</td></tr>)}</tbody>
+  </table></div>;
 }
 
 type UsageRow = { key: string; calls: number; uncached_input: number | null; cache_write: number | null;
@@ -62,20 +64,20 @@ function TokenUsage({ projectId }: { projectId: string }) {
   const all = report ? [...report.rows, report.totals] : [];
   const missing = [...new Set(all.flatMap(r => r.unavailable))];
   return <>
-    <label>Group by <select aria-label="Group by" value={groupBy} onChange={e => setGroupBy(e.target.value)}>
-      {GROUPS.map(g => <option key={g} value={g}>{g}</option>)}</select></label>
-    {query.isError ? <p role="alert">Token usage unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>
-      : !report ? <p role="status">Loading token usage…</p>
-      : !report.rows.length ? <p>No recorded model calls yet.</p>
+    <div className="toolbar"><label>Group by <select aria-label="Group by" value={groupBy} onChange={e => setGroupBy(e.target.value)}>
+      {GROUPS.map(g => <option key={g} value={g}>{g}</option>)}</select></label></div>
+    {query.isError ? <p className="error" role="alert">Token usage unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>
+      : !report ? <p className="muted" role="status">Loading token usage…</p>
+      : !report.rows.length ? <p className="empty">No recorded model calls yet.</p>
       : <>
-        <table aria-label="Token usage">
-          <thead><tr><th>{groupBy}</th><th>Calls</th>{COLUMNS.map(([, name]) => <th key={name}>{name}</th>)}</tr></thead>
-          <tbody>{report.rows.map(r => <tr key={r.key}><th scope="row">{r.key}</th><td>{r.calls}</td>
-            {COLUMNS.map(([key]) => <td key={key}>{cell(r, key)}</td>)}</tr>)}</tbody>
-          <tfoot><tr><th scope="row">Total</th><td>{report.totals.calls}</td>
-            {COLUMNS.map(([key]) => <td key={key}>{cell(report.totals, key)}</td>)}</tr></tfoot>
-        </table>
-        {missing.length > 0 && <small>Not every call reported: {missing.join(", ")}. Sums include only reported numbers; nothing is estimated.</small>}
+        <div className="table-wrap"><table aria-label="Token usage">
+          <thead><tr><th>{groupBy}</th><th className="num">Calls</th>{COLUMNS.map(([, name]) => <th className="num" key={name}>{name}</th>)}</tr></thead>
+          <tbody>{report.rows.map(r => <tr key={r.key}><th scope="row">{r.key}</th><td className="num">{r.calls}</td>
+            {COLUMNS.map(([key]) => <td className="num" key={key}>{cell(r, key)}</td>)}</tr>)}</tbody>
+          <tfoot><tr><th scope="row">Total</th><td className="num">{report.totals.calls}</td>
+            {COLUMNS.map(([key]) => <td className="num" key={key}>{cell(report.totals, key)}</td>)}</tr></tfoot>
+        </table></div>
+        {missing.length > 0 && <small className="analytics-note">Not every call reported: {missing.join(", ")}. Sums include only reported numbers; nothing is estimated.</small>}
       </>}
   </>;
 }
@@ -92,41 +94,41 @@ const SORTS: [SortKey, string][] = [["date", "Date"], ["provider", "Provider"], 
 export function AnalyticsPage({ projectId }: { projectId: string }) {
   const query = useQuery({ queryKey: ["analytics", projectId], queryFn: () => load(projectId), retry: false });
   const [sort, setSort] = useState<{ key: SortKey; descending: boolean }>({ key: "date", descending: true });
-  if (query.isError) return <p role="alert">Analytics unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>;
-  if (!query.data) return <p role="status">Loading analytics…</p>;
-  if (!query.data.length) return <p>No sessions yet.</p>;
+  if (query.isError) return <p className="error" role="alert">Analytics unavailable. <button onClick={() => void query.refetch()}>Retry</button></p>;
+  if (!query.data) return <p className="muted" role="status">Loading analytics…</p>;
+  if (!query.data.length) return <p className="empty">No sessions yet.</p>;
   const sessions = query.data, summary = aggregate(sessions), total = summary.total;
   const sorted = sortSessions(sessions, sort.key, sort.descending);
   const choose = (key: SortKey) => setSort(s => ({ key, descending: s.key === key ? !s.descending : key !== "provider" }));
-  return <>
+  return <div className="analytics-page stack">
     <section className="panel">
       <h3>Totals</h3>
-      <dl aria-label="Totals">
+      <dl className="kv analytics-totals" aria-label="Totals">
         {([["Sessions", String(total.sessions)], ["Turns", show(total.turns, total.sessions)],
           ["Tool calls", show(total.toolCalls, total.sessions)], ["Denials", show(total.denials, total.sessions)],
           ["Tokens", show(total.tokens, total.sessions)], ["CLI cost (USD)", show(total.cost, total.sessions, dollars)],
         ] as const).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
       </dl>
-      <small>Latest {sessions.length} human sessions. Metrics missing from session data show as unavailable.</small>
+      <small className="analytics-note">Latest {sessions.length} human sessions. Metrics missing from session data show as unavailable.</small>
     </section>
     <section className="panel"><h3>By provider</h3>
       <Breakdown label="By provider" rows={summary.byProvider} name={s => s.provider} /></section>
     <section className="panel"><h3>By model</h3>
       <Breakdown label="By provider and model" rows={summary.byModel} name={s => `${s.provider} / ${s.model ?? "default"}`} /></section>
     <section className="panel"><h3>Sessions</h3>
-      <div role="group" aria-label="Sort sessions">{SORTS.map(([key, name]) =>
+      <div className="toolbar" role="group" aria-label="Sort sessions">{SORTS.map(([key, name]) =>
         <button key={key} className="ghost" aria-pressed={sort.key === key} onClick={() => choose(key)}>
           {name}{sort.key === key ? (sort.descending ? " ▼" : " ▲") : ""}</button>)}</div>
-      <table aria-label="Sessions">
-        <thead><tr><th>Date</th><th>Provider</th><th>Model</th><th>State</th><th>Turns</th><th>Tool calls</th>
-          <th>Denials</th><th>Tokens</th><th>CLI cost (USD)</th></tr></thead>
+      <div className="table-wrap"><table aria-label="Sessions">
+        <thead><tr><th>Date</th><th>Provider</th><th>Model</th><th>State</th><th className="num">Turns</th><th className="num">Tool calls</th>
+          <th className="num">Denials</th><th className="num">Tokens</th><th className="num">CLI cost (USD)</th></tr></thead>
         <tbody>{sorted.map(s => <tr key={s.id}>
           <td><time dateTime={s.created_at}>{s.created_at}</time></td><td>{s.provider}</td><td>{s.model ?? "default"}</td>
-          <td>{s.state}</td><td>{single(s.turns)}</td><td>{single(s.tool_calls)}</td><td>{single(s.denials)}</td>
-          <td>{single(sessionTokens(s))}</td><td>{single(s.telemetry?.cli_cost_usd, dollars)}</td></tr>)}</tbody>
-      </table>
+          <td><span className={badge(s.state)}>{s.state}</span></td><td className="num">{single(s.turns)}</td><td className="num">{single(s.tool_calls)}</td><td className="num">{single(s.denials)}</td>
+          <td className="num">{single(sessionTokens(s))}</td><td className="num">{single(s.telemetry?.cli_cost_usd, dollars)}</td></tr>)}</tbody>
+      </table></div>
     </section>
     <TokenUsageSection projectId={projectId} />
     <BenchmarksSection />
-  </>;
+  </div>;
 }

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { jsonCall } from "../integrations/http";
+import "../validation.css";
 
 type Proposal = {
   id: string;
@@ -38,23 +39,23 @@ function ProposalRow({ proposal, busy, decide }: {
     decide({ decision: "approve", check: { name, kind: proposal.kind, program, args, parser, timeout } });
   }
   return <li>
-    <p><strong>{proposal.label}</strong> · {proposal.kind}</p>
-    <button type="button" aria-expanded={open} disabled={busy} onClick={() => setOpen(!open)}>
+    <div className="val-bar"><strong>{proposal.label}</strong> <span className="badge badge-neutral">{proposal.kind}</span></div>
+    <div className="cluster"><button type="button" aria-expanded={open} disabled={busy} onClick={() => setOpen(!open)}>
       {open ? "Hide approval form for" : "Approve"} {proposal.label}
     </button>{" "}
     <button type="button" disabled={busy} onClick={() => {
       if (window.confirm(`Reject "${proposal.label}"?`)) decide({ decision: "reject" });
-    }}>Reject {proposal.label}</button>
-    {open && <form aria-label={`Approve ${proposal.label}`} onSubmit={approve}>
+    }}>Reject {proposal.label}</button></div>
+    {open && <form className="val-form" aria-label={`Approve ${proposal.label}`} onSubmit={approve}>
       <fieldset disabled={busy}>
         <legend>Operator-supplied command</legend>
-        <label>Check name <input name="name" required /></label>{" "}
-        <label>Absolute path to executable <input name="program" required maxLength={400} /></label>{" "}
-        <label>Arguments (one per line) <textarea name="args" /></label>{" "}
+        <label>Check name <input name="name" required /></label>
+        <label>Absolute path to executable <input name="program" required maxLength={400} /></label>
+        <label>Arguments (one per line) <textarea name="args" /></label>
         <label>Result parser <select name="parser" defaultValue="exit_code">
           <option value="exit_code">Exit code</option><option value="pytest">pytest</option>
           <option value="dotnet">.NET</option>
-        </select></label>{" "}
+        </select></label>
         <label>Timeout (seconds) <input name="timeout" type="number" min={1} max={3600} defaultValue={300} required /></label>{" "}
         <button type="submit">Record approval for {proposal.label}</button>
       </fieldset>
@@ -87,22 +88,22 @@ export function Requirements({ projectId }: { projectId: string }) {
   const approved = listing.data?.proposals.filter(p => p.state === "approved") ?? [];
   return <section className="panel" aria-label="Validation requirements">
     <h3>Validation requirements</h3>
-    {listing.isError && <p role="alert">{listing.error.message} <button onClick={() => void listing.refetch()}>Retry</button></p>}
-    {listing.isPending && <p role="status">Loading validation requirements…</p>}
-    {write.error && <p role="alert">{write.error.message}</p>}
-    {write.isPending && <p role="status">Saving validation requirements…</p>}
+    {listing.isError && <p className="error" role="alert">{listing.error.message} <button onClick={() => void listing.refetch()}>Retry</button></p>}
+    {listing.isPending && <p className="muted" role="status">Loading validation requirements…</p>}
+    {write.error && <p className="error" role="alert">{write.error.message}</p>}
+    {write.isPending && <p className="muted" role="status">Saving validation requirements…</p>}
     {listing.data && <>
-      <button type="button" disabled={write.isPending} onClick={() => {
+      <div className="toolbar"><button type="button" className="primary" disabled={write.isPending} onClick={() => {
         if (window.confirm("Discover and record validation requirement proposals for this project?")) write.mutate(null);
-      }}>Discover requirements</button>
+      }}>Discover requirements</button></div>
       <h4>Proposals</h4>
-      {proposed.length ? <ul>{proposed.map(proposal =>
+      {proposed.length ? <ul className="val-list">{proposed.map(proposal =>
         <ProposalRow key={proposal.id} proposal={proposal} busy={write.isPending}
-          decide={decision => write.mutate({ id: proposal.id, decision })} />)}</ul> : <p>No pending proposals.</p>}
+          decide={decision => write.mutate({ id: proposal.id, decision })} />)}</ul> : <p className="empty">No pending proposals.</p>}
       <h4>Approved requirements</h4>
-      {approved.length ? <ul>{approved.map(proposal =>
+      {approved.length ? <ul className="val-list">{approved.map(proposal =>
         <li key={proposal.id}>{proposal.label} · {proposal.kind}{proposal.check_name && <> · <code>{proposal.check_name}</code></>}</li>)}</ul>
-        : <p>No approved requirements.</p>}
+        : <p className="empty">No approved requirements.</p>}
     </>}
   </section>;
 }

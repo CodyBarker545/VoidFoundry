@@ -621,7 +621,7 @@ test("pastes and drops images, caps at four, shows refusal messages, and hides t
   expect((await screen.findByRole("alert")).textContent).toMatch(/does not accept images/);
   // Upload refusals show each code's message, not the server's wording.
   for (const [code, status, message] of [["unsupported_image", 422, /not a PNG, JPEG, WebP or GIF/], ["media_type_mismatch", 422, /do not match/], ["malformed", 422, /could not be read/],
-    ["too_large", 413, /shrink under 512 KiB/], ["images_unsupported", 409, /does not accept images/], ["busy", 409, /agent is busy/], ["state", 409, /not active/]] as const) {
+    ["too_large", 413, /Resize it and try again/], ["images_unsupported", 409, /does not accept images/], ["busy", 409, /agent is busy/], ["state", 409, /not active/]] as const) {
     cleanup();
     fake([], false, { uploadRefusal: { status, code } });
     render(<Workbench projectId="synthetic" onBack={() => {}} />);

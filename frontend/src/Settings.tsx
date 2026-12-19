@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { display } from "./settings/redact";
 import { AuditLog } from "./settings/AuditLog";
+import { badge } from "./validation/badge";
+import "./settings.css";
 
 /* Read-only settings. No control here changes configuration; text-only rendering. */
 
@@ -64,7 +66,7 @@ const KNOWN: [string, string][] = [
 ];
 
 function Rows({ rows }: { rows: [string, string, unknown][] }) {
-  return <dl>{rows.map(([key, label, value]) => <div key={key}><dt>{label}</dt><dd>{display(key, value)}</dd></div>)}</dl>;
+  return <dl className="kv">{rows.map(([key, label, value]) => <div key={key}><dt>{label}</dt><dd>{display(key, value)}</dd></div>)}</dl>;
 }
 
 export function SettingsPage({ projectId }: { projectId?: string }) {
@@ -87,12 +89,12 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
       if (!known.has(key) && key !== "review_policy") rows.push([key, key.replace(/_/g, " "), value]);
   }
   const review = policy.data?.review_policy;
-  return <div className="settings-page">
-    <p>Settings are read-only here. The operator changes them in the catalog files.</p>
+  return <div className="settings-page stack">
+    <p className="muted readable">Settings are read-only here. The operator changes them in the catalog files.</p>
     <section aria-label="Workspace">
       <h3>Workspace</h3>
-      {workspace.isError ? <p role="alert">Workspace information unavailable.</p>
-        : !workspace.data ? <p role="status">Loading workspace…</p>
+      {workspace.isError ? <p className="error" role="alert">Workspace information unavailable.</p>
+        : !workspace.data ? <p className="muted" role="status">Loading workspace…</p>
         : <Rows rows={[
           ["projects", "Projects", (workspace.data.projects ?? []).map(p => p.name)],
           ["agents", "Agents", (workspace.data.agents ?? []).length],
@@ -101,18 +103,18 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
     <section aria-label="Providers">
       <h3>Providers</h3>
       {providerOverview.data ? <ProvidersView data={providerOverview.data} />
-        : providers.isError ? <p role="alert">Provider information unavailable.</p>
-        : !providers.data ? <p role="status">Loading providers…</p>
-        : <><p role="status">Provider overview unavailable. Showing basic status.</p>
-          <table><thead><tr><th>Provider</th><th>Version</th><th>Sign-in</th><th>Available</th></tr></thead>
+        : providers.isError ? <p className="error" role="alert">Provider information unavailable.</p>
+        : !providers.data ? <p className="muted" role="status">Loading providers…</p>
+        : <><p className="warn" role="status">Provider overview unavailable. Showing basic status.</p>
+          <div className="table-wrap"><table><thead><tr><th>Provider</th><th>Version</th><th>Sign-in</th><th>Available</th></tr></thead>
           <tbody>{providers.data.map(p => <tr key={p.name}><th scope="row">{p.name}</th>
-            <td>{p.version ?? "not reported"}</td><td>{p.auth}</td><td>{p.available ? "yes" : "no"}</td></tr>)}</tbody></table></>}
+            <td>{p.version ?? "not reported"}</td><td>{p.auth}</td><td>{p.available ? "yes" : "no"}</td></tr>)}</tbody></table></div></>}
     </section>
     <section aria-label="Execution and validation policy">
       <h3>Execution and validation policy</h3>
-      {!projectId ? <p>Select a project to see its policy.</p>
-        : policy.isError ? <p role="alert">Policy unavailable.</p>
-        : !policy.data ? <p role="status">Loading policy…</p>
+      {!projectId ? <p className="empty">Select a project to see its policy.</p>
+        : policy.isError ? <p className="error" role="alert">Policy unavailable.</p>
+        : !policy.data ? <p className="muted" role="status">Loading policy…</p>
         : <><Rows rows={rows} />
           <h4>Effective review policy</h4>
           {review ? <Rows rows={[
@@ -124,14 +126,14 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
             ["review_timeout", "Review timeout (seconds)", review.timeout],
             ["review_rules", "Additional review rules", review.rules],
             ...(review.opt_out_reason ? [["opt_out_reason", "Operator override reason", review.opt_out_reason] as [string, string, unknown]] : []),
-          ]} /> : <p>{review === null ? "No review policy applies." : "Effective review policy unavailable."}</p>}
+          ]} /> : <p className="muted">{review === null ? "No review policy applies." : "Effective review policy unavailable."}</p>}
         </>}
     </section>
     <section aria-label="Resources">
       <h3>Resources</h3>
-      <button type="button" onClick={() => void resources.refetch()} disabled={resources.isFetching}>Refresh</button>
-      {resources.isError ? <p role="alert">Resource information unavailable.</p>
-        : !resources.data ? <p role="status">Loading resources…</p>
+      <div className="toolbar"><button type="button" onClick={() => void resources.refetch()} disabled={resources.isFetching}>Refresh</button></div>
+      {resources.isError ? <p className="error" role="alert">Resource information unavailable.</p>
+        : !resources.data ? <p className="muted" role="status">Loading resources…</p>
         : <ResourcesView data={resources.data} />}
     </section>
     <AuditLog />
@@ -141,15 +143,15 @@ export function SettingsPage({ projectId }: { projectId?: string }) {
 function ProvidersView({ data }: { data: ProvidersOverview }) {
   const { providers, budget } = data;
   return <>
-    <p>{budget.remaining === null ? "No approved model call limit" : `${budget.remaining} approved model calls left`}
+    <p className="settings-budget">{budget.remaining === null ? "No approved model call limit" : `${budget.remaining} approved model calls left`}
       {` (${budget.used} used${budget.limit === null ? "" : ` of ${budget.limit}`})`}</p>
     <div className="cards">{providers.map(provider => <section key={provider.name} aria-label={provider.name}>
       <h4>{provider.name}</h4>
-      <dl>
-        <div><dt>Status</dt><dd>{provider.available ? "Available" : "Unavailable"}</dd></div>
+      <dl className="kv">
+        <div><dt>Status</dt><dd><span className={badge(provider.available ? "ok" : "failed")}>{provider.available ? "Available" : "Unavailable"}</span></dd></div>
         <div><dt>CLI version</dt><dd>{provider.cli_version ?? "Unknown"}{" "}
           <span title={provider.verified_fixture_version ? `Fixture version ${provider.verified_fixture_version}` : undefined}
-            style={{ border: "1px solid", borderRadius: "1em", padding: "0 0.5em" }}>
+            className={provider.verified ? "badge badge-success" : "badge badge-warning"}>
             {provider.verified ? "Verified" : "Unverified"}
           </span>
         </dd></div>
@@ -169,20 +171,20 @@ function ProvidersView({ data }: { data: ProvidersOverview }) {
 function ResourcesView({ data }: { data: Resources }) {
   const orphaned = data.workspaces.items.filter(i => i.state === "orphaned");
   const orphanedBytes = orphaned.reduce((sum, i) => sum + i.bytes, 0);
-  return <>
-    <p>Disk: {size(data.disk.free_bytes)} free of {size(data.disk.total_bytes)}</p>
+  return <div className="stack">
+    <div className="settings-facts"><p>Disk: {size(data.disk.free_bytes)} free of {size(data.disk.total_bytes)}</p>
     <p>Workspaces: {size(data.workspaces.total_bytes)} in {data.workspaces.items.length} folders
       {data.workspaces.truncated ? " (partial: limits reached)" : ""}</p>
-    <p>Orphaned: {size(orphanedBytes)} in {orphaned.length} folders. Cleanup is manual for now; nothing here deletes anything.</p>
-    <table aria-label="Workspace folders"><thead><tr><th>Folder</th><th>State</th><th>Size</th><th>Files</th><th>Modified</th></tr></thead>
+    <p>Orphaned: {size(orphanedBytes)} in {orphaned.length} folders. Cleanup is manual for now; nothing here deletes anything.</p></div>
+    <div className="table-wrap"><table aria-label="Workspace folders"><thead><tr><th>Folder</th><th>State</th><th className="num">Size</th><th className="num">Files</th><th>Modified</th></tr></thead>
       <tbody>{data.workspaces.items.map(i => <tr key={i.path_label}><th scope="row">{i.path_label}</th>
-        <td>{i.state}</td><td>{size(i.bytes)}</td><td>{i.files}</td><td>{i.modified_at ?? "unknown"}</td></tr>)}</tbody></table>
+        <td><span className={badge(i.state)}>{i.state}</span></td><td className="num">{size(i.bytes)}</td><td className="num">{i.files}</td><td>{i.modified_at ?? "unknown"}</td></tr>)}</tbody></table></div>
     <h4>Tracked processes</h4>
-    {data.processes.length === 0 ? <p>No tracked processes.</p>
-      : <ul aria-label="Tracked processes">{data.processes.map((p, n) => <li key={n}>
+    {data.processes.length === 0 ? <p className="empty">No tracked processes.</p>
+      : <ul className="settings-processes" aria-label="Tracked processes">{data.processes.map((p, n) => <li key={n}>
         {p.kind}{p.session_id ? ` ${p.session_id}` : ""}{p.pid !== null ? ` (pid ${p.pid})` : ""}: {p.alive ? "running" : "stopped"}
       </li>)}</ul>}
-    <p>measured in {data.seconds} s</p>
-  </>;
+    <small>measured in {data.seconds} s</small>
+  </div>;
 }
 export default SettingsPage;

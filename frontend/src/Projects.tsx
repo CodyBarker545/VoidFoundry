@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import "./projects.css";
+import { badge } from "./validation/badge";
 import { ConfigPanel } from "./projects/ConfigPanel";
 
 type Member = { key: string; responsibilities?: string; addendum?: string; preference?: string | null };
@@ -97,7 +98,7 @@ function Intake({submit}:{submit:Submit}) {
 
 function Panel({name,part,children}:{name:string;part:{version:number;state:string};children:ReactNode}) {
   return <section>
-    <h3>{name} · v{part.version} <span>{part.state}</span></h3>
+    <h3>{name} · v{part.version} <span className={badge(part.state)}>{part.state}</span></h3>
     {children}
   </section>;
 }
@@ -117,7 +118,7 @@ export default function Projects({project,select}:{project:{id:string;name:strin
     } catch(e){setError(e instanceof Error?e.message:"Request failed");}
     finally {await query.refetch();setBusy(false);}
   };
-  if(!view) return <p>{query.isError?"Project review unavailable":"Loading project…"}</p>;
+  if(!view) return <p className={query.isError?"error":"muted"}>{query.isError?"Project review unavailable":"Loading project…"}</p>;
   const {requirements:req,roadmap:map}=view.parts;
   const {inventory,advice}=view;
   return <fieldset className="studio" disabled={busy}>
@@ -164,7 +165,7 @@ export default function Projects({project,select}:{project:{id:string;name:strin
     {map && <Panel key={"m"+map.version} name="roadmap" part={map}>
       {!!view.uncovered.length && <p className="notice">Missing roadmap links · {view.uncovered.join(", ")}</p>}
       {map.body.items.map(i=><div className="record" key={i.key}>
-        <strong>{i.kind} · {i.key} · {i.title}</strong> {view.affected.includes(i.key) && <span className="notice">Affected</span>}
+        <strong>{i.kind} · {i.key} · {i.title}</strong> {view.affected.includes(i.key) && <span className="badge badge-warning">Affected</span>}
         <p>{i.requirements.join(", ")} · Depends on {i.dependencies.join(", ") || "nothing"}</p>
         {i.acceptance.map((a,n)=><p key={n}>✓ {a}</p>)}
         {view.links.filter(l=>l.item===i.key).map(l=><small key={l.plan_version+l.task}>Linked task · {l.task} · {l.plan_version}</small>)}
