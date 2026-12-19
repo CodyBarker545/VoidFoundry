@@ -263,7 +263,7 @@ def test_winner_cannot_be_discarded_while_a_decision_holds_the_lock(pair, monkey
 
     def delete(ref, expected, verify=None):
         # Another request tries to discard the winner right now: it must wait for the decision.
-        thread = threading.Thread(target=lambda: p.manager.discard_branch(p.mock.sid, p.pid))
+        thread = threading.Thread(target=lambda: p.manager.discard_branch(p.mock.sid, p.pid), daemon=True)
         thread.start()
         thread.join(0.5)
         seen["blocked"], seen["thread"] = thread.is_alive(), thread
