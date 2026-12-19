@@ -524,3 +524,23 @@ def test_target_is_rechecked_right_before_the_first_write(app, monkeypatch):
         r = c.post("/api/projects/register", json=link(folder, init_git=True))
         assert (r.status_code, error(r)) == (422, "link")
     assert not (elsewhere / ".git").exists()
+
+
+def test_foundry_own_checkouts_are_refused_wherever_it_runs(app, monkeypatch):
+    base, catalog, build, _ = app
+    main_checkout = repo_at(base / "foundry")
+    run_git(["worktree", "add", "-q", "-b", "run-a", str(base / "wt")], main_checkout)
+    run_git(["worktree", "add", "-q", "-b", "other", str(base / "wt2")], main_checkout)
+    monkeypatch.setattr(projects, "ROOT", base / "wt")
+    unrelated = repo_at(base / "unrelated")
+    text = catalog.read_bytes()
+    with build() as c:
+        for target in (main_checkout, base / "wt2"):
+            r = c.post("/api/projects/register", json=link(target, init_git=True))
+            assert (r.status_code, error(r)) == (409, "foundry_checkout"), target
+            assert "foundry_checkout" in c.post("/api/projects/register/preview", json=link(target)).json()["problems"]
+        # the running worktree itself is still an overlap
+        assert error(c.post("/api/projects/register", json=link(base / "wt"))) == "overlap"
+        ok(c, **link(unrelated))
+    assert catalog_entry(catalog, "Linked")["root"] == str(unrelated)
+    assert (main_checkout / ".git").is_dir() and catalog.read_bytes() != text
