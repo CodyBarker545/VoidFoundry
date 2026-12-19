@@ -1,103 +1,188 @@
 # Orchestrating VoidFoundry development
 
-How one Claude Code session (the orchestrator) runs VoidFoundry development with builders working in parallel. This is development tooling for this repository, not a VoidFoundry feature. It was set by the human on 2026-12-16 and revised on 2026-12-18 (four roles, coverage plans, one home per rule). Do not redesign it or widen a sprint without the human.
+How the orchestrator runs VoidFoundry development with builders working in parallel. This is development tooling for this repository, not a VoidFoundry feature: it is not the design of the agents inside the app (`docs/agent-design/`, `backend/profiles.json`).
+- Set by the human on 2026-12-16.
+- Revised on 2026-12-18 (coverage plans, one home per rule).
+- Revised on 2026-12-19: one orchestrator and four roles, the brief, parallel builders, dispatch.
 
-Sources of truth: docs/MILESTONE.md and the milestone files for what to build, docs/IMPLEMENTATION.md for what was built, [docs/TICKETS.md](TICKETS.md) for the ticket board, and the runner's run records for job status. Chat summaries are not a source of truth.
+Don't redesign it or widen a sprint without the human.
 
-This file holds delegation, tickets and gates only. Test-design rules live in [docs/TESTING.md](TESTING.md) ("Writing tests"); role responsibilities live in the agent files in `.claude/agents/`. Project rules that Claude and Codex share live in [AGENTS.md](../AGENTS.md).
+**Sources of truth:**
+- docs/MILESTONE.md and the milestone files: what to build;
+- docs/IMPLEMENTATION.md: what was built;
+- [docs/TICKETS.md](TICKETS.md): the ticket board;
+- the runner's run records: job status.
+
+Chat summaries are not a source of truth.
+
+**This file holds** delegation, tickets, briefs, dispatch and gates. Test-design rules live in [docs/TESTING.md](TESTING.md) ("Writing tests"). Role responsibilities live in the agent files in `.claude/agents/`. Project rules that Claude and Codex share live in [AGENTS.md](../AGENTS.md).
 
 ## Roles
 
-| Role | Who | Owns | Agent file |
+Either Claude Code or Codex can be the orchestrator. Both read AGENTS.md, which leads here, so the same rules apply whichever leads. The orchestrator is the main session; the roles below run as its builders and reviewers. Each role file is followed by Claude and Codex alike: a Codex brief tells it which file to act on.
+
+| Role | Owns | Role file | Default provider and model |
 |---|---|---|---|
-| Orchestrator | The main Claude Code session | The plan, ticket scope, coverage plans, dependencies, the final gate and reports. Asks the human before any merge or push. Writes no feature code. | this file |
-| Builder | Claude `implementer` agent or Codex (`codex exec -m gpt-6.2-sol -s workspace-write -c model_reasoning_effort=medium`) | One ticket in its own worktree: reads the named tests first, implements, runs the focused check, reports coverage. | `.claude/agents/implementer.md` (Codex briefs point to it) |
-| Test engineer | `implementer` agent briefed as test engineer | Shared fixtures, the test runner and test-suite refactors. | `.claude/agents/test-engineer.md` |
-| Reviewer | `reviewer` agent, read-only | Risky changes, and whether the tests prove the right behaviour without redundant setup. | `.claude/agents/reviewer.md` |
+| Orchestrator | Turns milestone rows into tickets. Writes briefs. Chooses and dispatches roles. Verifies each result and runs the combined gate. Reports, and asks the human before any merge or push. Writes no feature code. | this file | the main session |
+| Backend builder | API routes, persistence and migrations, adapters and runtime, and the backend tests for its ticket. | `.claude/agents/backend-builder.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` (effort medium) |
+| Frontend builder | The workbench and other UI, and their frontend tests, built against the brief's API contract. | `.claude/agents/frontend-builder.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` (effort medium) |
+| Test engineer | Shared fixtures, the test runner, test-suite refactors, reliability investigations. | `.claude/agents/test-engineer.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`) |
+| Reviewer | Inspects one exact revision and its evidence. Reports findings; the builder owns the fixes. | `.claude/agents/reviewer.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` where a review must be cross-provider (Reviews) |
 
-**When to call the extra roles.**
-- Call the test engineer only when a ticket needs a shared-setup change (conftest, a fixture several files use, `pytest.ini`, `scripts/check.ps1`), or when the test suite is itself the task.
-- Call the reviewer only for risky changes (Reviews, below).
-- Don't launch either for every small ticket.
+The `explorer` agent (`.claude/agents/explorer.md`, Claude Haiku) is a helper, not a role. It does cheap read-only searches while the orchestrator writes a brief.
 
-No nested agents: builders do not start agents. No automatic reviewer and no automatic retries. The `explorer` agent may be used for cheap read-only searches while writing a coverage plan.
+**When to call the test engineer:** only when a ticket changes shared test setup (conftest, a fixture several files use, `pytest.ini`, `scripts/check.ps1`), when the test suite itself is the task, or for a dedicated reliability investigation. Never to write the tests for a builder's ticket: builders test their own work.
 
-## Worktrees
+**When to call the reviewer:** for the risky tickets listed under Reviews, and for test-suite refactors. Not for every ticket.
 
-Each ticket gets its own worktree and branch from `main` under `D:\SoftwareEng\` (for example `VoidFoundry-suite3`, branch `t-suite3`). Two active tickets never share a file. Each builder has one active ticket at a time. The orchestrator's tooling and board worktree is `D:\SoftwareEng\VoidFoundry-tools` (`c-tools`). The older lane worktrees `VoidFoundry-local` (`c-local`) and `VoidFoundry-ui` (`c5-ui`) hold unmerged earlier work and stay untouched. When a ticket lands, its clean, merged worktree and branch are removed (`git worktree remove`, then `git branch -d`).
+No nested agents: builders and reviewers don't start agents. No automatic reviewer and no automatic retries.
 
 ## Tickets
 
-Every unit of work is a ticket on [docs/TICKETS.md](TICKETS.md) with:
+Every unit of work is a ticket on [docs/TICKETS.md](TICKETS.md). It has:
+- **ID and milestone row**: one unfinished item per ticket.
+- **Owner**: one role and one provider.
+- **Outcome**: what is true when it is done, in one sentence the human can check.
+- **Allowed files**: the only files the owner may change. Two active tickets never share a file.
+- **Dependencies**: the tickets, API contracts or decisions that must exist first.
+- **Proof of completion**: the exact check(s), with expected result, that the orchestrator reruns. Add the review, if the ticket gets one.
+- **Status**: `ready`, `active`, `verify`, `done`, `blocked` or `failed`, with the run id and the revision.
 
-- **ID and milestone row** it advances (one unfinished item per ticket).
-- **Owner**: Claude or Codex.
-- **Allowed files**: the only files the builder may change. Two active tickets never share a file.
-- **Dependencies**: tickets or interfaces that must exist first.
-- **Coverage plan** (below): written before dispatch.
-- **Check**: the exact command(s) and expected result that prove the ticket works (focused tests, a route call, a build).
-- **Roles**: builder only, or with the test engineer or the reviewer, and why.
-- **Status**: `ready`, `active`, `verify`, `done`, `blocked` or `failed`, with the run ID and candidate commit.
+A ticket is `ready` only when its dependencies are met, and its decisions and API contract are written down.
 
-### Coverage plan
+## The brief
 
-Before dispatching a coding ticket, the orchestrator writes a short coverage plan. If it can't name the coverage, it inspects the code and tests (or asks the `explorer`) before assigning the ticket.
+**No ticket goes to a builder or test engineer without a brief.** If the orchestrator can't fill a section, it inspects the code and tests (or asks the `explorer`) first. A long brief goes in the "Coverage plans" section of docs/TICKETS.md or in `D:\SoftwareEng\VoidFoundryWorkspaces\ticket-<ID>.md`; the ticket row points to it.
 
-- **Behaviour changing:** each behaviour the ticket changes, in one line.
-- **Covered today by:** the existing test files and tests, by name, and the fixtures they use.
-- **Still needs proof:** what no existing test proves.
-- **Decision per behaviour:** one of these:
-  - update an existing case (name it);
-  - add a cheap case (name the fixture);
-  - keep or add a real integration check (say which interaction can break);
-  - already covered, so no new test.
-- **Focused command:** the exact command the builder runs once at the end, and that the orchestrator reruns.
+1. **Intended behaviour:** each behaviour the ticket adds or changes, in one line each, with the human's decisions quoted where they bind.
+2. **Files and boundaries:** the allowed files, and what is out of scope.
+3. **API contract** (when a backend and a frontend ticket run in parallel, or a ticket builds on an interface): the route, method, request body, response, error codes and events, written in the brief. Both builders build exactly this. A change to it goes back to the orchestrator and both briefs.
+4. **Existing tests and fixtures:** by file and test name. Say what each already proves.
+5. **Still needs proof:** what no existing test proves.
+6. **Decision per behaviour:** one of these:
+   - extend an existing case (name it);
+   - add a cheap case (name the fixture);
+   - keep or add a real integration check (say which interaction can break);
+   - already covered, so no new test.
 
-Long plans go in the "Coverage plans" section of docs/TICKETS.md, and the brief quotes the plan. A builder that finds the plan wrong reports it rather than writing around it.
+   Real Git, model or validation workflows are used only where that interaction is what the test proves (TESTING.md, "Writing tests").
+7. **Focused check:** the exact command(s) the builder runs once at the end, and the orchestrator reruns.
+8. **Worktree and branch, setup, and the binding rules.**
 
-Rules:
+A builder that finds the brief wrong reports it rather than working around it.
 
-- Start independent tickets together, one per builder.
-- **Settle shared interfaces first.** When two tickets will depend on an API, a contract ticket defines the request and response shapes (in the ticket or a contract file the backend owns) before either ticket builds on it. A builder never builds against an interface that is not written down.
-- When a ticket finishes, the orchestrator verifies its diff (only allowed files touched) and reruns its check itself on the exact tree, marks it `done`, and the same builder pulls its next `ready` ticket.
-- Fix work for a ticket goes back to the builder who wrote it, resumed with only the findings.
-- **Land one ticket at a time on shared files.** A ticket that changes shared backend code (execution, sessions, validation, review, local worker, database) is verified on its own fixed commit before the next ticket touching those files starts. Never batch several features into one unverified change.
-- **Handoff when a builder cannot run the check** (Codex cannot run pytest in its sandbox on this machine): the builder stops at an exact tree, the orchestrator commits it on the ticket branch as-is and runs the ticket's focused command through the runner on that commit. Until the runner reports back, the ticket is `implemented, unverified`, never `done`. The builder may take an unrelated ticket with separate files, but nothing more is stacked on the same shared files while validation is pending.
-- **A red gate stays red.** A later green rerun does not erase a failed check. A failure that is not reproduced or explained is recorded as `UNRESOLVED`. Each intermittent failure gets its own ticket; two failures are never merged into one because they look alike.
-- **Diagnose before fixing.** For an intermittent failure, follow the missing value to the last place it existed. If the logs cannot tell, add one narrow diagnostic at that boundary. Retries and sleeps are not fixes.
+## The builder's report
+
+Every builder and test engineer ends with:
+- **the exact revision** (full commit sha) on its ticket branch, and the changed files;
+- **what changed,** per behaviour;
+- **coverage:** the existing tests reused or extended, by name; what was added, and why no existing test covered it; any slow test, with the interaction it proves;
+- **checks run:** each command with its last line and its pass and fail counts, and every red run, even if a later run passed;
+- **what remains unverified,** and every deviation from the brief.
+
+Don't claim a check you didn't run.
+
+## Parallel work and dispatch
+
+**Two builders by default.** Add more (of either kind) when each one has:
+- an independent outcome;
+- separate ownership: its own files and worktree;
+- a settled contract: no open design, decision or API contract it waits on;
+- someone assigned to verify the combined result.
+
+Two is the starting point, not a ceiling. A free slot alone is no reason to add a builder.
+
+**A backend and a frontend builder can run in parallel on one feature** once the API contract is in both briefs. The frontend builds against the contract with a faked server; the backend builds exactly the contract.
+
+**Before dispatch, the orchestrator shows the human:**
+- **each assignment:** ticket, role, worktree and branch, and the **exact provider and model**:
+  - for Claude, the model id, for example `claude-sonnet-5-5`;
+  - for Codex, the model and effort, for example `gpt-6.2-sol`, effort medium, via `codex exec -m gpt-6.2-sol -s workspace-write -c model_reasoning_effort=medium`;
+  - where both providers are possible (backend and frontend builders), say which one was chosen;
+- **its dependencies;**
+- **who verifies the combined result.** Usually the orchestrator: it combines the branches, reruns each focused check, then runs the combined gate.
+
+**Don't silently substitute a provider or model.** If the chosen one isn't available (a limit, a budget, an outage), stop that dispatch and say so.
+
+Fix work goes back to the builder who wrote the ticket, resumed with only the findings.
+
+**Land one ticket at a time on shared files.** A ticket that changes shared backend code (execution, sessions, validation, review, local worker, database) is verified on its own fixed commit before the next ticket touching those files starts. Never batch several features into one unverified change.
+
+**Handoff when a builder can't run the check** (Codex can't run pytest in its sandbox on this machine): the builder stops at an exact tree, and the orchestrator commits it on the ticket branch as-is and runs the focused check through the runner. Until then, the ticket is `implemented, unverified`, never `done`.
+
+**A red gate stays red.** A later green rerun doesn't erase a failed check. A failure that isn't reproduced or explained is recorded as `UNRESOLVED`. Each intermittent failure gets its own ticket.
+
+**Diagnose before fixing.** For an intermittent failure, follow the missing value to the last place it existed. If the logs can't tell, add one narrow diagnostic at that boundary. Retries and sleeps are not fixes.
+
+## Worktrees
+
+**Each ticket gets its own worktree and branch** from `main` (or from the ticket it depends on) under `D:\SoftwareEng\`, for example `VoidFoundry-wb1` on branch `t-wb1`.
+- The orchestrator's tooling and board worktree is `D:\SoftwareEng\VoidFoundry-tools` (`c-tools`).
+- The older lane worktrees `VoidFoundry-local` (`c-local`) and `VoidFoundry-ui` (`c5-ui`) hold unmerged earlier work and stay untouched.
+- When a ticket lands, its clean, merged worktree and branch are removed (`git worktree remove`, then `git branch -d`).
 
 ## Running jobs
 
 Every builder job and test run goes through the runner and is tracked there, not in chat and not by polling.
 
-- Each job has a **run ID, status, log path, deadline and exit code**, recorded in `D:\SoftwareEng\VoidFoundryWorkspaces\runs\<run-id>.json` by the runner, `scripts/run-job.ps1 -RunId <id> -Ticket <id> -Minutes <n> -Command <exe> [-Arguments <string>] [-StdinFile <path>] [-WorkingDirectory <path>] [-RunsDir <path>]`. Status is `running`, `passed`, `failed`, `timeout` or `launch_failed`; the record never contains environment values. The runner resolves `.cmd` and `.ps1` shims (such as `npm` and `codex`), kills the whole process tree at the deadline, refuses a RunId that already has a record (exit 125), and exits with the job's exit code (124 on timeout, 126 if the job could not be launched).
-- A job runs with a deadline. Wait for the job's own exit (a background process with a timeout), never an unbounded loop on a `.done` file. A `.done` file, a commit or an agent's summary is not proof of success or failure; the exit code and the rerun check are.
-- **On failure, timeout or budget limit:** stop that ticket, mark it `failed` or `blocked` with the reason, and report it. Do not relaunch. Unrelated tickets continue.
-- Codex specifics: the brief starts with a worktree-authorization block and tells Codex to act as the builder in `.claude/agents/implementer.md` (Codex reads AGENTS.md itself); the run is visible in a Terminal tab; read only the `-o` report, never the raw log; never pass `--dangerously-bypass-approvals-and-sandbox`. Codex cannot run pytest or `git commit` in its sandbox on this machine, so the orchestrator runs its backend checks and commits.
+**The runner** is `scripts/run-job.ps1 -RunId <id> -Ticket <id> -Minutes <n> -Command <exe> [-Arguments <string>] [-StdinFile <path>] [-WorkingDirectory <path>] [-RunsDir <path>]`.
+- It records each job's run id, status, log path, deadline and exit code in `D:\SoftwareEng\VoidFoundryWorkspaces\runs\<run-id>.json`. It never records environment values.
+- Status is `running`, `passed`, `failed`, `timeout` or `launch_failed`.
+- It resolves `.cmd` and `.ps1` shims, kills the whole process tree at the deadline, refuses a RunId that already has a record (exit 125), and exits with the job's exit code (124 on timeout, 126 if the job could not be launched).
+
+**Waiting:** wait for the job's own exit, never an unbounded loop. A `.done` file, a commit or an agent's summary is not proof; the exit code and the rerun check are.
+
+**On failure, timeout or budget limit:** stop that ticket, mark it `failed` or `blocked` with the reason, and report it. Don't relaunch.
+
+**Codex specifics:**
+- The brief starts with a worktree-authorization block and names the role file to act on.
+- The run is visible in a Terminal tab. Read only the `-o` report.
+- Never pass `--dangerously-bypass-approvals-and-sandbox`.
+- Codex can't run pytest or `git commit` in its sandbox on this machine, so the orchestrator runs its backend checks and commits.
 
 ## Reviews
 
-An independent reviewer is used only for risky tickets: session execution, permissions and approvals, merge and rollback, scheduling, migrations, and anything that moves branch refs or touches secrets. It is also used for test-suite refactors that remove or merge tests, to confirm every behaviour is still proved. The ticket's Roles field says whether it gets a review. Findings go back to the ticket's builder. Everything else is proven by its check.
+**An independent review is required for risky tickets:**
+- approvals and permissions;
+- migrations;
+- Git operations: merge, revert, rollback, anything that moves refs or deletes or overwrites files in a worktree;
+- session execution and scheduling;
+- anything that touches secrets;
+- test-suite refactors that remove or merge tests.
+
+The ticket's Proof field says whether it gets one.
+
+**A different provider where required.** For approvals, migrations and Git operations, the reviewer runs on a different provider than the builder.
+- **If that provider isn't available,** the orchestrator says so, and asks the human whether to wait or to grant a same-provider exception for that ticket. It never substitutes silently.
+- **A same-provider exception is explicit and recorded.** It goes in the ticket row and the merge report with the human's words and the date. It never counts as satisfying the cross-provider check: that check stays recorded as `not done` until a different-provider review of the final revision is recorded.
+- **Merging with that check `not done`** needs the human's yes for that merge, given with the gap stated.
+
+**What is reviewed:** the ticket's final revision, the one that will be merged.
+- When the builder fixes findings, the fixed revision is reviewed again as a whole diff against its base, not just the fix commit.
+- A review of an earlier revision doesn't count for a later one.
+
+The reviewer inspects that revision and the builder's evidence, and reports findings. The ticket's builder owns the fixes. A must-fix finding blocks the gate until it is fixed and the final revision is re-reviewed.
 
 ## Verification and merging
 
-1. Builders iterate on the test file next to what they changed, and run the ticket's focused command once at the end. No full suite in a ticket.
-2. The orchestrator reruns the ticket's check on the exact tree before committing it.
-2a. A ticket's focused command is usually the fast tier, `python -m pytest -m "not slow" backend/tests -q -n 4`, plus the slow test files the ticket touched, run in full (tiers are defined in [TESTING.md](TESTING.md)).
-3. When a set of tickets forms a candidate, merge the ticket branches into one combined candidate and run the **full suite once** (one gate per candidate, never one per builder) with the test runner (backend suite, Alembic single head, frontend tests and build). The one command is `scripts/check.ps1 -Path <worktree>`, started through `scripts/run-job.ps1`; it prints the tree fingerprint and writes one summary file next to the run records (see [Verification](TESTING.md)). A green run must be for the exact commit to be merged; any later change invalidates it.
-4. Report: candidate commit, diff summary, exact checks and outcomes, the coverage each builder reused and added, anything unverified.
-5. **Merge into `main` and push only with the human's explicit yes**, each time. Then fast-forward `c-tools` to `main`.
+1. Builders iterate on focused checks next to what they changed, and run the brief's focused check once at the end. No full suite in a ticket.
+2. The orchestrator checks the diff (only allowed files touched) and reruns the focused check on the exact revision.
+3. A ticket's focused check is usually its nearby test files, plus the fast tier `python -m pytest -m "not slow" backend/tests -q -n 4` when shared code changed (tiers are in [TESTING.md](TESTING.md)).
+4. **One combined gate per candidate.**
+   - When tickets form a candidate, merge their branches into one combined candidate.
+   - Run the full gate once with `scripts/check.ps1 -Path <worktree>`: backend suite, Alembic single head, frontend tests and build. It prints the tree fingerprint and writes one summary file next to the run records.
+   - A green gate counts only for the exact commit to be merged. Any later change invalidates it.
+5. **Report:** the candidate commit, the diff summary, the exact checks and outcomes, the coverage each builder reused and added, and anything unverified.
+6. **Merge into `main` and push only with the human's explicit yes,** each time. Then fast-forward `c-tools` to `main`.
 
 ## Checkpoint reports
 
-When asked to reconcile, use only commits, diffs, run records, logs and test result files. Do not launch agents, edit files or rerun tests. Report each active ticket as `running`, `passed`, `failed` or `unknown`, with the candidate commit, what actually passed and the next action.
+When asked to reconcile, use only commits, diffs, run records, logs and test result files. Don't launch agents, edit files or rerun tests. Report each active ticket as `running`, `passed`, `failed` or `unknown`, with its revision, what actually passed, and the next action.
 
 ## Standing rules
 
 - No real model calls in VoidFoundry tests (`VF_MODEL_CALL_BUDGET=0`); synthetic repositories only.
 - Never touch Pawns of Divinity or ChampionsInsight.
-- No commits on `main`, no merges, no pushes without the human's yes. Builders commit on their own ticket branch.
-- Pinned models; no silent fallback. If a pinned model or a builder's budget is unavailable, stop that builder and report.
+- No commits on `main`, no merges and no pushes without the human's yes. Builders commit on their own ticket branch.
 - Test environment: as docs/TESTING.md says ("Test workspace root"), with `-n 4`.
-
-A new worktree has no `frontend/node_modules`. Before frontend checks or the gate, run `npm.cmd ci --no-audit --no-fund` in its `frontend` folder with `npm_config_cache` set to `D:\SoftwareEng\VoidFoundryWorkspaces\npm-cache` (C: is nearly full).
+- A new worktree has no `frontend/node_modules`. Before frontend checks or the gate, run `npm.cmd ci --no-audit --no-fund` in its `frontend` folder, with `npm_config_cache` set to `D:\SoftwareEng\VoidFoundryWorkspaces\npm-cache` (C: is nearly full).

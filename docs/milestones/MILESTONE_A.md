@@ -69,7 +69,7 @@ Complete for its scope. Re-verified 2026-12-15: provider, process and database t
 ## Remaining work
 - Codex real streaming verification: record allowlisted frame types and parse-failure reasons, add fixtures, then one approved call (carried to F provider management, or earlier if Codex is needed as a chat provider).
 - Decide when the three legacy diagnostic roles in `agents.json` are retired in favour of the registry (B.5).
-- `README.md` ends with a stray UTF-16 line (`#   V o i d F o u n d r y`) that adds NUL bytes; remove it in a docs tidy-up.
+- Done (2026-12-19 check): the stray UTF-16 line in `README.md` was removed in `3a9b7e9` (T-BE-31); the file is valid UTF-8 with 0 NUL bytes (3,297 bytes, checked by script).
 
 ## Known blockers
 None.

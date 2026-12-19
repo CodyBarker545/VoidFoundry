@@ -33,7 +33,7 @@ GET /api/projects/{pid}/tasks/{execution_id}/candidate-comparison?other_executio
 
 GET /api/projects/{pid}/sessions adds integer tool_calls and denials to each session. GET /api/projects/{pid}/tasks adds policy.validation_profile (profile name, default "default", or null), policy.correction_rounds (integer or null), and policy.review_policy (null without validation, otherwise {mode:"on"|"off", require_cross_provider:[str], cross_provider_lines:int, opt_out_reason:str|null, timeout:int, rules:{[id]:str}, review_all:bool}). These are effective after defaults. No request or error-code changes.
 
-## 8. Per-change review trigger (Milestone D) - Agreed 2026-12-17, not implemented
+## 8. Per-change review trigger (Milestone D) - Implemented (T-BE-9, a844401 on main)
 
 Decision 2026-12-17 (human): each manual review request has its own review id, is linked to the exact revision and the validation attempt it reviews, and never takes or changes a correction-loop attempt number. The POST returns 202 with the review id; the UI polls that specific review until it reaches passed, findings or failed. This replaces the earlier "attempt = highest + 1" and `review_pending` text below wherever they conflict.
 
@@ -50,7 +50,7 @@ Agreed responses (2026-12-17, these supersede the shapes above):
 
 Decision 2026-12-17 (human, after review): a completed manual review counts for the merge gate (`cross_provider_review_required`). Among the completed reviews of this exact revision of the session, automatic (ReviewRun) and manual (state passed, findings or failed; "running" never counts), the most recent one decides. It satisfies the gate only if it did not fail, ran on a provider other than the implementer's (same_provider false) and has no blocking finding. If the worker thread cannot start, the review record ends "failed" with reason "the review could not be started" and the POST returns 409 {code:"review_start_failed"}, so a later request is not blocked by review_active.
 
-## 9. Re-run selection preview (Milestone D) - Agreed 2026-12-17, not implemented
+## 9. Re-run selection preview (Milestone D) - Implemented (T-BE-8, 7a78765 on main)
 
 Decision 2026-12-17 (human): selection_hash stays optional on POST reexecute for compatibility. The UI always sends the hash of the preview the operator saw; on 409 selection_stale it re-fetches the preview, shows the new selection and waits for the operator to confirm again (it never re-submits on its own).
 
@@ -61,7 +61,7 @@ selection_hash = sha256 of canonical JSON of {source_run_id, plan_version, base_
 POST .../reexecute accepts an optional body {"selection_hash": str}. When present and different from the hash recomputed under the dispatch lock, it returns 409 {code:"selection_stale", detail} and creates nothing. Absent body keeps today's behavior (section 4). The 201 response is unchanged.
 409 codes of the preview: run_state, run_active, nothing_to_retry, stale_run (may include problems:[str]), the same as section 4. Standard 403 and 404. No new route collides: only reexecute exists under runs/{run_id} for this purpose.
 
-## 10. Accept-regression note (Milestone D) - Agreed 2026-12-17, not implemented
+## 10. Accept-regression note (Milestone D) - Implemented (T-BE-7, e0075ae on main)
 
 Decision 2026-12-17 (human): the note is required and must be nonblank after stripping. Callers checked on main c59214b before agreeing: the only client is frontend/src/validation/ValidationPanel.tsx:41 (plus backend/tests/test_baselines.py:80 and frontend/tests/sprint-validation.test.tsx:108-120, which change with it); no script or other caller exists. The breaking change below therefore ships together with the UI change.
 
@@ -71,7 +71,7 @@ POST /api/projects/{pid}/validation-runs/{id}/accept-regressions now requires {"
 Storage: inside the existing ValidationRun.regression JSON (database.py:287), so no Alembic revision. Returned everywhere Regression already appears (task validation attempts and the accept response). No request change for integration validation runs, which are not acceptable.
 Breaking for clients: a body-less call now returns 422. The frontend must send the note; the backend may not keep a body-less fallback.
 
-## 11. Best of two: pick and discard (Milestone D) - Agreed 2026-12-17, not implemented
+## 11. Best of two: pick and discard (Milestone D) - Implemented (T-BE-4, 8f52ef3 on main; agreed 2026-12-17)
 
 Decision 2026-12-17 (human), superseding the request and failure rules below where they conflict:
 - The body also requires "expected_winner_revision": str (40 hex, the winner's Candidate.revision the operator saw).

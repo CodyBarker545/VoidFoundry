@@ -1,7 +1,10 @@
 # Void Foundry
-Nullspace Studios · Windows · Phase 1
+Nullspace Studios · Windows · local-first AI development studio
 
 Open D:\SoftwareEng\VoidFoundry as its own Git workspace. Use D:\SoftwareEng\VoidFoundryWorkspaces for disposable runs and evidence. See [project registration and isolation](docs/MULTI_PROJECT.md).
+
+## What is built
+Per-project Main Chat with an orchestrator that proposes structured plans; approval of plans and tasks; execution of approved tasks by Claude Code or Codex in trusted local mode, each in its own Git worktree and branch; an interactive agent workbench (sessions, live tool timeline, approvals, diffs, `/review`); platform validation, independent review, bounded correction, change approval bound to the patch hash, conflict-safe merge and rollback; read-only settings, analytics, resources and audit pages. Almost all of this is mock-verified; real provider evidence is limited to a few supervised runs on disposable repositories. Agents never push or merge, and real projects stay execution-disabled until the operator completes the activation checklist. Status per milestone is in [docs/MILESTONE.md](docs/MILESTONE.md); evidence is in [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md).
 
 ## Setup
 Use Windows x64, Python 3.13, Node 20.17 or newer, npm and Git. Run from this folder in PowerShell. Skip installation if using the verified local installation.
@@ -40,6 +43,4 @@ Open http://127.0.0.1:5173 and use Refresh after signing in. Expand an agent to 
 npm run dev --prefix frontend
 ~~~
 
-The dashboard is observational. No chat execution, project mutation, autonomous agents, playtesting or game streaming. See [testing](docs/TESTING.md), [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md), [game inventory](docs/PAWNS.md), [decisions](docs/DECISIONS.md) and [roadmap](docs/MILESTONE.md).
-# VoidFoundry
-
+The UI never writes to a managed project's tree: agent work happens on `vf/<session>` branches in worktrees under VoidFoundryWorkspaces, and only the operator's merge click changes a target branch (and only for projects the operator has activated). There is no autonomous scheduling, playtesting or game streaming. Status and open work: [roadmap and milestone status](docs/MILESTONE.md). See [testing](docs/TESTING.md), [architecture](docs/ARCHITECTURE.md), [security](docs/SECURITY.md), [game inventory](docs/PAWNS.md), [decisions](docs/DECISIONS.md) and [roadmap](docs/MILESTONE.md).
