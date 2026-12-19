@@ -6,6 +6,8 @@ Last reconciled: 2026-12-19 (documentation only; no functionality changed; T-DOC
 
 ## Vision
 
+**Revised 2026-12-19 (the human's decision): see [DIRECTION.md](DIRECTION.md).** Void Foundry is now a viewer and control surface around real Claude Code and Codex sessions: one screen with the project's sessions, the session chat mirrored exactly, and a per-session whiteboard of everything the session produced or changed. The orchestrator, specialist team and roadmap features described below are being archived (not deleted). The original vision is kept for history:
+
 Void Foundry is a local-first AI development studio for Nullspace Studios, for games and general software. The user is the studio director: they provide vision, design documents, requirements, priorities and approvals. Void Foundry analyzes a project, assembles a project-specific specialist team, generates a project roadmap, decomposes it into tasks, runs authorized tasks through the right specialists, validates and reviews the result, and presents changes for approval. It supports existing repositories and new projects that start from a design document or a written concept. It is not built around any single project or around games.
 
 ## Two kinds of roadmap

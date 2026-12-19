@@ -8,6 +8,8 @@ Use typed contracts, small reviewable modules and migration revisions. Keep CLI 
 
 Write and run tests as docs/TESTING.md says. Use synthetic fixtures and disposable repositories. Never invoke a model, upload files, add API billing, publish, commit or merge without explicit authorization. Never print credentials, raw CLI streams or environments. Document decisions, behavior changes and verification gaps.
 
+**Product direction (2026-12-19):** Void Foundry is a viewer and control surface around real Claude Code and Codex sessions: one screen with projects and sessions, the session chat mirrored exactly, and a whiteboard of what the session produced. Read docs/DIRECTION.md before any product work. Old features and their tests are archived, never deleted (docs/DIRECTION.md, "Archiving").
+
 For milestone work read docs/MILESTONE.md, then only the relevant docs/milestones/MILESTONE_*.md and the documents it lists as prerequisites. Record verification in docs/IMPLEMENTATION.md.
 
 ## Where rules live
@@ -22,4 +24,5 @@ Each rule has one home. To change a rule, change it there; don't restate it in a
 | What VoidFoundry's own agents may do | docs/AGENT_STANDARDS.md |
 | Orchestration (either Claude Code or Codex can lead): tickets, briefs, parallel builders, dispatch, reviews, gates, merging | docs/ORCHESTRATOR.md |
 | Role responsibilities (Claude and Codex follow the same files) | `.claude/agents/`: `backend-builder.md`, `frontend-builder.md`, `test-engineer.md`, `reviewer.md`; `explorer.md` is a search helper |
+| Product direction (what Foundry is for), archiving | docs/DIRECTION.md |
 | What to build, what was built, the ticket board | docs/MILESTONE.md, docs/IMPLEMENTATION.md, docs/TICKETS.md |

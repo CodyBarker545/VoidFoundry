@@ -1,6 +1,6 @@
 # Product direction: session mirror and board
 
-**Status: proposed 2026-12-19, awaiting the human's approval.** Nothing in this file is approved work yet. When it is approved, MILESTONE.md (Vision), AGENTS.md and the affected milestone specs are updated to match, and the tickets below go on the board as approved.
+**Status: direction approved by the human on 2026-12-19** (answers to the open questions, recorded under "Decisions" below). MILESTONE.md (Vision) and AGENTS.md now point here. Each ticket below still needs its own brief, the dispatch shown to the human, and the human's yes before it starts.
 
 ## What the human asked for (2026-12-19)
 
@@ -68,9 +68,9 @@ The backend that already does the hard and safety-critical work:
 - Approvals, protected paths, path containment, reserved locations, execution switches, audit log, validation and review before anything merges.
 - The safety rules in SECURITY.md and the open security work (T-SEC-PUSH).
 
-## What is hidden, then retired
+## What is archived (never deleted)
 
-Hidden from the menu first (no code deleted until the new screen works and the human agrees):
+The human's rule (2026-12-19): "do not delete but archive the old code and things we no longer will need, same with the tests." Archived features are first hidden from the menu, then, once the new screen works, archived as described under "Archiving":
 
 - Main Chat's orchestrator conversation, plan generation with specialist assignments, plan approval and plan runs.
 - Project team / specialist profiles, roadmaps and requirement sets as primary screens.
@@ -78,11 +78,28 @@ Hidden from the menu first (no code deleted until the new screen works and the h
 
 Validation, review, approvals, analytics, settings and the audit log stay reachable (they may move into the session view later).
 
+## Archiving
+
+- **Frontend:** retired pages and components move to `frontend/src/archive/<feature>/`, excluded from the build and the menu. Their tests move to `frontend/tests/archive/` and are excluded from the Vitest run.
+- **Backend:** retired routes are unregistered; their modules move to `backend/app/archive/<feature>/` only when nothing live imports them. Their tests move to `backend/tests/archive/` and are excluded from the pytest run (`--ignore`/`norecursedirs`), so the gate gets faster without losing them.
+- **Database:** tables and Alembic migrations are never removed or rewritten; old data stays readable.
+- **Docs:** retired milestone specs and docs move to `docs/archive/` with a note saying what replaced them.
+- Every archive folder has a README listing what is there, why, the date, and what replaced it. Restoring a feature is a normal ticket.
+- Archiving is a ticket of its own (T-DIR-9) after the new screen works, so nothing is moved while it is still the only way to do something.
+
+## Tests for this work
+
+The human's rule (2026-12-19): unit tests and integration tests load everything they need once, run all their tests, then close everything, so the suite runs faster. In practice (docs/TESTING.md, "Load once, run all, close"):
+
+- Unit tests by default (docs/TESTING.md "Unit or integration?"): event-to-board-item mapping, item history, chat rendering of each event kind, path checks for file serving.
+- Each integration test file builds its expensive setup once (a module- or session-scoped fixture: one Git repository, one app, one database, one fake session), runs all its cases against it, and tears it all down at the end.
+- A test that must change shared state uses its own copy or restores it, instead of rebuilding the whole setup.
+
 ## Building blocks (open source)
 
 | Need | Choice | Licence | How it comes in |
 |---|---|---|---|
-| Board | **tldraw** (custom shapes are React components; drop-zone and agent starter kit examples) | source-available; production licence key enforced only on HTTPS non-localhost; free hobby licence with watermark, or paid | npm package. Foundry runs on 127.0.0.1. **Confirm the licence terms for a personal local tool before adopting.** Fallback: React Flow (MIT). |
+| Board | **Excalidraw** (the most widely used free and open-source whiteboard; `renderEmbeddable` lets our own React viewers render inside board items, as the Obsidian Excalidraw plugin does) | MIT | npm package. Fallback if embedding rich viewers proves awkward: React Flow (MIT). tldraw was rejected: source-available, not open source, licence key in production. |
 | 3D viewer | Google `<model-viewer>` | Apache-2.0 | npm package |
 | Diffs | `@git-diff-view/react` with Shiki | MIT | npm package |
 | Code files | Monaco (read-only) | MIT | npm package |
@@ -91,27 +108,29 @@ Validation, review, approvals, analytics, settings and the audit log stay reacha
 
 Not forking Threadlines or T3 Code: Foundry's backend already provides sessions, worktrees, approvals and storage; forking would mean rebuilding those in another app.
 
-## Tickets (proposed, not approved)
+## Tickets (direction approved; each ticket needs its own brief and the human's yes to start)
 
 Order and dependencies. Two builders can run in parallel from step 2.
 
 | ID | Ticket | Depends on | Review |
 |---|---|---|---|
-| T-DIR-0 | **Board prototype** (throwaway branch): tldraw on localhost with three custom shapes (3D model, diff, image), loaded with a real .glb, a real diff and a screenshot from the self clone. Screenshots for the human. Also run Threadlines once against the self clone to compare its chat. | licence check | none (throwaway) |
+| T-DIR-0 | **Board prototype** (throwaway branch): Excalidraw on localhost with three item types rendered through `renderEmbeddable` (3D model with `<model-viewer>`, diff, image), loaded with a real .glb, a real diff and a screenshot from the self clone; check move, resize, enlarge and that the viewers take pointer input without fighting the canvas. Screenshots for the human. | - | none (throwaway) |
 | T-DIR-1 | **New layout**: projects and sessions left, chat middle, board right; hide the retired pages from the menu. | T-DIR-0 approved | styling only |
 | T-DIR-2 | **Chat mirror**: render a session's saved and live events the way Claude Code / Codex show them (messages, collapsible tool calls, inline diffs, approvals); past sessions read-only. | T-DIR-1 | Claude review |
-| T-DIR-3 | **Board and its storage**: tldraw board per session with the item types above; a table for items (position, size, type, source session/turn/prompt/path/revision). | T-DIR-1 | **cross-provider review (migration)** |
+| T-DIR-3 | **Board and its storage**: Excalidraw board per session with the item types above; a table for items (position, size, type, source session/turn/prompt/path/revision). | T-DIR-1 | **cross-provider review (migration)** |
 | T-DIR-4 | **Automatic board items**: turn file-change events into items; a read-only endpoint that serves a file from the session's worktree at a revision, inside the existing path rules. | T-DIR-3 | **cross-provider review (file serving is a path boundary)** |
 | T-DIR-5 | **"Show on board" tool** for agents (MCP), plus human drag and drop. | T-DIR-3 | **cross-provider review (new agent action)** |
 | T-DIR-6 | **Item history**: versions of an item across turns and sessions, with the prompt that changed each. | T-DIR-4 | Claude review |
 | T-DIR-7 | **Project setup through chat**: propose catalog entry and switches from a conversation; the human confirms. | T-DIR-2 | **cross-provider review (configuration and permissions)** |
+| T-DIR-9 | **Archive the retired features** as described under "Archiving", with their tests; the gate must stay green. | T-DIR-2, T-DIR-3 | Claude review |
 | T-DIR-8 | **Game before/after screenshots**: run the game headless (Godot for Pawns of Divinity) on the base and on the session's worktree, capture the same scenes, post the pair to the board. Largest piece; after the board works. | T-DIR-5 | cross-provider review (runs project code) |
 
 Cross-provider reviews need Codex usage, which is exhausted at the time of writing; T-DIR-0 to T-DIR-2 do not need it.
 
-## Open questions for the human
+## Decisions (the human, 2026-12-19)
 
-1. Does the chat mirror replace the Workbench (one session screen), or do both stay? This proposal assumes one screen.
-2. Board scope: one board per session (proposed), or also a project-wide board that collects items from all sessions?
-3. tldraw licence: acceptable to use the free hobby licence (watermark) for a personal local tool, or prefer React Flow (MIT, no licence key)?
-4. Which pages may be retired for good after the new screen works (see "What is hidden, then retired")?
+1. **One screen:** the session mirror replaces the Workbench and Main Chat.
+2. **One board per session.** Past work is found through the project's session list; a project-wide view comes later only if that is not enough.
+3. **Whiteboard:** "As long as its free and open source best whiteboard": Excalidraw (MIT), React Flow as the fallback.
+4. **Old code and tests are archived, never deleted** (see "Archiving").
+5. **Tests load once, run all, then close** (see "Tests for this work").

@@ -24,7 +24,7 @@ This section is the one home for how tests are designed. It applies to Claude an
    - one end-to-end flow per feature.
 
    The feature's other cases test their own branch directly.
-4. **Build shared setup once.** Loop over cases inside one test, or use a module-scoped fixture when the tests don't change it. Parametrize only for genuinely different code paths.
+4. **Load once, run all, close.** (The human's rule, 2026-12-19.) A test file loads everything it needs once (a module- or session-scoped fixture: one Git repository, one app, one database, one fake session), runs all its tests against that setup, then closes everything at the end. Don't rebuild the setup per test. Loop over cases inside one test, or share the fixture when the tests don't change it; a test that must change shared state works on its own copy or restores it. Parametrize only for genuinely different code paths.
 5. **A slow test needs a reason, not rejection.** Its docstring says what interaction it proves. If conftest doesn't already mark it `slow`, mark it.
 6. **Validation assertions opt in to the real checker** with `@pytest.mark.validation_test` and `@pytest.mark.usefixtures("real_checks")` (see Test tiers). Everything else gets prepared results.
 7. **No sleeps as waits.** Wait on a signal with a deadline of at most 60 s. Stop every thread, executor or background turn a test starts in `finally`, with a bounded wait (`hanging_sends` in `test_workbench.py` for scripted turns).
