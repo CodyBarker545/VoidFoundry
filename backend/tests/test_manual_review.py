@@ -223,7 +223,8 @@ def approve_it(r):
 
 def add_manual(rig, r, state, *, same_provider=False, severity=None, revision=None, later=True, minutes=None):
     from datetime import UTC, datetime, timedelta
-    moment = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=minutes) if minutes is not None else timedelta(hours=1 if later else -1)
+    base = datetime.now(UTC).replace(tzinfo=None)
+    moment = base + (timedelta(minutes=minutes) if minutes is not None else timedelta(hours=1 if later else -1))
     with Session(rig.engine) as s, s.begin():
         s.add(db.ManualReview(
             project_id=r["pid"], session_id=r["sid"], revision=revision or r["tip"], state=state, provider="codex",
@@ -261,10 +262,11 @@ def test_the_gate_after_a_failed_automatic_review_counts_only_a_passing_cross_pr
 def test_the_gate_after_a_passing_automatic_review_is_overridden_only_by_a_later_completed_failure(review_rig, passing_checks):
     r = gated(review_rig, [[reply()]])
     assert code(post(r)) == "already_reviewed"  # a completed automatic review also blocks a manual one
-    assert approve_it(r).status_code == 200  # the passing automatic review satisfies the gate
-    add_manual(review_rig, r, "failed", minutes=60)
+    add_manual(review_rig, r, "running", minutes=60)
+    assert approve_it(r).status_code == 200  # a running manual review does not block the passing automatic one
+    add_manual(review_rig, r, "failed", minutes=61)
     refused(approve_it(r))  # a later failed manual review overrides the passing automatic one
-    add_manual(review_rig, r, "running", minutes=61)
+    add_manual(review_rig, r, "running", minutes=62)
     refused(approve_it(r))  # a running one is ignored: were it counted, the gate would open
 
 
