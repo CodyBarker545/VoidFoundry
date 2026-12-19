@@ -2,7 +2,7 @@
 import { ModelViewerElement } from "@google/model-viewer";
 import { DiffModeEnum, DiffView } from "@git-diff-view/react";
 import "@git-diff-view/react/styles/diff-view.css";
-import { useEffect, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
+import { Component, useEffect, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Box, EyeOff, FileDiff, FileText, Image as ImageIcon, Maximize2, StickyNote, X, Code } from "lucide-react";
 import Markdown from "../Markdown";
@@ -36,25 +36,33 @@ function useFile(url: string | null, binary: boolean) {
   const [state, setState] = useState<{ text?: string; blobUrl?: string; missing?: boolean }>({});
   useEffect(() => {
     if (!url) return;
-    let alive = true;
+    const abort = new AbortController();
     let made: string | undefined;
     setState({});
-    fetch(url, { headers: { "X-Void-Foundry": "local" } })
+    fetch(url, { headers: { "X-Void-Foundry": "local" }, signal: abort.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error("missing");
-        if (binary) { made = URL.createObjectURL(await r.blob()); if (alive) setState({ blobUrl: made }); }
-        else { const text = await r.text(); if (alive) setState({ text }); }
+        if (binary) {
+          const blob = await r.blob();
+          // Never create a URL after cleanup: nothing would revoke it.
+          if (abort.signal.aborted) return;
+          made = URL.createObjectURL(blob);
+          setState({ blobUrl: made });
+        } else { const text = await r.text(); if (!abort.signal.aborted) setState({ text }); }
       })
-      .catch(() => { if (alive) setState({ missing: true }); });
-    return () => { alive = false; if (made) URL.revokeObjectURL(made); };
+      .catch(() => { if (!abort.signal.aborted) setState({ missing: true }); });
+    return () => { abort.abort(); if (made) URL.revokeObjectURL(made); };
   }, [url, binary]);
   return state;
 }
 
-const WORDS = /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\b(\d[\d_.]*)\b|\b(function|const|let|var|return|if|else|for|while|class|import|export|from|def|async|await|new|try|catch|raise|except|self|None|True|False|true|false|null|undefined|in|of|type|interface|public|private|static|void|int|string|fn|func|var|extends|match|case|switch|break|continue)\b/g;
+const WORDS = /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]{0,2000}?\*\/)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\]){0,2000}`)|\b(\d[\d_.]*)\b|\b(function|const|let|var|return|if|else|for|while|class|import|export|from|def|async|await|new|try|catch|raise|except|self|None|True|False|true|false|null|undefined|in|of|type|interface|public|private|static|void|int|string|fn|func|var|extends|match|case|switch|break|continue)\b/g;
 
 /** Small generic highlighter: comments, strings, numbers and common keywords. No HTML is injected. */
+export const HIGHLIGHT_MAX = 20_000;
 export function highlight(text: string): ReactNode[] {
+  // Long inputs stay plain: the patterns are bounded per token, this bounds the whole scan.
+  if (text.length > HIGHLIGHT_MAX) return [text];
   const out: ReactNode[] = [];
   let last = 0;
   for (const m of text.matchAll(WORDS)) {
@@ -108,6 +116,13 @@ export function ItemBody({ item, enlarged, fileUrl }: BodyProps) {
 }
 
 /** A body that keeps wheel and drag input to itself so scrolling or orbiting never pans the board. */
+/** One broken viewer must not blank the board. */
+class Safe extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() { return this.state.failed ? <p className="bd-missing muted">Can't show this item</p> : this.props.children; }
+}
+
 function Body({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -117,7 +132,7 @@ function Body({ children }: { children: ReactNode }) {
     el.addEventListener("wheel", stop, { passive: true });
     return () => el.removeEventListener("wheel", stop);
   }, []);
-  return <div className="bd-body" ref={ref}>{children}</div>;
+  return <div className="bd-body" ref={ref}><Safe>{children}</Safe></div>;
 }
 
 /** Title bar (drag handle) plus viewer; this is what the embeddable renders. */

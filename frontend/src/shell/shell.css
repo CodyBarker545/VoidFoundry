@@ -12,13 +12,13 @@
   background: var(--bg);
 }
 .sh-screen.has-list { --dock: calc(min(440px, 45%) + 260px + 36px); }
-.sh-board { position: absolute; inset: 0; }
+.sh-board { position: absolute; inset: 0; z-index: 0; isolation: isolate; } /* its own stacking context: Excalidraw's z-indexed layers stay inside it */
 .sh-board-hint {
   position: absolute; top: 50%; left: var(--dock); right: 0; margin: 0; text-align: center; transform: translateY(-50%);
 }
 .sh-dock {
   position: absolute; inset: var(--space-3) auto var(--space-3) var(--space-3);
-  display: flex; gap: var(--space-3); max-width: calc(100% - var(--space-5)); pointer-events: none;
+  display: flex; gap: var(--space-3); max-width: calc(100% - var(--space-5)); pointer-events: none; z-index: 1;
 }
 .sh-dock > * { pointer-events: auto; }
 .sh-list, .sh-chat {

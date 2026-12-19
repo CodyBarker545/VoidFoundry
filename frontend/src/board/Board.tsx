@@ -56,15 +56,16 @@ function Scene({ projectId, sessionId, data, reload }: {
   const revision = useRef(data.revision);
   const signature = useRef<string | null>(null);
   const chain = useRef<Promise<void>>(Promise.resolve());
+  const leaving = useRef(false); // set by flush: the scene save may outlive the page (keepalive)
 
   const fail = useCallback((what: string) => setProblem(`${what} could not be saved. Your latest change may be lost.`), []);
 
-  const sendPatch = useCallback((id: string) => {
+  const sendPatch = useCallback((id: string, keepalive = false) => {
     const pending = patches.current.get(id);
     if (!pending) return;
     clearTimeout(pending.timer);
     patches.current.delete(id);
-    patchItem(projectId, sessionId, id, pending.patch).catch(() => fail("The item"));
+    patchItem(projectId, sessionId, id, pending.patch, keepalive).catch(() => fail("The item"));
   }, [projectId, sessionId, fail]);
 
   const queuePatch = useCallback((id: string, patch: ItemPatch) => {
@@ -79,8 +80,10 @@ function Scene({ projectId, sessionId, data, reload }: {
     const mine = latest.current;
     if (!mine) return;
     latest.current = null;
+    const keepalive = leaving.current;
+    leaving.current = false;
     try {
-      revision.current = await saveScene(projectId, sessionId, { ...mine, revision: revision.current });
+      revision.current = await saveScene(projectId, sessionId, { ...mine, revision: revision.current }, keepalive);
     } catch (error) {
       if (error instanceof TooLarge) return setProblem("Board too large to save; remove some drawings.");
       if (!(error instanceof StaleBoard)) return fail("The drawing");
@@ -90,8 +93,10 @@ function Scene({ projectId, sessionId, data, reload }: {
         // Items another window added appear here; items we already know keep our version.
         const added = fresh.items.filter((i) => !items.current.has(i.id));
         if (added.length) { added.forEach((i) => items.current.set(i.id, i)); applyItems(); bump(); }
-        revision.current = await saveScene(projectId, sessionId, { ...(latest.current ?? mine), revision: fresh.revision });
+        // Take what we send out of the queue before waiting, so a change made during the save is not discarded.
+        const again = latest.current ?? mine;
         latest.current = null;
+        revision.current = await saveScene(projectId, sessionId, { ...again, revision: fresh.revision });
       } catch (again) {
         if (again instanceof TooLarge) setProblem("Board too large to save; remove some drawings.");
         else fail("The drawing");
@@ -106,8 +111,8 @@ function Scene({ projectId, sessionId, data, reload }: {
   }, [writeScene]);
 
   const flush = useCallback(() => {
-    [...patches.current.keys()].forEach(sendPatch);
-    if (latest.current) sendScene();
+    [...patches.current.keys()].forEach((id) => sendPatch(id, true));
+    if (latest.current) { leaving.current = true; sendScene(); }
   }, [sendPatch, sendScene]);
 
   // Switching sessions (the panel remounts this board) and leaving the page both flush first.
@@ -197,10 +202,27 @@ function Scene({ projectId, sessionId, data, reload }: {
     };
   }, [data]);
 
-  // Without a saved viewport, fit what is there once the scene knows its size.
+  // Without a saved viewport, fit what is there into the part of the board the docked panels do not cover.
+  const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!api || data.viewport || (!data.items.length && !data.scene.length)) return;
-    const t = setTimeout(() => api.scrollToContent(undefined, { fitToViewport: true, viewportZoomFactor: 0.9 }), 200);
+    const t = setTimeout(() => {
+      const els = api.getSceneElements();
+      if (!els.length) return;
+      const minX = Math.min(...els.map((e) => e.x)), minY = Math.min(...els.map((e) => e.y));
+      const maxX = Math.max(...els.map((e) => e.x + e.width)), maxY = Math.max(...els.map((e) => e.y + e.height));
+      const { width, height } = api.getAppState();
+      const box = rootRef.current?.getBoundingClientRect();
+      const dock = rootRef.current?.closest(".sh-screen")?.querySelector(".sh-dock");
+      // Right edge of the visible panels, from the board's left edge (hidden panels measure 0).
+      const covered = dock && box ? Math.max(0, ...[...dock.children].map((c) => c.getBoundingClientRect().right - box.left)) + 12 : 0;
+      const free = Math.max(200, width - covered);
+      const zoom = Math.min(1, (free * 0.92) / Math.max(1, maxX - minX), (height * 0.92) / Math.max(1, maxY - minY));
+      // A scene x shows at (x + scrollX) * zoom: centre the content in the free area.
+      const scrollX = (covered + (free - (maxX - minX) * zoom) / 2) / zoom - minX;
+      const scrollY = ((height - (maxY - minY) * zoom) / 2) / zoom - minY;
+      api.updateScene({ appState: { scrollX, scrollY, zoom: { value: zoom as never } } as never });
+    }, 200);
     return () => clearTimeout(t);
   }, [api, data]);
 
@@ -262,7 +284,7 @@ function Scene({ projectId, sessionId, data, reload }: {
   const empty = humanCount === 0 && all.every((i) => i.hidden);
 
   return (
-    <div className="bd-root" onDoubleClickCapture={onDoubleClickCapture}>
+    <div className="bd-root" ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}>
       <Excalidraw
         excalidrawAPI={(a) => { apiRef.current = a; setApi(a); }}
         initialData={initialData}

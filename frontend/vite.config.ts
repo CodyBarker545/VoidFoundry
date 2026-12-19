@@ -1,5 +1,5 @@
-import { cpSync, existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { cpSync, createReadStream, existsSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
 
@@ -15,12 +15,13 @@ function boardAssets(): Plugin {
     configureServer(server) {
       server.middlewares.use("/board-assets", (req, res, next) => {
         const [, kind, ...rest] = (req.url ?? "").split("?")[0].split("/");
-        const root = BOARD_ASSETS[kind];
-        if (!root || rest.some((p) => p === ".." || p === "")) return next();
-        const file = resolve(root, ...rest.map(decodeURIComponent));
-        if (!file.startsWith(resolve(root)) || !existsSync(file)) return next();
+        if (!Object.hasOwn(BOARD_ASSETS, kind) || rest.some((p) => p === ".." || p === "")) return next();
+        const root = resolve(BOARD_ASSETS[kind]);
+        let file: string;
+        try { file = resolve(root, ...rest.map(decodeURIComponent)); } catch { res.statusCode = 400; return res.end(); }
+        if (!file.startsWith(root + sep) || !existsSync(file)) return next();
         res.setHeader("Content-Type", file.endsWith(".woff2") ? "font/woff2" : file.endsWith(".wasm") ? "application/wasm" : "text/javascript");
-        import("node:fs").then(({ createReadStream }) => createReadStream(file).pipe(res));
+        createReadStream(file).pipe(res);
       });
     },
     closeBundle() {

@@ -9,7 +9,7 @@
 }
 /* Trim the Excalidraw UI to a whiteboard: no library, no collaboration or share, no link popover for cards. */
 .bd-root .sidebar-triggers, .bd-root .default-sidebar-trigger, .bd-root .excalidraw-hyperlinkContainer,
-.bd-root .layer-ui__wrapper__footer-right { display: none !important; }
+.bd-root .layer-ui__wrapper__footer-right, .bd-root .HintViewer { display: none !important; }
 /* Tools and menu start to the right of the docked panels; zoom controls sit bottom-right. */
 .bd-root .App-menu_top { padding-left: var(--dock, 0px); box-sizing: border-box; }
 .bd-root .layer-ui__wrapper__footer-left { position: absolute; left: auto; right: 12px; bottom: 12px; }
@@ -81,3 +81,13 @@
 }
 .bd-titlebar-large { flex-basis: 36px; font-size: 13px; }
 .bd-titlebar-large .bd-hint + .bd-btn { margin-left: 8px; }
+
+/* The app's global button rules (min-height, padding, disabled colour) would override the board's buttons: be specific. */
+.bd-root button.bd-control { min-height: 0; background: #6c47c9; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; font-weight: 500; }
+.bd-root button.bd-control:enabled:hover { background: #7a56d6; color: #fff; border: 0; }
+.bd-root button.bd-control:disabled { background: #2a2935; color: #c9c6d6; opacity: 1; }
+.bd-root button.bd-btn { min-height: 0; padding: 0; width: 22px; height: 20px; background: transparent; color: #c9c6d6; border: 1px solid #3a3848; border-radius: 4px; }
+.bd-root button.bd-btn:enabled:hover { background: #2b2140; color: #fff; border-color: #3a3848; }
+.bd-overlay button.bd-btn { min-height: 0; padding: 0; width: 22px; height: 20px; background: transparent; color: #c9c6d6; border: 1px solid #3a3848; border-radius: 4px; }
+.bd-hidden-list button { min-height: 0; background: transparent; color: #f2f1f7; border: 0; text-align: left; }
+.bd-hidden-list button:enabled:hover { background: #2b2140; border: 0; }
