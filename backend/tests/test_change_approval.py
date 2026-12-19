@@ -127,6 +127,8 @@ def test_the_approval_goes_stale_per_bound_field(kept, review_rig):
     (review_rig.root / "README.md").write_text("# Synthetic, moved on\n")
     commit(review_rig.root, "target moved")
     assert merge(r).json()["detail"] == dict(code="approval_stale", detail="target_revision")
+    moved = r["view"]()["approval"]
+    assert moved["state"] == "stale" and "target_revision" in moved["stale"]
     approve(r)
     assert merge(r).json()["merged"] is True
 
