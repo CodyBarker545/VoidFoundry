@@ -59,6 +59,7 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
         { sequence: 8, kind: "file.changed", data: { path: "src/test.py", change: "update", diff: "+pass" } },
         { sequence: 9, kind: "plan.updated", data: { items: [{ step: "Verify fixture", status: "completed" }] } },
         { sequence: 10, kind: "turn.completed", data: {} },
+        { sequence: 11, kind: "turn.checkpoint", data: { checkpoint: 1, turn: 1, tree: "t1", files: 1, reason: "turn_end" } },
       );
       events.slice(recorded).forEach((e, index) => { e.sequence = recorded + index + 1; });
       return result({ outcome: "completed" });
@@ -77,7 +78,13 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
 }
 
 test("creates and sends, then renders streamed output, tools, diffs, plans and usage", async () => {
-  const calls = fake();
+  const log: EventData[] = [];
+  const calls = fake(log, false, { extra: (target, method, data) => {
+    if (target !== path + "/rewind") return undefined;
+    log.push({ sequence: log.length + 1, kind: "turn.checkpoint", data: { checkpoint: 2, turn: 1, reason: "before_rewind" } },
+      { sequence: log.length + 2, kind: "workspace.rewound", data: { checkpoint: 1, turn: 1, restored: 1, removed: 2, before: 2 } });
+    return { ok: true, json: async () => ({ restored: 1, removed: 2, before: 2 }) } as Response;
+  } });
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByRole("button", { name: "Start session" });
   fireEvent.change(screen.getByLabelText("Effort"), { target: { value: "high" } });
@@ -102,6 +109,18 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(screen.getByText("Turn 1 usage")).toBeTruthy();
   expect(screen.getAllByText("Unavailable").length).toBeGreaterThan(0);
   await waitFor(() => expect((composer as HTMLTextAreaElement).disabled).toBe(false));
+  // Files-only rewind: an inline confirm that says the agent still remembers, then a strict POST and a marker.
+  fireEvent.click(await screen.findByRole("button", { name: "Rewind files to here" }));
+  const confirm = screen.getByRole("group", { name: "Confirm rewind" });
+  expect(within(confirm).getByText("Files will be restored to the end of turn 1. The agent still remembers the later turns.")).toBeTruthy();
+  fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+  expect(screen.queryByRole("group", { name: "Confirm rewind" })).toBeNull();
+  expect(calls.some(call => call.path === path + "/rewind")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Rewind files to here" }));
+  fireEvent.click(within(screen.getByRole("group", { name: "Confirm rewind" })).getByRole("button", { name: "Rewind files" }));
+  await screen.findByText("Files rewound to the end of turn 1 · 1 restored · 2 removed. The agent still remembers the later turns.");
+  expect(calls.filter(call => call.path === path + "/rewind").map(call => call.data)).toEqual([{ checkpoint: 1 }]);
+  expect(screen.getByRole("button", { name: "Undo that rewind" })).toBeTruthy();
   fireEvent.change(composer, { target: { value: "Read @src" } });
   fireEvent.click(await screen.findByRole("button", { name: "src/test.py" }));
   expect((composer as HTMLTextAreaElement).value).toBe("Read @src/test.py ");
@@ -114,6 +133,15 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   }
   expect(screen.queryByText("Synthetic answer")).toBeNull();
   expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(1);
+});
+
+test("hides the rewind control while a turn runs", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "turn.checkpoint", data: { checkpoint: 1, turn: 1, reason: "turn_end" } }], true);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Turn 1 usage");
+  expect(screen.queryByRole("button", { name: /Rewind files|Undo that rewind/ })).toBeNull();
 });
 
 test("reattaches after refresh and submits approval scopes and both interrupt controls", async () => {

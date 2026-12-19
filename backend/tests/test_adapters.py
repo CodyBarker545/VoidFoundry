@@ -91,7 +91,8 @@ def test_all_protocol_events_and_round_trip(cls):
     adapter, ctx, worker, decisions = setup(cls)
     result = events(adapter, ctx)
     assert result[0].kind == "session.started" and result[-1].kind == "turn.completed"
-    platform = {"approval.requested", "approval.resolved", "session.ended", "checkpoint.created", "message.sent"}
+    platform = {"approval.requested", "approval.resolved", "session.ended", "checkpoint.created", "message.sent",
+                "turn.checkpoint", "workspace.rewound"}
     separate = {"session.resumed", "turn.failed", "turn.interrupted", "provider.other", "attachment.added",
                 "session.warning", "session.cli"}  # local mode only (test_local.py)
     assert set(get_args(Kind)) - platform - separate <= {e.kind for e in result}
