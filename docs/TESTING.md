@@ -86,6 +86,32 @@ The last command should print nothing. The startup check uses ports 5173 and 800
 
 The `review_rig` fixture (`backend/tests/test_review.py`) returns a prepared passing validation result, the shape the real runner returns, instead of running a child `pytest` per check. Tests about approval, assets, merge, audit and review behaviour use it by default. A test that asserts about validation results, correction rounds, failed validation, post-merge validation or re-validation requests the `real_checks` fixture (`backend/tests/conftest.py`), for example `@pytest.mark.usefixtures("real_checks")`. Real subprocess validation stays covered for success, failure and timeout in `test_validation.py` and `test_validation_loop.py`, and by one end to end test, `test_supervised_review_merge_and_rollback_on_a_disposable_repo` in `test_g_rehearsal.py`.
 
+## Which fixture to use
+
+Adopted 2026-12-18 (T-SUITE-POLICY); the rules are in [AGENT_STANDARDS.md](AGENT_STANDARDS.md#tests-what-earns-a-place-in-the-suite). Costs are 2026-12-18 audit means, measured before prepared validation made the review-flow fixtures faster.
+
+Pick the first row that can express your test.
+
+| Need | Fixture | Builds | Cost (mean) | Tier |
+|---|---|---|---|---|
+| Pure function, parser, policy rule | none | nothing | ~0 s | fast |
+| Database rows only | `schema_engine` (conftest) | a copy of the migrated schema | ~0.05 s | fast |
+| Empty database | `empty_engine` (conftest) | a blank SQLite file | ~0.01 s | fast |
+| Git repository, exit gate, diff rules | `rig` (test_execution_core.py:87) | git repo, commit and app | ~3 s | fast or slow |
+| Runtime and policy checks | `rt` (test_runtime.py:46) | git repo | ~2.6 s | fast or slow |
+| Local worker and worktrees | `lo` (test_local.py:50) | git repo and LocalWorker | ~2.6 s | fast or slow |
+| Workbench (hand-driven) sessions | `wb` / `workbench` / `gate` | app, session and validation | ~4–6 s | slow |
+| A reviewed branch, approvals, merge | `review_rig` (test_review.py:40) | full flow with prepared checks | ~6.5 s | slow |
+| A kept branch with assets or approval | `kept` (several files) | review_rig plus plan, run and review | ~7–14 s | slow |
+| Validation itself (pass, fail, timeout, correction) | `real_checks` + `validation_test` | real child pytest | ~14 s | slow |
+
+**Rules of thumb:**
+- If the behaviour is decided by one function, test that function. Don't build a branch to reach it.
+- If you need a branch that has already been proposed, reuse one per module where the test doesn't change it, rather than one per test. T-SUITE-7 adds a light "proposed branch" fixture for this.
+- The `slow` marker is applied automatically for `review_rig`, `kept`, `escalated`, `pair_rig`, `pair`, `gate`, `wb`, `workbench` and `loop` (conftest `SLOW_FIXTURES`). Mark anything else over 3 s with `@pytest.mark.slow` by hand.
+
+**How to check a test's cost:** run `python -m pytest <file> -q -n 4 --durations=0 --durations-min=1`.
+
 ## One-command candidate check (`scripts/check.ps1`)
 
 `scripts/check.ps1 [-Path <worktree>] [-Workers 4] [-Workspaces <root>]` runs the whole candidate check on one tree: the backend suite (`TEMP` and `TMP` inside the workspaces root, `VF_MODEL_CALL_BUDGET=0`, `-p no:cacheprovider`, `-n <Workers>`), `alembic heads` (fails unless exactly one head), `npm test --prefix frontend` and `npm run build --prefix frontend`. It first prints the tree fingerprint (HEAD sha plus a hash of the uncommitted diff and untracked files), then writes `<root>\runs\check-<sha>-<hash>-<time>.json` with the fingerprint, per-part status, counts, failed test names and wall time, and one log per part. It exits non-zero if any part fails. A green summary counts only for the exact fingerprint it names. The interpreter is `<Path>\.venv` or else the platform checkout's `.venv` (override with `-Python`); `-SkipBackend` and `-SkipFrontend` run a subset and the summary then says `passed_partial`.

@@ -13,6 +13,14 @@ Rules:
 - Never invoke a real model, upload, publish, commit, merge or push. VF_MODEL_CALL_BUDGET stays 0.
 - Never print credentials, raw CLI streams or environments.
 - Tests, with TEMP and TMP set to D:\SoftwareEng\VoidFoundryWorkspaces: while iterating, run only the test file next to what you changed. Run the ticket's focused command once at the end. Use `-q --tb=short` and read only the summary and failing tests. Never run the full suite; the orchestrator runs it once per combined candidate. Report every red run, even if a later run passed.
+- Before writing a test, read "Tests: what earns a place in the suite" in docs/AGENT_STANDARDS.md and "Which fixture to use" in docs/TESTING.md. Pick the cheapest fixture that can express the test.
+- While iterating, run only the test file next to what you changed. The final focused check is the fast tier (`-m "not slow"`) plus the slow test files you touched, once. Never run the full suite.
+- **In your report, include:**
+  - `--durations=0 --durations-min=1` output for the test files you changed;
+  - the test-count change;
+  - the summed test-seconds change.
+
+  Give a one-line reason for anything over the budget or over 5 s.
 - Update the milestone rows and add a dated docs/IMPLEMENTATION.md entry for what you finished.
 
-Report: changed files, test commands with pass and fail counts, and anything unverified. Do not claim a check you did not run.
+Report: changed files, test commands with pass and fail counts, `--durations` output and the test-count and test-seconds change, and anything unverified. Do not claim a check you did not run.
