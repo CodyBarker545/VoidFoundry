@@ -11,7 +11,7 @@ const events: Ev[] = [
   { kind: "turn.started", data: {} },
   { kind: "reasoning.delta", data: { text: "Considering the options" } },
   { kind: "message.completed", data: { text: "I will **change** `a.py`.\n\n- first\n- second" } },
-  { kind: "tool.started", data: { call_id: "t1", tool: "shell", summary: "pytest -q tests/very/long/path/to/a/test_file.py", input: { command: "pytest -q" } } },
+  { kind: "tool.started", data: { call_id: "t1", tool: "shell", summary: "pytest -q tests/very/long/path/to/a/test_file.py" } }, // the real shape: a summary only
   { kind: "tool.output", data: { call_id: "t1", text: "x".repeat(3_000) } },
   { kind: "tool.completed", data: { call_id: "t1", exit_code: 0 } },
   { kind: "file.changed", data: { path: "src/a.py", change: "update", diff: "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1,2 @@\n-old\n+new\n+more" } },
@@ -63,8 +63,8 @@ test("a tool call is one line that expands to its input and output, long output 
   const line = screen.getByText("shell").closest("details")!;
   expect(line.hasAttribute("open")).toBe(false);
   expect(within(line).getByText("Completed · Exit 0")).toBeTruthy();
-  expect(within(line).getByText(/pytest -q tests\/very/).getAttribute("title")).toContain("test_file.py");
-  expect(within(line).getByText("Input").nextElementSibling!.textContent).toContain("pytest -q");
+  expect(within(line).getAllByText(/pytest -q tests\/very/)[0].getAttribute("title")).toContain("test_file.py");
+  expect(within(line).getByText("Input").nextElementSibling!.textContent).toBe("pytest -q tests/very/long/path/to/a/test_file.py");
   const shown = () => within(line).getByText("Output").nextElementSibling!.textContent!.length;
   expect(shown()).toBeLessThan(3_000);
   fireEvent.click(within(line).getByRole("button", { name: "Show all" }));

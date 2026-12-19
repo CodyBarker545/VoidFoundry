@@ -288,6 +288,7 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
       return;
     }
     if (!input || working || ending || uploading > 0) return;
+    follow.current = true;
     const sending = attachments;
     void act("send:" + id, async () => {
       setMessage("");
@@ -475,7 +476,7 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
           <button onClick={() => startReview("")} disabled={!selected.branch || selected.state !== "ended" || (selected.outcome !== "proposed" && selected.outcome !== "blocked")}>Review branch</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
         </header>
-        <div className={embedded && (panel[id] === "diff" || panel[id] === "review") ? "wb-overlay" : undefined}>
+        <div className={embedded && (panel[id] === "diff" || panel[id] === "review") ? "wb-overlay" : "wb-panel-host"}>
         {embedded && (panel[id] === "diff" || panel[id] === "review") && <header>
           <button onClick={() => setPanel(previous => ({ ...previous, [id]: "" }))}>Close</button>
         </header>}

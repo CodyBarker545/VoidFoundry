@@ -12,7 +12,8 @@ const recorded: Entry[] = [
   e(4, "reasoning.delta", { text: "think " }), e(5, "reasoning.delta", { text: "more" }),
   e(6, "message.delta", { text: "Hello " }), e(7, "message.delta", { text: "world" }), e(8, "message.completed", { text: "Hello world" }),
   e(9, "tool.started", { call_id: "c1", tool: "shell", summary: "pytest -q", input: { command: "pytest -q" } }),
-  e(10, "tool.started", { call_id: "c2", tool: "read", summary: "a.py" }),
+  e(10, "tool.started", { call_id: "c2", tool: "read", summary: "a.py" }), // the real adapters send only a summary
+  e(40, "attachment.uploaded", { attachment_id: "x", sha256: "f", name: "shot.png" }),
   e(11, "tool.output", { call_id: "c1", text: "line1" }), e(12, "tool.output", { call_id: "c2", text: "x" }), e(13, "tool.output", { call_id: "c1", text: "line2" }),
   e(14, "tool.completed", { call_id: "c1", status: "failed", exit_code: 1 }), e(15, "tool.completed", { call_id: "c2" }),
   e(16, "tool.started", { call_id: "c3", tool: "shell", summary: "big" }),
@@ -57,7 +58,8 @@ test("tool start, output and completion pair up by call id", () => {
   expect(tools).toHaveLength(3);
   expect(tools[0]).toMatchObject({ label: "shell", summary: "pytest -q", output: "line1\nline2", status: "failed", exit: 1 });
   expect(tools[0].input).toContain("pytest -q");
-  expect(tools[1]).toMatchObject({ label: "read", output: "x", status: "Completed" });
+  expect(tools[1]).toMatchObject({ label: "read", output: "x", status: "Completed", input: "a.py" });
+  expect(items(1).find(i => i.kind === "notice" && i.text === "Image attached · shot.png")).toBeDefined();
   expect(tools[2].output.endsWith("[Output truncated]")).toBe(true);
   expect(tools[2].truncated).toBe(true);
 });
@@ -80,6 +82,13 @@ test("outcomes, warnings, provider events and unknown kinds all have a place", (
   expect(one(2, "collapsed").entries.map(x => x.label)).toEqual(["provider.other", "session.cli"]);
   expect(one(2, "other").entries.map(x => x.label)).toEqual(["unknown.future", "another.unknown"]);
   expect(turns[0].items[0]).toMatchObject({ kind: "notice", text: "Session started · provider: mock" });
+});
+
+test("rewinding again clears the marks an undone rewind left", () => {
+  const rewound = (turn: number, sequence: number) => e(sequence, "workspace.rewound", { checkpoint: 1, turn, restored: 0, removed: 0 });
+  const base = [e(1, "turn.started"), e(2, "turn.completed"), e(3, "turn.started"), e(4, "turn.completed"), e(5, "turn.started"), e(6, "turn.completed")];
+  expect(timeline([...base, rewound(1, 7)]).filter(t => t.undone).map(t => t.number)).toEqual([2, 3]);
+  expect(timeline([...base, rewound(1, 7), rewound(3, 8)]).filter(t => t.undone)).toEqual([]);
 });
 
 test("a rewind marks the turns after the one rewound to, and the before-rewind checkpoint as undoable", () => {

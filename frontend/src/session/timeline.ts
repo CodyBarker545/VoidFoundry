@@ -97,7 +97,8 @@ export function timeline(events: Entry[]): Turn[] {
       }
       if (kind === "tool.started") {
         tool.summary = text(data.summary);
-        tool.input = inputText(data) || tool.input;
+        // The adapters send only a summary (the command or path), so it doubles as the input.
+        tool.input = inputText(data) || text(data.summary) || tool.input;
       }
       if (kind === "tool.output" || (kind === "tool.completed" && !tool.output)) {
         const part = kind === "tool.output" ? text(data.text) || text(data.output) : text(data.output);
@@ -127,6 +128,8 @@ export function timeline(events: Entry[]): Turn[] {
     } else if (kind === "turn.completed" || kind === "turn.failed" || kind === "turn.interrupted") {
       turn.status = kind.slice(5) as Turn["status"];
       turn.outcome = [kind.slice(5), text(data.error)].filter(Boolean).join(" · ");
+    } else if (kind === "attachment.uploaded") {
+      turn.items.push({ kind: "notice", key, text: ["Image attached", text(data.name)].filter(Boolean).join(" · ") });
     } else if (kind in MARKERS || kind === "context.usage") {
       const label = kind === "context.usage" ? (data.compacted === true ? "Context compacted" : "Context usage") : MARKERS[kind];
       const details = Object.entries(data).filter(([field, value]) => field !== "compacted" && (typeof value === "string" || typeof value === "number"))
@@ -140,7 +143,8 @@ export function timeline(events: Entry[]): Turn[] {
       const before = typeof data.before === "number" ? saved.get(data.before) : undefined;
       if (before?.kind === "checkpoint") before.undoes = true;
       // The files of every turn after the one rewound to are undone.
-      if (typeof data.turn === "number") for (const earlier of turns) if (earlier.number !== undefined && earlier.number > (data.turn as number)) earlier.undone = true;
+      // Each rewind sets the picture afresh, so rewinding to an earlier point un-marks turns that an undone rewind had marked.
+      if (typeof data.turn === "number") for (const earlier of turns) if (earlier.number !== undefined) earlier.undone = earlier.number > (data.turn as number);
       const target = typeof data.checkpoint === "number" && saved.get(data.checkpoint)?.kind === "checkpoint" ? (saved.get(data.checkpoint) as { reason: string }).reason : "";
       turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, target)} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
     } else if (kind === "provider.other" || kind === "session.cli") {

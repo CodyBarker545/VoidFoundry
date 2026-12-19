@@ -67,7 +67,7 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind }
     case "reasoning": return <details className="ss-think"><summary>Thinking</summary><p className="ss-text">{item.text}</p></details>;
     case "tool": {
       const status = item.status + (item.exit !== undefined ? " · Exit " + item.exit : "");
-      const failed = item.exit !== undefined ? item.exit !== 0 : /fail|error|denied|declined/i.test(item.status);
+      const failed = item.exit !== undefined ? item.exit !== 0 : /fail|error|denied|declined|refused/i.test(item.status);
       return <details className={"ss-tool" + (failed ? " ss-failed" : "")}>
         <summary><span className="ss-tool-name">{item.label}</span>
           {item.summary && <span className="ss-tool-summary" title={item.summary}>{item.summary}</span>}

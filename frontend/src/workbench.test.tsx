@@ -144,7 +144,7 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(screen.queryByAltText("b.png")).toBeNull();
   expect(revoked).toContain("blob:thumb-2");
   expect(screen.getByText("Thinking").parentElement?.hasAttribute("open")).toBe(false);
-  expect(screen.getByText("pytest")).toBeTruthy();
+  expect(screen.getAllByText("pytest").length).toBeGreaterThan(0); // the line and the expanded input
   expect(screen.getByText("Completed · Exit 0")).toBeTruthy();
   expect(screen.getByText("+pass")).toBeTruthy();
   expect(screen.getByText(/Verify fixture/)).toBeTruthy();
