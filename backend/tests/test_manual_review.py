@@ -101,27 +101,6 @@ def test_manual_reviews_do_not_touch_the_automatic_numbering(review_rig, passing
     assert (again["trigger"], again["state"], again["review_id"]) == ("automatic", "failed", auto.id)
 
 
-def test_a_completed_automatic_review_also_blocks_a_manual_one(review_rig, passing_checks):
-    r = kept(review_rig, [[reply()]], review=projects.ReviewPolicy())
-    assert code(post(r)) == "already_reviewed"
-
-
-def test_state_branch_changed_and_validation_missing(review_rig, passing_checks):
-    r = kept(review_rig, [[reply()]])
-    old = r["tip"]
-    path = r["manager"].row(r["sid"]).workspace["path"]
-    path_obj = Path(path)
-    (path_obj / "extra.txt").write_text("more\n")
-    commit(path_obj, "unvalidated change")
-    new = git(["rev-parse", "HEAD"], cwd=path_obj).strip()
-    assert new != old
-    stale = post(r, old)
-    assert code(stale) == "branch_changed" and "git" not in stale.json()["detail"]["detail"].lower()
-    assert code(post(r, new)) == "validation_missing"
-    assert r["client"].post(f"{r['base']}/discard").status_code == 200
-    assert code(post(r, new)) == "state"
-
-
 def test_review_is_active_while_another_runs_and_concurrent_requests_start_one(review_rig, passing_checks, monkeypatch):
     r = kept(review_rig, [[reply()]])
     gate, entered, real = threading.Event(), threading.Event(), rv.run
@@ -164,7 +143,7 @@ def test_a_cross_provider_policy_without_another_provider_is_refused(review_rig,
     assert not rows(review_rig.engine, db.ManualReview)
 
 
-def test_request_validation_and_lookup(review_rig, passing_checks):
+def test_request_validation_lookup_and_a_moved_or_discarded_branch(review_rig, passing_checks):
     r = kept(review_rig, [[reply()]])
     for bad in ("abc", "Z" * 40, "a" * 39, ""):
         assert post(r, bad).status_code == 422
@@ -177,6 +156,18 @@ def test_request_validation_and_lookup(review_rig, passing_checks):
     assert other
     assert r["client"].get(f"/api/projects/{r['pid']}/sessions/{other}/reviews/{review_id}").status_code == 404
     assert r["client"].get(f"/api/projects/other/sessions/{r['sid']}/reviews/{review_id}").status_code == 404
+    # then the branch moves on (the reviewed tip is already reviewed, so branch_changed must win first)
+    old = r["tip"]
+    path_obj = Path(r["manager"].row(r["sid"]).workspace["path"])
+    (path_obj / "extra.txt").write_text("more\n")
+    commit(path_obj, "unvalidated change")
+    new = git(["rev-parse", "HEAD"], cwd=path_obj).strip()
+    assert new != old
+    stale = post(r, old)
+    assert code(stale) == "branch_changed" and "git" not in stale.json()["detail"]["detail"].lower()
+    assert code(post(r, new)) == "validation_missing"
+    assert r["client"].post(f"{r['base']}/discard").status_code == 200
+    assert code(post(r, new)) == "state"
 
 
 def test_a_worker_exception_ends_failed_not_running(review_rig, passing_checks, monkeypatch):
@@ -230,9 +221,10 @@ def approve_it(r):
     return r["client"].post(f"{r['base']}/approval", json=dict(patch_sha256=r["view"]()["approval"]["patch_sha256"]))
 
 
-def add_manual(rig, r, state, *, same_provider=False, severity=None, revision=None, later=True):
+def add_manual(rig, r, state, *, same_provider=False, severity=None, revision=None, later=True, minutes=None):
     from datetime import UTC, datetime, timedelta
-    moment = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1 if later else -1)
+    base = datetime.now(UTC).replace(tzinfo=None)
+    moment = base + (timedelta(minutes=minutes) if minutes is not None else timedelta(hours=1 if later else -1))
     with Session(rig.engine) as s, s.begin():
         s.add(db.ManualReview(
             project_id=r["pid"], session_id=r["sid"], revision=revision or r["tip"], state=state, provider="codex",
@@ -254,36 +246,28 @@ def test_a_passing_manual_cross_provider_review_replaces_a_failed_automatic_one(
     assert merged.status_code == 200, merged.text
 
 
-def test_a_manual_review_on_the_implementers_provider_does_not_satisfy_the_gate(review_rig, passing_checks):
+def test_the_gate_after_a_failed_automatic_review_counts_only_a_passing_cross_provider_same_revision_manual_one(review_rig, passing_checks):
     r = gated(review_rig, [[{"fail": "provider"}]])
-    add_manual(review_rig, r, "passed", same_provider=True)
-    refused(approve_it(r))
+    refused(approve_it(r))  # the automatic review failed and nothing else exists
+    add_manual(review_rig, r, "passed", revision="0" * 40, minutes=60)
+    refused(approve_it(r))  # a manual review of another revision does not count
+    add_manual(review_rig, r, "passed", same_provider=True, minutes=61)
+    refused(approve_it(r))  # a manual review on the implementer's provider does not satisfy the gate
+    add_manual(review_rig, r, "findings", severity="blocking", minutes=62)
+    refused(approve_it(r))  # a manual review with blocking findings does not satisfy the gate
+    add_manual(review_rig, r, "findings", severity="nit", minutes=63)
+    assert approve_it(r).status_code == 200  # the most recent one decides: non-blocking findings pass
 
 
-def test_a_manual_review_with_blocking_findings_does_not_satisfy_the_gate(review_rig, passing_checks):
-    r = gated(review_rig, [[{"fail": "provider"}]])
-    add_manual(review_rig, r, "findings", severity="blocking")
-    refused(approve_it(r))
-    add_manual(review_rig, r, "findings", severity="nit")  # the most recent one decides
-    assert approve_it(r).status_code == 200
-
-
-def test_a_later_failed_manual_review_overrides_a_passing_automatic_one(review_rig, passing_checks):
+def test_the_gate_after_a_passing_automatic_review_is_overridden_only_by_a_later_completed_failure(review_rig, passing_checks):
     r = gated(review_rig, [[reply()]])
-    add_manual(review_rig, r, "failed")
-    refused(approve_it(r))
-
-
-def test_a_running_manual_review_is_ignored_by_the_gate(review_rig, passing_checks):
-    r = gated(review_rig, [[reply()]])
-    add_manual(review_rig, r, "running")
-    assert approve_it(r).status_code == 200
-
-
-def test_a_manual_review_of_another_revision_does_not_count(review_rig, passing_checks):
-    r = gated(review_rig, [[{"fail": "provider"}]])
-    add_manual(review_rig, r, "passed", revision="0" * 40)
-    refused(approve_it(r))
+    assert code(post(r)) == "already_reviewed"  # a completed automatic review also blocks a manual one
+    add_manual(review_rig, r, "running", minutes=60)
+    assert approve_it(r).status_code == 200  # a running manual review does not block the passing automatic one
+    add_manual(review_rig, r, "failed", minutes=61)
+    refused(approve_it(r))  # a later failed manual review overrides the passing automatic one
+    add_manual(review_rig, r, "running", minutes=62)
+    refused(approve_it(r))  # a running one is ignored: were it counted, the gate would open
 
 
 def test_a_worker_that_cannot_start_leaves_the_review_failed_not_running(review_rig, passing_checks, monkeypatch):
