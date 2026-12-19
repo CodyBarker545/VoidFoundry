@@ -429,6 +429,22 @@ def test_two_sessions_in_parallel_in_separate_worktrees(lo):
     ("git push", True), ("git push origin main --force", True), ("git -C ../x push", True),
     ("GIT.EXE push", True), ("echo ok && git push", True), ("git status; git push -u o b", True),
     ("git pull", False), ("git log --format=push", True), ("pushd src", False), ("git commit -m x", False),
+    # Indirect pushes (T-SUITE-9). The expected answer is the safe one, True. Caught today:
+    ("git -c alias.p=push p", True), ("/usr/bin/git push origin main", True),
+    ("env GIT_DIR=x git push", True), ('cmd /c "git push"', True),
+    # Known gaps of the regex: it needs the literal words git and push in one command.
+    pytest.param("git send-pack origin main", True, marks=pytest.mark.xfail(
+        strict=True, reason="push-evasion gap: plumbing command that pushes without the word push; "
+                            "guard decision pending (T-SUITE-9)")),
+    pytest.param("git remote-https origin https://example.invalid/r.git", True, marks=pytest.mark.xfail(
+        strict=True, reason="push-evasion gap: remote helper pushes without the word push; "
+                            "guard decision pending (T-SUITE-9)")),
+    pytest.param("sh -c 'g=git; $g push'", True, marks=pytest.mark.xfail(
+        strict=True, reason="push-evasion gap: the `;` after git ends the match; "
+                            "guard decision pending (T-SUITE-9)")),
+    pytest.param("npm run deploy", True, marks=pytest.mark.xfail(
+        strict=True, reason="push-evasion gap: a project script that pushes is unknowable to a regex "
+                            "(known limit); guard decision pending (T-SUITE-9)")),
 ])
 def test_push_detection(command, push):
     assert lm.is_push(command) is push
