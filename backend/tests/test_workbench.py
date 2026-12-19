@@ -86,8 +86,9 @@ def test_create_send_events_keep_and_discard(workbench, lo):
         events = client.get(url + "/events").json()["events"]
         return next((e["data"]["request_id"] for e in events if e["kind"] == "approval.requested"), None)
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with hanging_sends(client, [url]) as (pool, sends):
         sending = pool.submit(client.post, url + "/messages", json={"text": "Write one synthetic file"})
+        sends.append(sending)
         approval = wait_for(requested)
         wait_for(lambda: client.post(url + "/approvals/" + approval, json={"decision": "allow"}).status_code == 200)
         assert sending.result(timeout=10).json()["outcome"] == "completed"
@@ -126,8 +127,9 @@ def test_session_approval_scope_and_deny(workbench):
         return next((e["data"]["request_id"] for e in events if e["kind"] == "approval.requested"
                      and e["data"]["request_id"] not in seen), None)
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with hanging_sends(client, [url]) as (pool, sends):
         sending = pool.submit(client.post, url + "/messages", json={"text": "Run scripted commands"})
+        sends.append(sending)
         for decision in ("allow_session", "deny", "allow"):
             rid = wait_for(pending)
             wait_for(lambda: client.post(url + "/approvals/" + rid, json={"decision": decision}).status_code == 200)

@@ -139,7 +139,7 @@ def test_review_is_active_while_another_runs_and_concurrent_requests_start_one(r
         start.wait(WAIT)
         answers.append(post(r))
 
-    threads = [threading.Thread(target=attempt) for _ in range(2)]
+    threads = [threading.Thread(target=attempt, daemon=True) for _ in range(2)]
     for t in threads:
         t.start()
     for t in threads:

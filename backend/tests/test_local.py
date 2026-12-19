@@ -68,7 +68,7 @@ def lo(tmp_path, monkeypatch, schema_template):
         return projects.ProjectSpec(
             name="Synthetic", root=repo, marker="AGENTS.md", default=True, profiles=("gameplay_engineer",),
             permissions=dict(conversation=True, planning=True, agent_execution=True, providers=["mock"]),
-            execution=dict(POLICY, **policy))
+            execution=dict(POLICY, session_timeout=60, **policy))  # T-SUITE-1: a stuck turn ends in 60 s
 
     local = lm.LocalWorker(roots={pid: repo})
 
