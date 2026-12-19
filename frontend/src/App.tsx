@@ -2,6 +2,7 @@ import { useState } from "react";
 import Chat from "./Chat";
 import Projects from "./Projects";
 import { ReadinessPanel } from "./projects/ReadinessPanel";
+import { AddProject, type AddMode } from "./projects/AddProject";
 import { ValidationPage } from "./Validation";
 import { AnalyticsPage } from "./Analytics";
 import { SettingsPage } from "./Settings";
@@ -118,6 +119,7 @@ export default function App() {
   const [olderOpen, setOlderOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [taskRun, setTaskRun] = useState("");
+  const [adding, setAdding] = useState<AddMode | null>(null);
   const health = useData<{ status: string; database: string }>("health", 15000);
   const workspace = useData<{ agents: Agent[]; projects: Project[]; chat_available?: boolean }>(
     "workspace",
@@ -201,6 +203,10 @@ export default function App() {
               ))}
             </select>
           )}
+          <span className="add-project-buttons">
+            <button type="button" onClick={() => setAdding("link")}>Link folder</button>
+            <button type="button" onClick={() => setAdding("new")}>New project</button>
+          </span>
           <span className="topbar-status">
             <span className="status-pill">
               <i className={online ? "dot ok" : "dot"} />
@@ -368,6 +374,12 @@ export default function App() {
           )}
         </article>
       </main>
+      {adding && <AddProject initialMode={adding} onClose={() => setAdding(null)} onAdded={async id => {
+        localStorage.setItem("vf.project", id);
+        selectProject(id);
+        setTaskRun("");
+        await workspace.refetch();
+      }} />}
     </div>
   );
 }
