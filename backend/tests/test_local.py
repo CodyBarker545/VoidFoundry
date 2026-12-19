@@ -988,3 +988,27 @@ def test_restore_refuses_a_junction_and_changes_nothing(lo):
         lo.local.restore(ref, tree)
     assert list(outside.iterdir()) == [] and (wt / "src").is_junction()
     assert (wt / "notes.txt").read_bytes() == b"later\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
+def test_restore_refuses_a_junction_to_another_folder_inside_the_worktree(lo):
+    """T-WB-1 review: a junction INSIDE the worktree passes the containment check, but a restore
+    would write or delete through it into the other tracked folder."""
+    import _winapi
+    import shutil
+    ref = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    wt = Path(ref.path)
+    (wt / "other").mkdir()
+    (wt / "other/keep.txt").write_bytes(b"keep\n")
+    tree = lo.local.checkpoint(ref, 1)
+    shutil.rmtree(wt / "src")
+    _winapi.CreateJunction(str(wt / "other"), str(wt / "src"))
+    with pytest.raises(lm.RestoreRefused):
+        lo.local.restore(ref, tree)
+    assert (wt / "other/keep.txt").read_bytes() == b"keep\n" and sorted(p.name for p in (wt / "other").iterdir()) == ["keep.txt"]
+
+
+def test_safe_relative_refuses_unsafe_paths():
+    assert lm._safe_relative("src/a.py")
+    for bad in ("", "a/../b", ".git/x", "a/.GIT/x", "C:x", "a\\b", "/abs", "a//b", "./a"):
+        assert not lm._safe_relative(bad), bad
