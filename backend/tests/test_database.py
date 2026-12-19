@@ -180,3 +180,39 @@ def test_validation_overrides_migration_round_trip(engine):
     assert "validation_overrides" not in set(inspect(engine).get_table_names())
     command.upgrade(config, "head")
     assert "validation_overrides" in set(inspect(engine).get_table_names())
+
+
+def test_board_migration_round_trip_populated(engine):
+    """u670: the board tables exist at head; downgrade drops only them (other data stays), upgrade restores them."""
+    config = Config(str(db.ROOT / "alembic.ini"))
+    config.attributes["engine"] = engine
+    assert {c["name"] for c in inspect(engine).get_columns("session_boards")} == {
+        "id", "created_at", "updated_at", "session_id", "scene", "viewport", "revision"}
+    assert {c["name"] for c in inspect(engine).get_columns("board_items")} == {
+        "id", "created_at", "updated_at", "session_id", "kind", "title", "origin", "source", "content",
+        "x", "y", "width", "height", "z", "hidden"}
+    with Session(engine) as s, s.begin():
+        project = db.Project(name="P", path="/p")
+        s.add(project)
+        s.flush()
+        row = db.AgentSession(project_id=project.id, driver="human", provider="mock", mode="edit", state="ended",
+                              base_revision="b", policy_hash="p")
+        s.add(row)
+        s.flush()
+        s.add(db.SessionBoard(session_id=row.id, scene=[{"id": "a"}], viewport=None, revision=3))
+        s.add(db.BoardItem(session_id=row.id, kind="note", title="n", origin="human", source={}, content={"text": "t"},
+                           x=0, y=0, width=40, height=40))
+        sid = row.id
+    command.downgrade(config, "t660")
+    names = set(inspect(engine).get_table_names())
+    assert not {"session_boards", "board_items"} & names and {"agent_sessions", "validation_overrides"} <= names
+    with Session(engine) as s:
+        assert s.get(db.AgentSession, sid) is not None
+    command.upgrade(config, "head")
+    assert {"session_boards", "board_items"} <= set(inspect(engine).get_table_names())
+    with Session(engine) as s:  # tables come back empty, defaults hold
+        assert s.scalar(select(db.SessionBoard)) is None
+        s.add(db.BoardItem(session_id=sid, kind="note", title="n", origin="human", source={}, content={}, x=0, y=0,
+                           width=40, height=40))
+        s.commit()
+        assert s.scalar(select(db.BoardItem)).hidden is False

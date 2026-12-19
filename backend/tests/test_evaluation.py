@@ -286,7 +286,7 @@ def test_router_is_registered_on_the_app(rig):
 def test_migration_upgrade_downgrade_single_head(empty_engine):
     config = Config(str(db.ROOT / "alembic.ini"))
     config.attributes["engine"] = empty_engine
-    assert ScriptDirectory.from_config(config).get_heads() == ["t660"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["u670"]
     command.upgrade(config, "head")
     tables = set(inspect(empty_engine).get_table_names())
     assert {"evaluation_runs", "benchmark_results"} <= tables and "human_ratings" not in tables
