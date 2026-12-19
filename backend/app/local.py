@@ -492,6 +492,88 @@ def _safe_relative(rel: str) -> bool:
         part in ("", ".", "..") or part.lower() == ".git" for part in rel.split("/"))
 
 
+def _literal(args) -> list[str]:
+    return ["--literal-pathspecs", *args]  # a path from a client is never a glob or a pathspec magic
+
+
+def changed_paths(root: Path, old_tree: str, new_tree: str) -> list[tuple[str, str]]:
+    """(status, path) for every file that differs between two trees, in path order. Status is A, M, D
+    or T (type change). Renames are reported as a delete and an add. Paths that are not safe
+    relative paths are left out (T-DIR-4)."""
+    if not (REV.fullmatch(old_tree) and REV.fullmatch(new_tree)):
+        raise ValueError("invalid tree")
+    raw = git_bytes(["diff-tree", "-r", "--name-status", "--no-renames", "-z", old_tree, new_tree], cwd=root)
+    fields = raw.split(b"\0")
+    out = []
+    for i in range(0, len(fields) - 1, 2):
+        try:
+            status, rel = fields[i].decode("ascii"), fields[i + 1].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if status[:1] in "AMDT" and len(rel) <= 1000 and "\x00" not in rel and _safe_relative(rel):
+            out.append((status[:1], rel))
+    return sorted(out, key=lambda pair: pair[1])
+
+
+def blob_info(root: Path, revision: str, rel: str) -> tuple[str, int] | None:
+    """(blob id, size) of a regular file at `rel` in a tree or commit, or None when the path is not a
+    regular file there, is unsafe, or the object is missing. Never raises for a bad revision."""
+    if (not REV.fullmatch(revision or "") or not isinstance(rel, str) or len(rel) > 1000 or "\x00" in rel
+            or not _safe_relative(rel)):
+        return None
+    try:
+        out = git_bytes(_literal(["ls-tree", "-l", "-z", revision, "--", rel]), cwd=root, timeout=15)
+    except (GitError, OSError, subprocess.SubprocessError):
+        return None
+    head_part, _, name = out.rstrip(b"\0").partition(b"\t")
+    fields = head_part.decode("ascii", errors="replace").split()
+    if len(fields) != 4 or name.decode("utf-8", errors="replace") != rel:
+        return None
+    mode, kind, oid, size = fields
+    if kind != "blob" or mode not in ("100644", "100755") or not REV.fullmatch(oid) or not size.isdigit():
+        return None
+    return oid, int(size)
+
+
+def read_blob(root: Path, oid: str, limit: int) -> bytes:
+    """The bytes of a blob by id, at most `limit` (GitError beyond it)."""
+    if not REV.fullmatch(oid or ""):
+        raise ValueError("invalid blob id")
+    return git_bytes(["cat-file", "blob", oid], cwd=root, timeout=30, limit=limit)
+
+
+def empty_tree(root: Path) -> str:
+    out = git_bytes(["hash-object", "-t", "tree", "--stdin"], cwd=root, timeout=10, input=b"").decode().strip()
+    if not REV.fullmatch(out):
+        raise GitError("unexpected tree")
+    return out
+
+
+def path_diff(root: Path, old: str | None, new: str, rel: str, limit: int) -> tuple[bytes, bool]:
+    """Unified diff of one path between two trees (`old` None = the empty tree), cut at `limit`
+    bytes; the flag says whether it was cut."""
+    if (not REV.fullmatch(new or "") or (old is not None and not REV.fullmatch(old)) or "\x00" in rel
+            or not _safe_relative(rel)):
+        raise ValueError("invalid revision or path")
+    old = old or empty_tree(root)
+    args = _literal(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3",
+                     old, new, "--", rel])
+    with tempfile.TemporaryFile() as sink:  # output goes to a file so a huge diff never sits in memory
+        proc = subprocess.Popen(["git", *safe_args(), *args], cwd=root, env=git_env(), stdout=sink,
+                                stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            code = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise GitError("git diff timed out") from None
+        if code != 0:
+            raise GitError(f"git diff failed ({code})")
+        sink.seek(0)
+        data = sink.read(limit + 1)
+    return data[:limit], len(data) > limit
+
+
 def restore_tree(path: Path, tree: str) -> tuple[int, int]:
     """Make the worktree's files equal `tree`. Only paths that differ are touched, and only
     tracked or untracked-and-not-ignored files appear in a snapshot, so ignored files are never

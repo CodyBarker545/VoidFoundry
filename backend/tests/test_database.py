@@ -187,10 +187,10 @@ def test_board_migration_round_trip_populated(engine):
     config = Config(str(db.ROOT / "alembic.ini"))
     config.attributes["engine"] = engine
     assert {c["name"] for c in inspect(engine).get_columns("session_boards")} == {
-        "id", "created_at", "updated_at", "session_id", "scene", "viewport", "revision"}
+        "id", "created_at", "updated_at", "session_id", "scene", "viewport", "revision", "auto_checkpoint"}
     assert {c["name"] for c in inspect(engine).get_columns("board_items")} == {
         "id", "created_at", "updated_at", "session_id", "kind", "title", "origin", "source", "content",
-        "x", "y", "width", "height", "z", "hidden"}
+        "x", "y", "width", "height", "z", "hidden", "auto_key"}
     with Session(engine) as s, s.begin():
         project = db.Project(name="P", path="/p")
         s.add(project)
@@ -216,3 +216,39 @@ def test_board_migration_round_trip_populated(engine):
                            width=40, height=40))
         s.commit()
         assert s.scalar(select(db.BoardItem)).hidden is False
+
+
+def test_board_auto_migration_round_trip_populated(engine):
+    """v680: automatic-item columns and the unique (session, auto_key) index; downgrade keeps the rows."""
+    config = Config(str(db.ROOT / "alembic.ini"))
+    config.attributes["engine"] = engine
+    with Session(engine) as s, s.begin():
+        project = db.Project(name="P", path="/p")
+        s.add(project)
+        s.flush()
+        row = db.AgentSession(project_id=project.id, driver="human", provider="mock", mode="edit", state="ended",
+                              base_revision="b", policy_hash="p")
+        s.add(row)
+        s.flush()
+        s.add(db.SessionBoard(session_id=row.id, scene=[], revision=2, auto_checkpoint=4))
+        for key in ("a.py", None, None):
+            s.add(db.BoardItem(session_id=row.id, kind="code", title="n", origin="auto", source={}, content={},
+                               x=0, y=0, width=40, height=40, auto_key=key))
+        sid = row.id
+    assert any(i["unique"] and i["column_names"] == ["session_id", "auto_key"]
+               for i in inspect(engine).get_indexes("board_items"))
+    with Session(engine) as s:  # one card per file per session; many without a key
+        s.add(db.BoardItem(session_id=sid, kind="code", title="n", origin="auto", source={}, content={},
+                           x=0, y=0, width=40, height=40, auto_key="a.py"))
+        with pytest.raises(Exception, match="UNIQUE"):
+            s.commit()
+    command.downgrade(config, "u670")
+    assert "auto_checkpoint" not in {c["name"] for c in inspect(engine).get_columns("session_boards")}
+    assert "auto_key" not in {c["name"] for c in inspect(engine).get_columns("board_items")}
+    with engine.connect() as conn:  # the ORM models name the new columns, so plain SQL here
+        assert conn.exec_driver_sql("select count(*) from board_items").scalar() == 3
+        assert conn.exec_driver_sql("select revision from session_boards").scalar() == 2
+    command.upgrade(config, "head")
+    with Session(engine) as s:
+        assert s.scalar(select(db.SessionBoard.auto_checkpoint)) == 0  # the default for rows that existed
+        assert s.scalar(select(db.BoardItem.auto_key).where(db.BoardItem.title == "n").limit(1)) is None

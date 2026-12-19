@@ -1,0 +1,300 @@
+"""T-DIR-4a: automatic board items from checkpoints, and serving the files and diffs behind them.
+
+Loaded once and run in order (docs/TESTING.md rule 4): one app, one database and one synthetic Git
+repository at module scope. Checkpoints are made with the real `snapshot` helper on the repository's
+own folder (the same tree-building a worktree uses) and recorded as `turn.checkpoint` events. No
+model, no worker, no session manager."""
+import threading
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from backend.app import boards
+from backend.app import database as db
+from backend.app.gitsafe import git
+from backend.app.local import IDENTITY, snapshot
+from backend.app.main import create
+from backend.app.providers import Mock
+from backend.tests.conftest import schema_copy
+from backend.tests.test_orchestration import HEADERS
+
+PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+GLB = b"glTF\x02\x00\x00\x00" + bytes(40)
+
+
+def put(repo, files):
+    for name, data in files.items():
+        path = repo / name
+        if data is None:
+            path.unlink()
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+
+class Rig:
+    def __init__(self, client, engine, pid, repo):
+        self.client, self.engine, self.pid, self.repo = client, engine, pid, repo
+
+    def session(self, start_tree):
+        git(["reset", "-q", "--hard"], cwd=self.repo)  # every session starts from the base files
+        git(["clean", "-qfdx"], cwd=self.repo)
+        with Session(self.engine) as s, s.begin():
+            row = db.AgentSession(project_id=self.pid, driver="human", provider="mock", mode="edit", state="active",
+                                  base_revision=self.base, policy_hash="p", start_tree=start_tree)
+            s.add(row)
+            s.flush()
+            return row.id
+
+    def event(self, sid, kind, **data):
+        with Session(self.engine) as s, s.begin():
+            last = s.scalar(select(func.max(db.SessionEvent.sequence)).filter_by(session_id=sid)) or 0
+            s.add(db.SessionEvent(session_id=sid, sequence=last + 1, kind=kind, data=data))
+
+    def turn(self, sid, number, prompt, files):
+        """The agent's turn: its prompt, its edits to the folder, then the checkpoint after it."""
+        self.event(sid, "message.sent", text=prompt, attachments=[])
+        put(self.repo, files)
+        tree = snapshot(self.repo, sid, number)
+        self.event(sid, "turn.checkpoint", checkpoint=number, turn=number, tree=tree, files=len(files),
+                   reason="turn_end")
+        return tree
+
+    def board(self, sid):
+        r = self.client.get(f"/api/projects/{self.pid}/sessions/{sid}/board")
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def get(self, sid, tail, **params):
+        return self.client.get(f"/api/projects/{self.pid}/sessions/{sid}/files{tail}", params=params)
+
+
+@pytest.fixture(scope="module")
+def rig(schema_template, tmp_path_factory):
+    base = tmp_path_factory.mktemp("board-auto")
+    repo = base / "repo"
+    repo.mkdir()
+    git(["init", "-q", "--template=", "-b", "main"], cwd=repo)
+    put(repo, {"keep.py": "print('keep')\n", "old.txt": "old text\n"})
+    git([*IDENTITY, "add", "-A"], cwd=repo)
+    git([*IDENTITY, "commit", "-q", "--no-verify", "-m", "base"], cwd=repo)
+    engine = schema_copy(schema_template, base / "board.db")
+    with TestClient(create(engine, {"mock": Mock()}), base_url="http://localhost", headers=HEADERS) as client:
+        with Session(engine) as s:
+            pid = s.scalar(select(db.Project.id))
+        spec = client.app.state.active[pid]
+        client.app.state.active[pid] = spec.model_copy(update=dict(root=repo))  # the project's repository
+        made = Rig(client, engine, pid, repo)
+        made.base = git(["rev-parse", "HEAD"], cwd=repo).strip()
+        made.start = git(["rev-parse", "HEAD^{tree}"], cwd=repo).strip()
+        yield made
+    engine.dispose()
+
+
+TURN1 = {"art/sword.png": PNG, "models/sword.glb": GLB, "src/main.py": "print(1)\n", "my notes.md": "# Notes\n",
+         "icon.svg": "<svg onload='alert(1)'/>", "data.bin": b"\x00\x01", ".env": "SECRET=1\n", "deploy.ps1": "x\n"}
+TURN2 = {"src/main.py": "print(2)\n", "my notes.md": "# Notes 2\n", "old.txt": None, "docs/more.md": "more\n",
+         "art/sword.png": PNG + b"!"}
+
+
+@pytest.fixture(scope="module")
+def story(rig):
+    """A session with two checkpoints, never read as a board: the files and diffs are served from it."""
+    sid = rig.session(rig.start)
+    t1 = rig.turn(sid, 1, "make a sword", TURN1)
+    return sid, t1, rig.turn(sid, 2, "tweak it", TURN2)
+
+
+def test_items_appear_update_and_keep_their_place(rig):
+    c, engine = rig.client, rig.engine
+    sid = rig.session(rig.start)
+    assert rig.board(sid)["items"] == []  # nothing to derive yet
+
+    t1 = rig.turn(sid, 1, "make a sword " + "x" * 3000, TURN1)
+    first = rig.board(sid)
+    by_path = {i["source"]["path"]: i for i in first["items"]}
+    # supported kinds only; protected paths and unknown extensions never become cards
+    assert {p: i["kind"] for p, i in by_path.items()} == {
+        "art/sword.png": "image", "models/sword.glb": "model", "src/main.py": "code", "my notes.md": "document",
+        "icon.svg": "code"}
+    sword = by_path["models/sword.glb"]
+    assert sword["origin"] == "auto" and sword["title"] == "sword.glb" and sword["hidden"] is False
+    assert sword["content"] == dict(path="models/sword.glb", revision=t1, previous=None, deleted=False)
+    assert sword["source"]["turn"] == 1 and sword["source"]["revision"] == t1
+    assert sword["source"]["prompt"] == ("make a sword " + "x" * 3000)[:2000]
+    # one column for the turn, stacked in path order; images and models 360 wide, the rest 400, all 300 high
+    order = sorted(by_path)
+    assert [by_path[p]["y"] for p in order] == [i * 324.0 for i in range(len(order))]
+    assert {by_path[p]["x"] for p in order} == {0.0}
+    assert by_path["art/sword.png"]["width"] == 360 and by_path["models/sword.glb"]["width"] == 360
+    assert by_path["src/main.py"]["width"] == 400 and by_path["my notes.md"]["height"] == 300
+    with Session(engine) as s:
+        assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=sid)) == 1
+    assert rig.board(sid)["items"] == first["items"]  # reading again changes nothing
+
+    # the first scene save still works on a board row made by automatic items (revision 0)
+    r = c.put(f"/api/projects/{rig.pid}/sessions/{sid}/board/scene", json=dict(scene=[{"id": "a"}], revision=0))
+    assert r.status_code == 200 and r.json() == dict(revision=1)
+    assert c.put(f"/api/projects/{rig.pid}/sessions/{sid}/board/scene",
+                 json=dict(scene=[], revision=0)).status_code == 409
+
+    # the human moves a card and hides another; clients still cannot make file-backed items
+    item_url = lambda i: f"/api/projects/{rig.pid}/sessions/{sid}/board/items/{i['id']}"  # noqa: E731
+    main = by_path["src/main.py"]
+    assert c.patch(item_url(main), json=dict(x=900, y=-50, width=500, height=250)).status_code == 200
+    assert c.patch(item_url(by_path["my notes.md"]), json=dict(hidden=True)).status_code == 200
+    r = c.post(f"/api/projects/{rig.pid}/sessions/{sid}/board/items", json=dict(
+        kind="image", title="x", content=dict(path="a.png", revision=t1), x=0, y=0, width=100, height=100))
+    assert r.status_code == 422
+
+    t2 = rig.turn(sid, 2, "tweak it", TURN2)
+    second = rig.board(sid)
+    by_path2 = {i["source"]["path"]: i for i in second["items"]}
+    assert len(second["items"]) == len(first["items"]) + 2  # old.txt (deleted) and docs/more.md
+    moved = by_path2["src/main.py"]
+    assert moved["id"] == main["id"] and (moved["x"], moved["y"], moved["width"], moved["height"]) == (900, -50, 500, 250)
+    assert moved["content"] == dict(path="src/main.py", revision=t2, previous=t1, deleted=False)
+    assert moved["source"]["turn"] == 2 and moved["source"]["prompt"] == "tweak it"
+    assert by_path2["my notes.md"]["hidden"] is True  # a card the human hid stays hidden...
+    assert by_path2["my notes.md"]["content"]["revision"] == t2  # ...but is kept current
+    assert by_path2["art/sword.png"]["id"] == by_path["art/sword.png"]["id"]
+    gone = by_path2["old.txt"]
+    assert gone["content"] == dict(path="old.txt", revision=t2, previous=t1, deleted=True)
+    assert gone["kind"] == "document" and gone["source"]["turn"] == 2
+    # the new column starts to the right of every existing card (the moved one reaches x = 1400)
+    assert gone["x"] == by_path2["docs/more.md"]["x"] == 1424 and {gone["y"], by_path2["docs/more.md"]["y"]} == {0, 324}
+    with Session(engine) as s:
+        assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=sid)) == 2
+        keys = s.scalars(select(db.BoardItem.auto_key).filter_by(session_id=sid)).all()
+        assert len(keys) == len(set(keys)) == 7
+
+
+
+def test_two_readers_make_no_duplicates(rig):
+    sid = rig.session(rig.start)
+    rig.turn(sid, 1, "one", {f"gen/f{i}.py": f"{i}\n" for i in range(6)})
+    rig.turn(sid, 2, "two", {f"gen/g{i}.py": f"{i}\n" for i in range(6)})
+    gate, results = threading.Barrier(4), []
+
+    def read():
+        gate.wait()
+        results.append(rig.client.get(f"/api/projects/{rig.pid}/sessions/{sid}/board").status_code)
+
+    threads = [threading.Thread(target=read) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert results == [200] * 4
+    with Session(rig.engine) as s:
+        keys = s.scalars(select(db.BoardItem.auto_key).filter_by(session_id=sid)).all()
+        assert len(keys) == len(set(keys)) == 12
+        assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=sid)) == 2
+    assert len(rig.board(sid)["items"]) == 12
+
+
+def test_cap_ghost_and_missing_start(rig, monkeypatch):
+    monkeypatch.setattr(boards, "MAX_AUTO_ITEMS", 3)
+    sid = rig.session(rig.start)
+    rig.turn(sid, 1, "many", {f"cap/c{i}.py": "x\n" for i in range(5)})
+    assert len(rig.board(sid)["items"]) == 3
+    rig.turn(sid, 2, "more", {"cap/c0.py": "changed\n", "cap/zzz.py": "new\n"})
+    items = rig.board(sid)["items"]
+    assert len(items) == 3 and {i["source"]["turn"] for i in items} == {1, 2}  # existing still update, none added
+    # a checkpoint whose tree is gone (or never existed) is skipped, never a 500
+    ghost = rig.session(rig.start)
+    rig.event(ghost, "turn.checkpoint", checkpoint=1, turn=1, tree="1" * 40, files=1, reason="turn_end")
+    assert rig.board(ghost)["items"] == []
+    with Session(rig.engine) as s:
+        assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=ghost)) == 1
+    # no start tree to compare the first checkpoint with: nothing is made
+    bare = rig.session(None)
+    rig.event(bare, "turn.checkpoint", checkpoint=1, turn=1, tree=rig.start, files=1, reason="turn_end")
+    assert rig.board(bare)["items"] == []
+
+
+def test_file_route(rig, story, monkeypatch):
+    sid, t1, t2 = story
+    r = rig.get(sid, "", path="art/sword.png", revision=t1)
+    assert r.status_code == 200 and r.content == PNG
+    assert r.headers["content-type"] == "image/png"
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["content-security-policy"] == "sandbox; default-src 'none'"
+    assert r.headers["content-disposition"] == "inline"
+    assert r.headers["cache-control"] == "private, max-age=3600"
+    assert rig.get(sid, "", path="art/sword.png", revision=t2).content == PNG + b"!"  # by tree: the old one is kept
+    assert rig.get(sid, "", path="models/sword.glb", revision=t1).headers["content-type"] == "model/gltf-binary"
+    for name, kind in (("icon.svg", "text/plain; charset=utf-8"), ("my notes.md", "text/plain; charset=utf-8"),
+                       ("src/main.py", "text/plain; charset=utf-8")):
+        r = rig.get(sid, "", path=name, revision=t1)
+        assert r.status_code == 200 and r.headers["content-type"] == kind, name
+    assert rig.get(sid, "", path="icon.svg", revision=t1).text == "<svg onload='alert(1)'/>"
+    assert rig.get(sid, "", path="keep.py", revision=rig.start).status_code == 200  # the start tree
+    assert rig.get(sid, "", path="keep.py", revision=rig.base).status_code == 200  # the base commit
+    # a revision the session did not record: another session's tree, a branch name, a commit, junk
+    other = rig.session(rig.start)
+    own = rig.turn(other, 1, "x", {"only-other.py": "1\n"})
+    assert rig.get(sid, "", path="only-other.py", revision=own).status_code == 404
+    assert rig.get(other, "", path="only-other.py", revision=own).status_code == 200
+    for revision in ("main", "HEAD", "refs/vf/checkpoints/x", "f" * 40, "", "-h", t1[:12], t1.upper()):
+        assert rig.get(sid, "", path="keep.py", revision=revision).status_code == 404, revision
+    # paths: traversal, anchors, devices, globs, directories, missing, absent in that tree
+    for bad in ("../keep.py", "art/../keep.py", "/keep.py", "\\keep.py", "art\\sword.png", "C:/x", "keep.py:stream",
+                "keep.py\x00", ".", "", "art", "art/", "./keep.py", "art//sword.png", "ke*.py", "?eep.py",
+                ":(glob)**/*.py", ".git/config", "nope.py", "old.txt", "x" * 1001):
+        assert rig.get(sid, "", path=bad, revision=t1 if bad != "old.txt" else t2).status_code == 404, repr(bad)
+    # protected and secret-looking paths are never served, although the tree holds them
+    assert rig.get(sid, "", path=".env", revision=t1).status_code == 404
+    assert rig.get(sid, "", path="deploy.ps1", revision=t1).status_code == 404
+    # too large; a tree object that is gone
+    monkeypatch.setattr(boards, "MAX_FILE_BYTES", 10)
+    r = rig.get(sid, "", path="art/sword.png", revision=t1)
+    assert r.status_code == 413 and r.json()["detail"]["code"] == "too_large"
+    assert rig.get(sid, "", path="keep.py", revision=rig.start).status_code == 413  # 14 bytes
+    monkeypatch.undo()
+    ghost = rig.session(rig.start)
+    rig.event(ghost, "turn.checkpoint", checkpoint=1, turn=1, tree="2" * 40, files=1, reason="turn_end")
+    assert rig.get(ghost, "", path="keep.py", revision="2" * 40).status_code == 404
+    # ownership and guard
+    assert rig.client.get(f"/api/projects/{rig.pid}/sessions/nope/files", params=dict(
+        path="keep.py", revision=t1)).status_code == 404
+    assert rig.client.get(f"/api/projects/nope/sessions/{sid}/files", params=dict(
+        path="keep.py", revision=t1)).status_code == 404
+    for tail in ("", "/diff"):
+        url = f"/api/projects/{rig.pid}/sessions/{sid}/files{tail}"
+        assert rig.client.get(url, params=dict(path="keep.py", revision=t1, to=t1),
+                              headers={"x-void-foundry": ""}).status_code == 403
+        assert rig.client.get(url, params=dict(path="keep.py", revision=t1, to=t1),
+                              headers={"origin": "http://evil.test"}).status_code == 403
+
+
+def test_diff_route(rig, story, monkeypatch):
+    sid, t1, t2 = story
+    r = rig.get(sid, "/diff", path="src/main.py", to=t2, **{"from": t1})
+    assert r.status_code == 200 and r.headers["content-type"] == "text/plain; charset=utf-8"
+    assert "-print(1)" in r.text and "+print(2)" in r.text and r.headers["x-content-type-options"] == "nosniff"
+    for source in ({}, {"from": ""}, {"from": "empty"}):  # added: against nothing
+        r = rig.get(sid, "/diff", path="src/main.py", to=t1, **source)
+        assert r.status_code == 200 and "+print(1)" in r.text and "new file mode" in r.text, source
+    r = rig.get(sid, "/diff", path="old.txt", to=t2, **{"from": rig.start})  # deleted
+    assert r.status_code == 200 and "-old text" in r.text and "deleted file mode" in r.text
+    r = rig.get(sid, "/diff", path="art/sword.png", to=t2, **{"from": t1})  # binary: no bytes in the diff
+    assert r.status_code == 200 and "Binary files" in r.text
+    # the same revision, path and secrecy rules
+    for params in (dict(path="src/main.py", to="f" * 40), dict(path="src/main.py", to=t2, **{"from": "main"}),
+                   dict(path="src/main.py", to="HEAD"), dict(path="../keep.py", to=t1), dict(path=".env", to=t1),
+                   dict(path="deploy.ps1", to=t1), dict(path="nope.py", to=t2, **{"from": t1}),
+                   dict(path="ke*.py", to=t1, **{"from": rig.start})):
+        assert rig.get(sid, "/diff", **params).status_code == 404, params
+    assert rig.client.get(f"/api/projects/{rig.pid}/sessions/{sid}/files/diff", params=dict(path="keep.py")
+                          ).status_code == 422  # `to` is required
+    # long diffs are cut, with a last line that says so
+    monkeypatch.setattr(boards, "MAX_DIFF_BYTES", 1000)
+    other = rig.session(rig.start)
+    tree = rig.turn(other, 1, "again", {"long.txt": "".join(f"line {i}\n" for i in range(2000))})
+    r = rig.get(other, "/diff", path="long.txt", to=tree)
+    assert r.status_code == 200 and r.text.rstrip("\n").endswith("[diff truncated]") and len(r.content) < 1100
+    monkeypatch.setattr(boards, "MAX_FILE_BYTES", 10)
+    assert rig.get(sid, "/diff", path="art/sword.png", to=t2, **{"from": t1}).status_code == 413

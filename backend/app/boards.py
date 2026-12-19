@@ -6,21 +6,151 @@ now; files and models from T-DIR-4). Items are never deleted: hiding is the dele
 sessions keep a rearrangeable board.
 """
 import json
+import logging
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from fastapi import Query, Response
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from . import database as db
 from .chat import guard
+from .gitsafe import GitError
+from .local import blob_info, changed_paths, path_diff, read_blob
+from .scope import protected
+from .worker import REV
+
+log = logging.getLogger(__name__)
 
 MAX_SCENE_BYTES = 1024 * 1024
 MAX_ITEMS = 500
 MAX_TEXT = 200_000
 INLINE_KINDS = ("note", "code", "diff", "document")
+
+# T-DIR-4: items made from changed files, and serving those files.
+MAX_AUTO_ITEMS = 300
+MAX_FILE_BYTES = 50 * 1024 * 1024  # the asset limit
+MAX_DIFF_BYTES = 2 * 1024 * 1024
+MAX_PROMPT = 2000
+GAP, CARD_HEIGHT = 24, 300  # a column is as wide as its cards (400), with a gap of 24 between columns
+MODEL_EXT = {".glb", ".gltf"}
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+DOCUMENT_EXT = {".md", ".markdown", ".txt"}
+CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".css", ".html", ".gd", ".gdshader", ".tscn", ".tres",
+            ".cs", ".cpp", ".h", ".rs", ".go", ".java", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sh", ".ps1",
+            ".sql", ".xml", ".svg"}
+SERVED_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+                ".webp": "image/webp", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json"}
+FILE_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'",
+                "Content-Disposition": "inline", "Cache-Control": "private, max-age=3600"}
+
+
+def kind_for(path: str) -> str | None:
+    ext = PurePosixPath(path).suffix.lower()
+    if ext in MODEL_EXT:
+        return "model"
+    if ext in IMAGE_EXT:
+        return "image"
+    if ext in DOCUMENT_EXT:
+        return "document"
+    return "code" if ext in CODE_EXT else None
+
+
+def checkpoints(s: Session, session_id: str) -> list[dict]:
+    """The session's recorded checkpoints in order, each with the prompt of the turn it closed."""
+    found, prompt = [], None
+    events = s.scalars(select(db.SessionEvent).filter_by(session_id=session_id)
+                       .where(db.SessionEvent.kind.in_(("message.sent", "turn.checkpoint")))
+                       .order_by(db.SessionEvent.sequence))
+    for event in events:
+        data = event.data if isinstance(event.data, dict) else {}
+        if event.kind == "message.sent":
+            text = data.get("text")
+            prompt = text[:MAX_PROMPT] if isinstance(text, str) else None
+        elif (isinstance(data.get("checkpoint"), int) and isinstance(data.get("tree"), str)
+              and REV.fullmatch(data["tree"])):
+            found.append(dict(number=data["checkpoint"], turn=data.get("turn") if isinstance(data.get("turn"), int)
+                              else None, tree=data["tree"], prompt=prompt))
+    return sorted(found, key=lambda c: c["number"])
+
+
+def derive(engine, session_id: str, repo) -> None:
+    """Turn checkpoints after `auto_checkpoint` into board items, in one transaction. The advance is a
+    compare-and-set: of two readers at once one wins and the other leaves its work, then re-reads."""
+    with Session(engine) as s:
+        row = s.get(db.AgentSession, session_id)
+        board = s.scalar(select(db.SessionBoard).filter_by(session_id=session_id))
+        last = board.auto_checkpoint if board else 0
+        cps = checkpoints(s, session_id)
+        start = row.start_tree if row else None
+    pending = [(i, c) for i, c in enumerate(cps) if c["number"] > last]
+    if not pending:
+        return
+    plan = []  # (checkpoint, previous tree, [(status, path)])
+    for i, c in pending:
+        previous = cps[i - 1]["tree"] if i else start
+        paths = []
+        if previous and REV.fullmatch(previous) and previous != c["tree"]:
+            try:
+                paths = changed_paths(repo, previous, c["tree"])
+            except (GitError, OSError, ValueError):
+                log.warning("board: checkpoint %s of session %s could not be compared", c["number"], session_id)
+        plan.append((c, previous, paths))
+    newest = max(c["number"] for _, c in pending)
+    with Session(engine) as s:
+        try:
+            if board is None:
+                s.add(db.SessionBoard(session_id=session_id, scene=[], revision=0, auto_checkpoint=0))
+                s.flush()
+            moved = s.execute(update(db.SessionBoard).where(
+                db.SessionBoard.session_id == session_id, db.SessionBoard.auto_checkpoint == last
+            ).values(auto_checkpoint=newest)).rowcount
+            if moved != 1:
+                s.rollback()
+                return
+            items = list(s.scalars(select(db.BoardItem).filter_by(session_id=session_id)))
+            by_key = {i.auto_key: i for i in items if i.auto_key}
+            right = max((i.x + i.width for i in items), default=None)
+            z = max((i.z for i in items), default=-1)
+            columns, warned = {}, False
+            for c, previous, paths in plan:
+                turn = c["turn"]
+                for status, path in paths:
+                    kind = kind_for(path)
+                    if kind is None or protected(path):
+                        continue
+                    content = dict(path=path, revision=c["tree"], previous=None if status == "A" else previous,
+                                   deleted=status == "D")
+                    source = dict(turn=turn, prompt=c["prompt"], path=path, revision=c["tree"])
+                    item = by_key.get(path)
+                    if item is not None:  # keeps its place, size and hidden state: only what it shows changes
+                        item.content, item.source, item.title = content, source, PurePosixPath(path).name
+                        continue
+                    if len(by_key) >= MAX_AUTO_ITEMS:
+                        if not warned:
+                            log.warning("board: session %s has %d automatic items; more are skipped",
+                                        session_id, MAX_AUTO_ITEMS)
+                            warned = True
+                        continue
+                    if turn not in columns:
+                        columns[turn] = [0.0 if right is None else right + GAP, 0.0]
+                    column = columns[turn]
+                    width = 360 if kind in ("model", "image") else 400
+                    z += 1
+                    item = db.BoardItem(session_id=session_id, kind=kind, title=PurePosixPath(path).name,
+                                        origin="auto", source=source, content=content, x=column[0], y=column[1],
+                                        width=width, height=CARD_HEIGHT, z=z, hidden=False, auto_key=path)
+                    column[1] += CARD_HEIGHT + GAP
+                    right = column[0] + width if right is None else max(right, column[0] + width)
+                    s.add(item)
+                    by_key[path] = item
+            s.commit()
+        except (IntegrityError, OperationalError):
+            s.rollback()  # another reader got there first: the caller re-reads what it wrote
 Number = Field(allow_inf_nan=False)
 
 
@@ -114,6 +244,11 @@ def router(engine):
     def read(request: Request, project_id: str, session_id: str):
         with Session(engine) as s:
             check(request, s, project_id, session_id)
+        try:  # T-DIR-4: automatic items from new checkpoints; a failure never fails the read
+            derive(engine, session_id, Path(request.app.state.active[project_id].root))
+        except Exception:  # noqa: BLE001
+            log.exception("board: automatic items could not be derived for session %s", session_id)
+        with Session(engine) as s:
             board = s.scalar(select(db.SessionBoard).filter_by(session_id=session_id))
             items = s.scalars(select(db.BoardItem).filter_by(session_id=session_id)
                               .order_by(db.BoardItem.z, db.BoardItem.created_at, db.BoardItem.id))
@@ -134,15 +269,17 @@ def router(engine):
             check(request, s, project_id, session_id)
             saved = False
             try:
-                if data.revision == 0:  # the unique session_id makes a second first save fail
+                # compare and set in one statement: of two saves from one revision, one matches
+                saved = s.execute(update(db.SessionBoard).where(
+                    db.SessionBoard.session_id == session_id, db.SessionBoard.revision == data.revision
+                ).values(scene=data.scene, viewport=viewport, revision=data.revision + 1,
+                         updated_at=db.now())).rowcount == 1
+                if not saved and data.revision == 0:
+                    # No row yet (a row made by automatic items has revision 0 and was updated above):
+                    # the unique session_id makes a second first save fail.
                     s.add(db.SessionBoard(session_id=session_id, scene=data.scene, viewport=viewport, revision=1))
                     s.flush()
                     saved = True
-                else:  # compare and set in one statement: of two saves from one revision, one matches
-                    saved = s.execute(update(db.SessionBoard).where(
-                        db.SessionBoard.session_id == session_id, db.SessionBoard.revision == data.revision
-                    ).values(scene=data.scene, viewport=viewport, revision=data.revision + 1,
-                             updated_at=db.now())).rowcount == 1
                 if saved:
                     s.commit()
             except IntegrityError:
@@ -186,4 +323,58 @@ def router(engine):
             s.commit()
             return item_view(row)
 
-    return api
+    files = APIRouter(prefix="/api/projects/{project_id}/sessions/{session_id}/files", dependencies=[Depends(guard)])
+
+    def session_revisions(request: Request, project_id: str, session_id: str) -> tuple[Path, set[str]]:
+        """The repository and the only revisions this session may read: its start tree, its base
+        revision and the trees of its own checkpoints. Anything else is a 404."""
+        with Session(engine) as s:
+            check(request, s, project_id, session_id)
+            row = s.get(db.AgentSession, session_id)
+            known = {row.start_tree, row.base_revision} | {c["tree"] for c in checkpoints(s, session_id)}
+        return Path(request.app.state.active[project_id].root), {r for r in known if r and REV.fullmatch(r)}
+
+    def file_info(root: Path, known: set[str], revision: str | None, path: str):
+        """(blob id, size) or None: a regular file, at a known revision, on a path nobody protects."""
+        if revision not in known or not isinstance(path, str) or protected(path):
+            return None
+        return blob_info(root, revision, path)
+
+    @files.get("")
+    def file_bytes(request: Request, project_id: str, session_id: str, path: str,
+                   revision: str):
+        root, known = session_revisions(request, project_id, session_id)
+        found = file_info(root, known, revision, path)
+        if found is None:
+            raise HTTPException(404)
+        oid, size = found
+        if size > MAX_FILE_BYTES:
+            raise HTTPException(413, dict(code="too_large", limit=MAX_FILE_BYTES))
+        try:
+            data = read_blob(root, oid, MAX_FILE_BYTES + 1)
+        except (GitError, OSError, ValueError):
+            raise HTTPException(404) from None
+        kind = SERVED_TYPES.get(PurePosixPath(path).suffix.lower(), "text/plain; charset=utf-8")
+        return Response(data, headers={**FILE_HEADERS, "Content-Type": kind})
+
+    @files.get("/diff")
+    def file_diff(request: Request, project_id: str, session_id: str, path: str,
+                  to: str, source: str = Query(default="", alias="from")):
+        root, known = session_revisions(request, project_id, session_id)
+        old = None if source in ("", "empty") else source
+        found = [file_info(root, known, rev, path) for rev in (old, to) if rev is not None]
+        if to not in known or (old is not None and old not in known) or not any(found):
+            raise HTTPException(404)
+        if any(f[1] > MAX_FILE_BYTES for f in found if f):
+            raise HTTPException(413, dict(code="too_large", limit=MAX_FILE_BYTES))
+        try:
+            data, cut = path_diff(root, old, to, path, MAX_DIFF_BYTES)
+        except (GitError, OSError, ValueError):
+            raise HTTPException(404) from None
+        text = data.decode("utf-8", errors="replace") + ("\n[diff truncated]\n" if cut else "")
+        return Response(text, headers={**FILE_HEADERS, "Content-Type": "text/plain; charset=utf-8"})
+
+    outer = APIRouter()
+    outer.include_router(api)
+    outer.include_router(files)
+    return outer
