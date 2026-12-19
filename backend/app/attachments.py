@@ -75,7 +75,7 @@ def process(declared: str, raw: bytes) -> Stored:
     if len(raw) > MAX_UPLOAD:
         raise AttachmentError(413, "too_large", "The image is larger than 5 MiB")
     try:
-        with Image.open(io.BytesIO(raw)) as probe:
+        with Image.open(io.BytesIO(raw), formats=list(MEDIA)) as probe:
             kind, size = probe.format, probe.size
             if kind not in MEDIA:
                 raise AttachmentError(422, "unsupported_image", "Only PNG, JPEG, WebP and GIF images are accepted")
@@ -84,26 +84,28 @@ def process(declared: str, raw: bytes) -> Stored:
             if max(size) > MAX_SIDE:
                 raise AttachmentError(413, "too_large", "The image is wider or taller than 8000 pixels")
             probe.seek(0)  # a GIF keeps only its first frame
+            alpha = probe.mode in ("RGBA", "LA", "PA") or "transparency" in probe.info
+            probe.draft("RGB", (LONGEST, LONGEST))  # JPEG: decode at a reduced scale (no-op for other formats)
             probe.load()
-            image = ImageOps.exif_transpose(probe)  # applies the orientation, then the metadata is dropped
-            alpha = image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info or "transparency" in probe.info
-            image = image.copy()
+            if probe.mode not in ("RGB", "RGBA", "L", "LA"):  # palette and the like resample badly
+                probe = probe.convert("RGBA" if alpha else "RGB")
+            probe.thumbnail((LONGEST, LONGEST), Image.Resampling.LANCZOS)  # in place: no second full-size copy
+            image = ImageOps.exif_transpose(probe)  # applies the orientation; metadata is dropped on encode
     except AttachmentError:
         raise
     except Exception:  # noqa: BLE001 - Pillow raises many types for hostile or truncated files
         raise AttachmentError(422, "unsupported_image", "The file is not a supported image") from None
-    # Scale down to the longest side, and further if the result would not fit one message.
-    limit = LONGEST
-    quality = JPEG_QUALITY
+    # The image is now at most 1568 px. If the result would not fit one message, shrink it further, each
+    # step from the previous (already small) result.
+    limit, quality = LONGEST, JPEG_QUALITY
     while True:
-        scaled = image.copy()
-        scaled.thumbnail((limit, limit), Image.Resampling.LANCZOS)
-        media, data = encode(scaled, alpha, quality)
+        media, data = encode(image, alpha, quality)
         if len(data) <= MAX_TOTAL:
-            return Stored(media, data, digest(data), *scaled.size)
+            return Stored(media, data, digest(data), *image.size)
         if limit <= 64:
             raise AttachmentError(413, "too_large", "The image is too large to send after re-encoding")
         limit = int(limit * 0.75)
+        image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
 
 
 class Storage:

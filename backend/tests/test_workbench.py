@@ -409,3 +409,27 @@ def test_images_unsupported_and_busy(workbench, monkeypatch):
     refused = client.post(other + "/messages", json={"text": "Look", "attachments": ["x"]})
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "images_unsupported"
     assert client.post(other + "/messages", json={"text": "Plain"}).json()["outcome"] == "completed"
+
+
+def test_upload_holds_the_session_and_refuses_an_oversized_body(workbench, monkeypatch):
+    client, base, _ = workbench
+    url, row = create(client, base)
+    manager = client.app.state.sessions
+    during = {}
+
+    def slow(sid, media_type, data, name):
+        # While an upload runs, the session is reserved: a send or end is refused as busy.
+        during["send"] = client.post(url + "/messages", json={"text": "Meanwhile"})
+        during["end"] = client.post(url + "/end", json={"outcome": "discard"})
+        return dict(attachment_id="x")
+
+    monkeypatch.setattr(manager, "upload_image", slow)
+    assert client.post(url + "/attachments", json={"media_type": "image/png", "data": png((1, 1, 1))}).status_code == 201
+    assert [during[k].status_code for k in ("send", "end")] == [409, 409]
+    assert [during[k].json()["detail"]["code"] for k in ("send", "end")] == ["busy", "busy"]
+    monkeypatch.undo()
+    # The reservation is released: the session is usable, and an oversized body is refused unparsed.
+    huge = '{"media_type": "image/png", "data": "' + "A" * 7_000_000 + '"}'
+    refused = client.post(url + "/attachments", content=huge, headers={"content-type": "application/json"})
+    assert refused.status_code == 413 and refused.json()["detail"]["code"] == "too_large"
+    assert client.post(url + "/messages", json={"text": "After"}).status_code == 200

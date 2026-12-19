@@ -116,3 +116,24 @@ def test_storage_is_content_addressed_atomic_and_verified(tmp_path):
     assert storage.load(stored.sha256, stored.media_type) is None
     assert storage.load("../" * 20 + "x" * 40, "image/jpeg") is None
     assert storage.load(stored.sha256, "image/gif") is None
+
+
+def test_shrinking_works_on_the_same_small_image_not_the_full_size_original(monkeypatch):
+    seen = []
+    real = at.encode
+
+    def spy(image, alpha, quality=at.JPEG_QUALITY):
+        seen.append((id(image), image.size))
+        return real(image, alpha, quality)
+
+    monkeypatch.setattr(at, "encode", spy)
+    at.process("image/png", noise((1200, 1200)))
+    assert len(seen) > 1 and len({i for i, _ in seen}) == 1  # one object, resized in place
+    assert all(a[1][0] > b[1][0] for a, b in zip(seen, seen[1:]))
+
+
+def test_jpeg_is_decoded_at_reduced_scale_and_other_formats_are_not_parsed():
+    stored = at.process("image/jpeg", image_bytes("JPEG", size=(6000, 4000)))
+    assert (stored.width, stored.height) == (1568, 1045)
+    assert refused("image/png", b"%PDF-1.4 not an image") == (422, "unsupported_image")
+    assert refused("image/png", b"BM" + b"\0" * 60) == (422, "unsupported_image")
