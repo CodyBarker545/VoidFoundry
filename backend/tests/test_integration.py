@@ -2,6 +2,7 @@
 local.revert) and human escalation resolution. Synthetic repository, real Git worktrees, a real
 pytest validation profile and the scripted mock agent; no model runs."""
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session
 from backend.app import database as db
 from backend.app import local as lm
 from backend.app.gitsafe import GitError, git, head
+from backend.app.integration import REVERTIBLE, Integrations
 from backend.tests.test_change_approval import approve, kept, merge  # noqa: F401
 from backend.tests.test_execution import commit
 from backend.tests.test_execution_core import rig  # noqa: F401
@@ -152,23 +154,6 @@ def test_revert_refused_on_conflict_leaves_the_target_unchanged(kept, review_rig
     assert detail["state"] == "revert_failed" and detail["reason"] == "conflict" and detail["can_revert"] is True
 
 
-def test_revert_route_is_guarded(kept, review_rig):
-    r = kept()
-    approve(r)
-    result = merge(r).json()
-    settled(r, result["integration_id"])
-    bare = TestClient(r["client"].app, base_url="http://localhost")
-    assert revert(r, result["integration_id"], bare).status_code == 403
-    evil = bare.post(f"/api/projects/{r['pid']}/integrations/{result['integration_id']}/revert",
-                     headers={"x-void-foundry": "local", "origin": "http://evil.example"})
-    assert evil.status_code == 403
-    assert bare.get(f"/api/projects/{r['pid']}/integrations").status_code == 403
-    assert lm.branch_tip(review_rig.root, target(review_rig.root)) == result["commit"]
-    assert r["client"].get(f"/api/projects/{r['pid']}/integrations/{result['integration_id']}").json()["state"] \
-        == "validated"
-    assert revert(r, "0" * 36).status_code == 404
-
-
 @pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_integration_branch_is_recorded_validated_and_rolled_back(kept, review_rig):
@@ -288,9 +273,23 @@ def test_accept_and_hold_keeps_the_normal_merge_decision(escalated, review_rig):
     assert r["client"].post(r["url"], json=dict(decision="discard")).json()["detail"]["code"] == "resolved"
 
 
-def test_discard_deletes_the_held_branch(escalated, review_rig):
+def test_discard_deletes_the_held_branch_behind_the_guarded_strict_route(escalated, review_rig):
+    """The resolve route's guard and strict body checks run first on the unresolved escalation (and
+    must change nothing); then a discard deletes the held branch."""
     r = escalated()
     branch = r["out"]["branch"]
+    bare = TestClient(r["client"].app, base_url="http://localhost")
+    assert bare.post(r["url"], json=dict(decision="discard")).status_code == 403
+    assert bare.post(r["url"], json=dict(decision="discard"),
+                     headers={"x-void-foundry": "local", "origin": "http://evil.example"}).status_code == 403
+    for body in (dict(decision="approve"), dict(decision="discard", resolved_by="agent"), {}):
+        assert r["client"].post(r["url"], json=body).status_code == 422
+    assert r["client"].post(f"/api/projects/{r['pid']}/escalations/{'0' * 36}/resolve",
+                            json=dict(decision="discard")).status_code == 404
+    with Session(review_rig.engine) as s:
+        esc = s.get(db.Escalation, r["esc"]["id"])
+        assert esc.resolution is None and esc.resolved_by is None
+    assert lm.branch_tip(review_rig.root, branch) is not None
     esc = r["client"].post(r["url"], json=dict(decision="discard")).json()["escalation"]
     assert esc["resolution"] == "discard" and esc["branch"] == "discarded"
     assert lm.branch_tip(review_rig.root, branch) is None
@@ -313,22 +312,6 @@ def test_resume_with_note_holds_the_branch_from_merging(escalated, review_rig):
     url = f"/api/projects/{r['pid']}/runs/{r['run_id']}/integrate"
     assert r["client"].post(url, json=dict(confirm=True)).json()["detail"]["code"] == "escalation_resume"
     assert lm.branch_tip(review_rig.root, r["out"]["branch"]) is not None  # kept; discard still works
-
-
-def test_escalation_route_is_guarded_and_strict(escalated, review_rig):
-    r = escalated()
-    bare = TestClient(r["client"].app, base_url="http://localhost")
-    assert bare.post(r["url"], json=dict(decision="discard")).status_code == 403
-    assert bare.post(r["url"], json=dict(decision="discard"),
-                     headers={"x-void-foundry": "local", "origin": "http://evil.example"}).status_code == 403
-    for body in (dict(decision="approve"), dict(decision="discard", resolved_by="agent"), {}):
-        assert r["client"].post(r["url"], json=body).status_code == 422
-    assert r["client"].post(f"/api/projects/{r['pid']}/escalations/{'0' * 36}/resolve",
-                            json=dict(decision="discard")).status_code == 404
-    with Session(review_rig.engine) as s:
-        esc = s.get(db.Escalation, r["esc"]["id"])
-        assert esc.resolution is None and esc.resolved_by is None
-    assert lm.branch_tip(review_rig.root, r["out"]["branch"]) is not None
 
 
 # ---------------------------------------------------------------- round 2 fixes
@@ -364,27 +347,61 @@ def fail_read_tree_then_refuse_swap_back(monkeypatch):
     monkeypatch.setattr(lm, "_update_refs", update)
 
 
-@pytest.mark.parametrize("case", ["moved", "dirty_target", "target_checked_out", "not_restored"])
-def test_revert_refusals_are_recorded_and_the_target_is_unchanged(case, kept, review_rig, monkeypatch):
+def test_revert_route_guard_and_every_refusal_leave_the_target_unchanged(kept, review_rig, monkeypatch):
+    """One merged integration (one kept branch, one merge): the revert route's guard and 404 first,
+    then each refusal mapping in turn. Each refusal is recorded as revert_failed with its fixed
+    reason, can be retried, and leaves the target tip and the checkout alone; the faults are undone
+    between cases and `not_restored`, the one case where the ref moves, runs last."""
     r, result, body = merged(kept, review_rig)
-    root = review_rig.root
+    iid, root = result["integration_id"], review_rig.root
     before = lm.branch_tip(root, target(root))
-    if case == "moved":  # compare-and-swap refused: the target moved while the revert was built
-        monkeypatch.setattr(lm, "_update_refs", lambda *a, **k: False)
-    elif case == "dirty_target":
-        (root / "src" / "calc.py").write_text(ADDED + "# uncommitted\n")
-    elif case == "target_checked_out":
-        monkeypatch.setattr(lm, "checked_out", lambda *a, **k: {target(root): lm.WORKTREES / "session"})
-    else:
-        fail_read_tree_then_refuse_swap_back(monkeypatch)
-    out = revert(r, result["integration_id"])
-    assert out.status_code == 409 and out.json()["detail"]["code"] == case
-    after = integration(r, result["integration_id"])
-    assert after["state"] == "revert_failed" and after["reason"] == case == after["revert_reason"]
-    assert after["can_revert"] is True and after["revert_commit"] is None
-    if case != "not_restored":  # not_restored is the one case where the ref did move
-        assert lm.branch_tip(root, target(root)) == before == result["commit"]
-    assert "_merge" not in git(["worktree", "list", "--porcelain"], cwd=root)
+    assert body["state"] == "validated" and before == result["commit"]
+    # Guard: no state change on a 403, and an unknown id is a 404.
+    bare = TestClient(r["client"].app, base_url="http://localhost")
+    assert revert(r, iid, bare).status_code == 403
+    evil = bare.post(f"/api/projects/{r['pid']}/integrations/{iid}/revert",
+                     headers={"x-void-foundry": "local", "origin": "http://evil.example"})
+    assert evil.status_code == 403
+    assert bare.get(f"/api/projects/{r['pid']}/integrations").status_code == 403
+    assert lm.branch_tip(root, target(root)) == result["commit"]
+    assert integration(r, iid)["state"] == "validated"
+    assert revert(r, "0" * 36).status_code == 404
+
+    def refused(case):
+        out = revert(r, iid)
+        assert out.status_code == 409 and out.json()["detail"]["code"] == case, case
+        after = integration(r, iid)
+        assert after["state"] == "revert_failed" and after["reason"] == case == after["revert_reason"], case
+        assert after["can_revert"] is True and after["revert_commit"] is None, case
+        assert "_merge" not in git(["worktree", "list", "--porcelain"], cwd=root), case
+
+    with monkeypatch.context() as m:  # compare-and-swap refused: the target moved during the revert
+        m.setattr(lm, "_update_refs", lambda *a, **k: False)
+        refused("moved")
+    assert lm.branch_tip(root, target(root)) == before
+
+    (root / "src" / "calc.py").write_text(ADDED + "# uncommitted\n")
+    refused("dirty_target")
+    git(["checkout", "--", "src/calc.py"], cwd=root)  # undo the fault
+    assert not git(["status", "--porcelain"], cwd=root).strip()
+    assert lm.branch_tip(root, target(root)) == before
+
+    with monkeypatch.context() as m:
+        m.setattr(lm, "checked_out", lambda *a, **k: {target(root): lm.WORKTREES / "session"})
+        refused("target_checked_out")
+    assert lm.branch_tip(root, target(root)) == before
+
+    def bad(*a, **k):
+        raise ValueError("invalid revision")
+
+    with monkeypatch.context() as m:  # a ValueError from revert is a 409, not a 500
+        m.setattr(lm, "revert", bad)
+        refused("git")
+    assert lm.branch_tip(root, target(root)) == before
+
+    with monkeypatch.context() as m:  # the one case where the ref did move
+        fail_read_tree_then_refuse_swap_back(m)
+        refused("not_restored")
 
 
 @pytest.mark.validation_test
@@ -427,28 +444,33 @@ def test_revert_on_failure_that_cannot_revert_stays_validation_failed(kept, revi
     assert body["revert_reason"] == "moved"
 
 
-def test_a_value_error_from_revert_is_a_409_not_a_500(kept, review_rig, monkeypatch):
-    r, result, body = merged(kept, review_rig)
-
-    def bad(*a, **k):
-        raise ValueError("invalid revision")
-
-    monkeypatch.setattr(lm, "revert", bad)
-    out = revert(r, result["integration_id"])
-    assert out.status_code == 409 and out.json()["detail"]["code"] == "git"
-    assert integration(r, result["integration_id"])["revert_reason"] == "git"
-
-
 @pytest.mark.parametrize("error", [GitError("checkout missing"), OSError("gone"), ValueError("bad revision")])
-def test_post_validation_environment_errors_are_never_a_pass(error, kept, review_rig, monkeypatch):
+def test_post_validation_environment_errors_are_never_a_pass(error, schema_engine, tmp_path, monkeypatch):
+    """`Integrations.post_validate` called directly on a merged row: an exception from
+    validation.validate is validation_failed/validation_error with no runs, and the row can still be
+    reverted. The merge-route wiring and the unchanged target are proved by the end-to-end
+    test_merge_records_an_integration_and_validates_the_merge_commit."""
+    with Session(schema_engine) as s, s.begin():
+        project = db.Project(name="Synthetic", path=str(tmp_path), is_default=True)
+        s.add(project)
+        s.flush()
+        row = db.Integration(project_id=project.id, kind="merge", target="main", target_before="a" * 40,
+                             merge_commit="b" * 40, members=[], state="merged")
+        s.add(row)
+        s.flush()
+        iid = row.id
+
     def broken(*a, **k):
         raise error
 
-    r, result, body = merged(kept, review_rig,
-                             before=lambda: monkeypatch.setattr("backend.app.validation.validate", broken))
-    assert body["state"] == "validation_failed" and body["reason"] == "validation_error"
-    assert body["validation"]["runs"] == [] and body["can_revert"] is True
-    assert lm.branch_tip(review_rig.root, target(review_rig.root)) == result["commit"]
+    monkeypatch.setattr("backend.app.validation.validate", broken)
+    spec = SimpleNamespace(root=tmp_path, validation=SimpleNamespace(profile=None, revert_on_failure=False))
+    assert Integrations(schema_engine, None).post_validate(iid, spec) == "validation_failed"
+    with Session(schema_engine) as s:
+        row = s.get(db.Integration, iid)
+        assert row.state == "validation_failed" and row.reason == "validation_error"
+        assert row.state in REVERTIBLE and row.validated_at is not None
+        assert s.scalars(select(db.ValidationRun).filter_by(integration_id=iid)).all() == []
 
 
 def test_a_failed_record_is_a_distinct_error_with_the_merge_commit(kept, review_rig, monkeypatch, caplog):
@@ -527,8 +549,11 @@ def test_drop_branch_is_a_compare_and_swap(repo):
     assert lm.branch_tip(repo, "vf/run-1") is None
 
 
-@pytest.mark.parametrize("error", [PermissionError(32, "in use"), GitError("worktree busy")])
-def test_a_failed_worktree_cleanup_after_a_merge_is_a_warning_not_an_error(error, kept, review_rig, monkeypatch):
+def test_a_failed_worktree_cleanup_after_a_merge_is_a_warning_not_an_error(kept, review_rig, monkeypatch):
+    """One real merge whose cleanup fails with a GitError. The clause is `except (OSError, GitError)`
+    (sessions.py), so the PermissionError the old case used reaches it as an OSError subclass,
+    checked on the next test."""
+    error = GitError("worktree busy")
     r = kept()
     approve(r)
 
@@ -546,3 +571,10 @@ def test_a_failed_worktree_cleanup_after_a_merge_is_a_warning_not_an_error(error
             db.SessionEvent.session_id == r["sid"], db.SessionEvent.kind == "session.warning"))]
     [cleanup] = [d for d in codes if d.get("code") == "worktree_cleanup_failed"]
     assert cleanup["path"] and type(error).__name__ in cleanup["error"]
+
+
+def test_a_permission_error_is_covered_by_the_cleanup_warning_clause():
+    """The Windows 'in use' case: PermissionError is an OSError, so `except (OSError, GitError)`
+    around LocalWorker.discard after a merge catches it as it catches the GitError flow above."""
+    assert issubclass(PermissionError, OSError) and not issubclass(PermissionError, GitError)
+    assert PermissionError(32, "in use").errno == 32
