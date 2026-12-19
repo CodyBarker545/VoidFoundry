@@ -133,7 +133,57 @@ def test_shrinking_works_on_the_same_small_image_not_the_full_size_original(monk
 
 
 def test_jpeg_is_decoded_at_reduced_scale_and_other_formats_are_not_parsed():
-    stored = at.process("image/jpeg", image_bytes("JPEG", size=(6000, 4000)))
-    assert (stored.width, stored.height) == (1568, 1045)
+    stored = at.process("image/jpeg", image_bytes("JPEG", size=(4000, 3000)))
+    assert (stored.width, stored.height) == (1568, 1176)
     assert refused("image/png", b"%PDF-1.4 not an image") == (422, "unsupported_image")
     assert refused("image/png", b"BM" + b"\0" * 60) == (422, "unsupported_image")
+
+
+def test_pixel_cap_accepts_the_exact_limit_and_refuses_one_pixel_over_before_any_decoding(monkeypatch):
+    limit = image_bytes("PNG", size=(4096, 4096), mode="L", color=0)  # solid greyscale: tiny bytes, 16,777,216 pixels
+    over = image_bytes("PNG", size=(4097, 4096), mode="L", color=0)
+    assert at.MAX_PIXELS == 4096 * 4096 and len(limit) < 100_000 and len(over) < 100_000
+
+    def no_decoding(self, *args):
+        pytest.fail("decoded before the size check")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("PIL.ImageFile.ImageFile.load", no_decoding)
+        with pytest.raises(at.AttachmentError) as caught:
+            at.process("image/png", over)
+    assert (caught.value.status, caught.value.code) == (413, "too_large")
+    assert "4097 x 4096" in caught.value.detail and "16,777,216" in caught.value.detail
+    assert "Resize" in caught.value.detail
+    assert at.process("image/png", limit).width == 1568  # exactly at the limit: accepted and processed
+
+
+def test_sixteen_bit_greyscale_is_scaled_to_eight_bits_not_clipped():
+    out = io.BytesIO()
+    Image.new("I;16", (20, 10), 40000).save(out, "PNG")  # clipping to 8 bits would give white
+    stored = at.process("image/png", out.getvalue())
+    value = Image.open(io.BytesIO(stored.data)).convert("L").getpixel((5, 5))
+    assert abs(value - 40000 / 256) <= 3
+
+
+def test_save_repairs_a_corrupt_file_and_start_removes_old_temporary_files(tmp_path):
+    import os
+    import time
+    root = tmp_path / "attachments"
+    storage = at.Storage(root)
+    stored = at.process("image/png", image_bytes("PNG"))
+    storage.save(stored)
+    target = root / f"{stored.sha256}.jpg"
+    target.write_bytes(b"corrupt")
+    assert storage.load(stored.sha256, stored.media_type) is None
+    storage.save(stored)  # a file that does not match its hash is replaced
+    assert storage.load(stored.sha256, stored.media_type) == stored.data
+    assert [p.name for p in root.iterdir()] == [target.name]  # no temporary file is left
+    old, fresh, other = root / "save-old.tmp", root / "save-new.tmp", root / "notes.tmp"
+    for leftover in (old, fresh, other):
+        leftover.write_bytes(b"x")
+    past = time.time() - 3600
+    os.utime(old, (past, past))
+    os.utime(other, (past, past))
+    at.Storage.swept.discard(root)
+    at.Storage(root)
+    assert not old.exists() and fresh.exists() and other.exists()  # only old save-*.tmp files, only in this folder

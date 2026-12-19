@@ -215,7 +215,11 @@ def router(engine):
         manager = request.app.state.sessions
         limit = MAX_BASE64 + 4096  # base64 plus the JSON around it
         too_large = HTTPException(413, dict(code="too_large", detail="The image is larger than 5 MiB"))
-        if int(request.headers.get("content-length") or 0) > limit:
+        try:
+            declared = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            declared = 0  # unparseable: the streamed body cap below still applies
+        if declared > limit:
             raise too_large
         body = bytearray()
         async for chunk in request.stream():
@@ -225,7 +229,7 @@ def router(engine):
         try:
             data = Upload.model_validate_json(bytes(body))
         except ValidationError as exc:
-            raise HTTPException(422, json.loads(exc.json(include_url=False, include_context=False))) from None
+            raise HTTPException(422, json.loads(exc.json(include_url=False, include_context=False, include_input=False))) from None
 
         def run():
             with lock:
@@ -251,7 +255,8 @@ def router(engine):
         found = manager.stored_image(sid, attachment_id)
         if found is None:
             raise HTTPException(404)
-        return Response(found[1], media_type=found[0], headers={"X-Content-Type-Options": "nosniff"})
+        return Response(found[1], media_type=found[0], headers={"X-Content-Type-Options": "nosniff",
+                                                                         "Cache-Control": "private, max-age=3600"})
 
     @api.post("/{sid}/approvals/{approval_id}")
     def resolve(request: Request, project_id: str, sid: str, approval_id: str, data: Approval, spec=Depends(project)):

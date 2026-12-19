@@ -47,6 +47,9 @@ class MockAdapter:
         self.pending.append((attachment_id, media_type, content))
         self.received.append((attachment_id, media_type, content))
 
+    def clear_images(self):
+        self.pending.clear()
+
     def _gated(self, ctx, kind, details):
         """None if the action may proceed, else the refusal reason."""
         if ctx.mode == "plan":
