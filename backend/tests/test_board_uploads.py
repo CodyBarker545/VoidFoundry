@@ -75,7 +75,7 @@ def jpeg_with_exif():
 
 def test_each_type_is_stored_and_served_with_the_safe_headers(rig):
     c = rig["client"]
-    cases = [("sprite.png", png(), "image/jpeg", "image"),  # opaque: the attachment pipeline stores JPEG
+    cases = [("sprite.png", png(), "image/png", "image"),
              ("alpha.png", alpha_png(), "image/png", "image"), ("photo.jpg", jpeg_with_exif(), "image/jpeg", "image"),
              ("model.glb", GLB, "model/gltf-binary", "model"), ("notes.md", "# héllo\n".encode(), "text/markdown", "document"),
              ("plain.txt", b"just text", "text/plain", "document")]
@@ -108,18 +108,62 @@ def test_each_type_is_stored_and_served_with_the_safe_headers(rig):
         == ["sprite.png", "alpha.png"]
 
 
-def test_images_are_re_encoded_without_metadata(rig):
+def stored(rig, item):
+    return rig["client"].get(url(rig, "a", f"/{item['content']['upload']}")).content
+
+
+def test_images_keep_type_and_size_and_lose_their_metadata(rig):
     secret = "SECRET-TEXT-CHUNK"
     original = png(Comment=secret)
     assert secret.encode() in original
     item = send(rig, "image/png", "m.png", original).json()
-    kept = rig["client"].get(url(rig, "a", f"/{item['content']['upload']}")).content
-    assert secret.encode() not in kept and Image.open(io.BytesIO(kept)).size == (40, 30)
-    jpg = jpeg_with_exif()
-    assert b"SECRET-CAMERA-NOTE" in jpg
-    item = send(rig, "image/jpeg", "m.jpg", jpg).json()
-    kept = rig["client"].get(url(rig, "a", f"/{item['content']['upload']}")).content
-    assert b"SECRET-CAMERA-NOTE" not in kept and not Image.open(io.BytesIO(kept)).getexif()
+    kept = stored(rig, item)
+    assert item["content"]["media_type"] == "image/png" and secret.encode() not in kept
+    assert Image.open(io.BytesIO(kept)).format == "PNG" and Image.open(io.BytesIO(kept)).size == (40, 30)
+    big = io.BytesIO()
+    Image.new("RGB", (3000, 2000), (5, 5, 5)).save(big, "JPEG", exif=exif_of("SECRET-CAMERA-NOTE"))
+    item = send(rig, "image/jpeg", "big.jpg", big.getvalue()).json()
+    kept = stored(rig, item)
+    image = Image.open(io.BytesIO(kept))
+    assert item["content"]["media_type"] == "image/jpeg" and image.format == "JPEG" and image.size == (3000, 2000)  # not scaled
+    assert b"SECRET-CAMERA-NOTE" not in kept and not image.getexif() and "icc_profile" not in image.info
+    # alpha stays, in the same format
+    item = send(rig, "image/png", "alpha.png", alpha_png()).json()
+    assert Image.open(io.BytesIO(stored(rig, item))).mode == "RGBA" and item["content"]["media_type"] == "image/png"
+
+
+def exif_of(note, orientation=None):
+    exif = Image.Exif()
+    exif[0x010E] = note
+    if orientation:
+        exif[0x0112] = orientation
+    return exif
+
+
+def test_exif_orientation_is_applied_before_it_is_dropped(rig):
+    out = io.BytesIO()
+    Image.new("RGB", (60, 20), (1, 2, 3)).save(out, "JPEG", exif=exif_of("N", orientation=6))  # rotate 90 clockwise
+    item = send(rig, "image/jpeg", "turned.jpg", out.getvalue()).json()
+    image = Image.open(io.BytesIO(stored(rig, item)))
+    assert image.size == (20, 60) and not image.getexif()
+
+
+def test_animations_keep_every_frame(rig):
+    frames = [Image.new("RGB", (16, 16), color) for color in ((255, 0, 0), (0, 255, 0), (0, 0, 255))]
+    for kind, name in (("GIF", "a.gif"), ("WEBP", "a.webp")):
+        out = io.BytesIO()
+        frames[0].save(out, kind, save_all=True, append_images=frames[1:], duration=[50, 60, 70], loop=0)
+        item = send(rig, "image/x", name, out.getvalue()).json()
+        image = Image.open(io.BytesIO(stored(rig, item)))
+        assert image.format == kind and image.n_frames == 3 and image.size == (16, 16), kind
+
+
+def test_too_many_pixels_is_refused(rig):
+    out = io.BytesIO()
+    Image.new("L", (8000, 6300)).save(out, "PNG")  # 50.4 megapixels, a few KiB
+    assert len(out.getvalue()) < 1_000_000
+    r = send(rig, "image/png", "huge.png", out.getvalue())
+    assert r.status_code == 413 and r.json()["detail"]["code"] == "too_many_pixels"
 
 
 def test_what_is_refused(rig):

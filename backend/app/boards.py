@@ -5,6 +5,7 @@ revision so a stale tab cannot overwrite a newer save) and item cards (notes, co
 now; files and models from T-DIR-4). Items are never deleted: hiding is the delete. Past (ended)
 sessions keep a rearrangeable board.
 """
+import io
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from PIL import Image, ImageOps, ImageSequence
 from sqlalchemy import select, update
 from fastapi import Query, Response
 from fastapi.concurrency import run_in_threadpool
@@ -102,7 +104,7 @@ def post_card(data: dict, c: dict, start: str | None):
         if not origin or not REV.fullmatch(origin) or protected(fields["before"]) or protected(fields["after"]):
             return None
         source["path"] = fields["after"]
-        return ("compare", title, dict(before=dict(path=fields["before"], revision=origin),
+        return ("compare", title, dict(before=dict(path=fields["before"], revision=origin), before_from=fields["before_from"],
                                        after=dict(path=fields["after"], revision=tree)), source)
     if "text" in fields:
         return "note", title, dict(text=fields["text"]), source
@@ -435,19 +437,63 @@ class UploadStorage:
         return data if attachments.digest(data) == sha256 else None
 
 
+MAX_IMAGE_PIXELS = 50_000_000  # width x height, read from the header before anything is decoded
+MAX_FRAME_PIXELS = 200_000_000  # all frames of an animation together
+IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/gif": "GIF", "image/webp": "WEBP"}
+
+
+def clean_image(media: str, raw: bytes) -> bytes:
+    """The same image, in the same format and at its original size, without metadata (EXIF, ICC, text
+    chunks, comments): the EXIF orientation is applied first, alpha is kept, and an animation keeps all
+    its frames. UploadError 413 above 50 megapixels, 415 for anything Pillow cannot read."""
+    kind = IMAGE_FORMATS[media]
+    try:
+        with Image.open(io.BytesIO(raw), formats=[kind]) as image:
+            if image.format != kind:
+                raise UploadError(415, "type_mismatch")
+            if image.size[0] * image.size[1] > MAX_IMAGE_PIXELS:
+                raise UploadError(413, "too_many_pixels")
+            count = getattr(image, "n_frames", 1)
+            out = io.BytesIO()
+            if count > 1:
+                if image.size[0] * image.size[1] * count > MAX_FRAME_PIXELS:
+                    raise UploadError(413, "too_many_pixels")
+                frames = [f.copy() for f in ImageSequence.Iterator(image)]
+                options = dict(save_all=True, append_images=frames[1:], loop=image.info.get("loop", 0),
+                               duration=[f.info.get("duration", 100) for f in frames])
+                if kind == "WEBP":
+                    options["lossless"] = True
+                frames[0].save(out, kind, **options)
+                return out.getvalue()
+            image.load()
+            upright = ImageOps.exif_transpose(image)
+            turned = upright is not image
+            if kind == "PNG" and upright.mode == "P" and "transparency" in upright.info:
+                upright = upright.convert("RGBA")
+            transparency = upright.info.get("transparency") if kind == "GIF" else None
+            upright.info.clear()
+            if kind == "JPEG":
+                options = dict(quality=95) if turned else dict(quality="keep", subsampling="keep")
+                upright.save(out, "JPEG", **options)
+            elif kind == "PNG":
+                upright.save(out, "PNG", optimize=True)
+            elif kind == "WEBP":
+                upright.save(out, "WEBP", lossless=True)
+            else:
+                upright.save(out, "GIF", **({} if transparency is None else dict(transparency=transparency)))
+            return out.getvalue()
+    except UploadError:
+        raise
+    except Image.DecompressionBombError:
+        raise UploadError(413, "too_many_pixels") from None
+    except Exception:  # noqa: BLE001 - Pillow raises many types for hostile or truncated files
+        raise UploadError(415, "unsupported_type") from None
+
+
 def prepare_upload(name: str, raw: bytes) -> tuple[str, bytes]:
-    """(media type, bytes to store). Images go through the attachment pipeline, which drops EXIF, ICC
-    profiles and text chunks (and every GIF frame after the first); one the pipeline will not take for
-    size alone is kept as uploaded, since it was proven to be an image by its first bytes."""
+    """(media type, bytes to store): images are cleaned of metadata at full quality, everything else as sent."""
     media = sniff(name, raw)
-    if media.startswith("image/"):
-        try:
-            stored = attachments.process(media, raw)
-            return stored.media_type, stored.data
-        except attachments.AttachmentError as exc:
-            if exc.status != 413:
-                raise UploadError(415, "unsupported_type") from None
-    return media, raw
+    return (media, clean_image(media, raw)) if media in IMAGE_FORMATS else (media, raw)
 
 
 def router(engine):

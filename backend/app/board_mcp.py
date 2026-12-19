@@ -11,7 +11,7 @@ import sys
 TOOLS = ("show_on_board", "show_comparison")
 KINDS = ("note", "code", "document", "image", "model")
 FROM = ("now", "session_start")
-MAX_TITLE, MAX_TEXT, MAX_PATH = 200, 20_000, 1000
+MAX_TITLE, MAX_TEXT, MAX_PATH = 200, 8000, 1000  # text: what events.bounded keeps, so nothing is cut silently
 PROTOCOL = "2024-11-05"
 WHERE = ("The item appears on the human's board after the current turn. Paths are relative to the working "
          "folder and use '/'. Files must not be git-ignored, or they cannot be shown.")

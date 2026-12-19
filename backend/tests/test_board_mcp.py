@@ -69,7 +69,7 @@ def test_handshake_and_tool_list(server):
     assert set(board["inputSchema"]["properties"]) == {"title", "path", "text", "kind"}
     assert board["inputSchema"]["properties"]["kind"]["enum"] == ["note", "code", "document", "image", "model"]
     assert board["inputSchema"]["properties"]["title"]["maxLength"] == 200
-    assert board["inputSchema"]["properties"]["text"]["maxLength"] == 20000
+    assert board["inputSchema"]["properties"]["text"]["maxLength"] == 8000
     assert compare["inputSchema"]["required"] == ["title", "before", "after"]
     assert compare["inputSchema"]["properties"]["before_from"]["enum"] == ["now", "session_start"]
     for tool in tools.values():  # the agent is told where the card appears, what paths mean, and the ignore rule
@@ -94,10 +94,11 @@ def test_valid_and_invalid_calls(server):
         dict(title="x", path="a//b"), dict(title="x", path="a" * 1001),
         dict(title="x", path="a.png", text="both"), dict(title="x"), dict(title="x", text=""),
         dict(title="y" * 201, text="t"), dict(title="", text="t"), dict(text="no title"),
-        dict(title="x", text="t" * 20001), dict(title="x", path="a.png", kind="video"),
+        dict(title="x", text="t" * 8001), dict(title="x", path="a.png", kind="video"),
         dict(title="x", text="t", kind="image"), dict(title="x", text="t", extra=1),
         dict(title=7, text="t"), dict(title="x", path=["a"]),
     ]
+    assert "isError" not in server.tool("show_on_board", title="max", text="t" * 8000)["result"]
     for arguments in bad:
         reply = server.tool("show_on_board", **arguments)["result"]
         assert reply["isError"] is True and reply["content"][0]["text"], arguments

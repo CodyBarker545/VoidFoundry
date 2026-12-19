@@ -377,9 +377,9 @@ def test_agent_posts_become_cards_in_their_turn(rig):
     assert by_title["Thoughts"]["kind"] == "note" and by_title["Thoughts"]["content"] == dict(text="line one\nline two")
     assert by_title["Forced"]["kind"] == "document" and by_title["Odd"]["kind"] == "document"
     assert by_title["Now vs then"]["kind"] == "compare"
-    assert by_title["Now vs then"]["content"] == dict(before=dict(path="src/m.py", revision=t1),
+    assert by_title["Now vs then"]["content"] == dict(before=dict(path="src/m.py", revision=t1), before_from="now",
                                                       after=dict(path="src/m.py", revision=t1))
-    assert by_title["Since start"]["content"] == dict(before=dict(path="old.txt", revision=rig.start),
+    assert by_title["Since start"]["content"] == dict(before=dict(path="old.txt", revision=rig.start), before_from="session_start",
                                                       after=dict(path="src/m.py", revision=t1))
     # one column, the turn's automatic cards first and the posts below them in the order made
     column = sorted(board["items"], key=lambda i: i["y"])

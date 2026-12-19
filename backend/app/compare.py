@@ -46,7 +46,7 @@ from alembic.config import Config
 from sqlalchemy import inspect
 
 from . import database as db
-from .adapters.claude import PUSH_DENY, ClaudeAdapter
+from .adapters.claude import PUSH_DENY, ClaudeAdapter, board_config
 from .adapters.mock import MockAdapter
 from .evaluation import IDENT, Refused, checks_summary, load_suite, profile_for, reported, run_supervised
 from .gitsafe import GitError, git, git_env, safe_args
@@ -199,7 +199,8 @@ def foundry_command(model: str, max_calls: int) -> list[str]:
     settings = json.dumps({"permissions": {"deny": PUSH_DENY}}, separators=(",", ":"))
     return ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits",
-            "--settings", settings, "--model", model, "--session-id", "<session-uuid>", "--max-turns", str(max_calls)]
+            "--mcp-config", board_config(), "--settings", settings, "--model", model, "--session-id",
+            "<session-uuid>", "--max-turns", str(max_calls)]
 
 
 def migrate(path: Path) -> None:
@@ -277,7 +278,7 @@ def prepare(task_path: Path, *, model: str, max_calls: int, timeout: int, databa
                          timeout_seconds=timeout, write_scope="src/**",
                          permissions=("auto mode (acceptEdits) with the approval tool; SupervisedSessionManager allows "
                                       "edit requests and denies every other request at once (benchmark-policy): " + PERMISSIONS),
-                         adapter_flags="--permission-prompt-tool stdio, --include-partial-messages, push deny rule"),
+                         adapter_flags="--permission-prompt-tool stdio, --include-partial-messages, push deny rule, --mcp-config (the foundry board server)"),
             notes=[TURNS_NOTE, ASYMMETRIES, "no automatic retries; one sample, do not conclude from one run"])
         plan["plan_hash"] = plan_hash(plan)
         (folder / PLAN_FILE).write_text(json.dumps(plan, indent=2), encoding="utf-8")
