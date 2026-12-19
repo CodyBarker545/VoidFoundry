@@ -1,0 +1,440 @@
+"""T-DIR-10a: link an existing folder or create a new project from the session screen.
+
+Synthetic folders under the test's temporary folder only. No model call, no real user folder: the
+protected locations are checked as strings and are never created.
+"""
+import hashlib
+import json
+import subprocess
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.app import main, onboarding, projects
+from backend.app.adapters.mock import MockAdapter
+from backend.app.gitsafe import git
+from backend.tests.test_intelligence import HEADERS, fixture  # noqa: F401 - fixture
+from backend.tests.conftest import schema_engine  # noqa: F401 - fixture
+
+
+def run_git(args, cwd):
+    return git(["-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=cwd)
+
+
+def repo_at(path, files=("README.md",)):
+    path.mkdir(parents=True)
+    for name in files:
+        (path / name).write_text("synthetic\n")
+    run_git(["init", "-q", "--template=", "-b", "main"], path)
+    run_git(["add", "-A"], path)
+    run_git(["commit", "-q", "-m", "seed"], path)
+    return path
+
+
+def plain(path, files):
+    path.mkdir(parents=True)
+    for name, text in files.items():
+        target = path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    return path
+
+
+def tree(root):
+    return sorted((str(p.relative_to(root)), p.stat().st_size, p.stat().st_mtime_ns) for p in root.rglob("*"))
+
+
+def digest(root):
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def link(path, **extra):
+    return dict(name="Linked", mode="link", path=str(path), confirmed=True, **extra)
+
+
+def fresh(parent, folder="fresh", **extra):
+    return dict(name="Fresh Game", mode="new", parent=str(parent), folder=folder, confirmed=True, **extra)
+
+
+def error(response):
+    detail = response.json()["detail"]
+    return detail["code"] if isinstance(detail, dict) else detail
+
+
+@pytest.fixture
+def app(fixture, schema_engine, monkeypatch):  # noqa: F811
+    root, catalog, client = fixture
+    monkeypatch.setattr(onboarding, "BIG_FILE", 2048)
+
+    class Scripted(MockAdapter):
+        def __init__(self):
+            super().__init__(())
+
+    def build():
+        application = main.create(schema_engine, {}, {"mock": None}, adapters={"claude": Scripted, "codex": Scripted})
+        return TestClient(application, headers=HEADERS, base_url="http://localhost")
+
+    return root.parent, catalog, build, root
+
+
+def ok(c, **data):
+    r = c.post("/api/projects/register", json=data)
+    assert r.status_code == 200, (r.status_code, r.json())
+    return r.json()
+
+
+def catalog_entry(catalog, name):
+    return next(e for e in json.loads(catalog.read_bytes()) if e["name"] == name)
+
+
+def project_ids(c):
+    return {p["name"]: p for p in c.get("/api/workspace").json()["projects"]}
+
+
+# ---------------------------------------------------------------- link an existing repository
+
+def test_link_existing_repository_without_touching_it(app):
+    base, catalog, build, _ = app
+    repo = repo_at(base / "mine")
+    before = digest(repo / ".git")
+    with build() as c:
+        # init_git is harmless on an existing repository: it is never written to.
+        pid = ok(c, **link(repo, init_git=True))["id"]
+        assert digest(repo / ".git") == before
+        assert not (repo / ".gitignore").exists()
+        # the switcher list shows it without a restart, with the work switch on and both providers
+        project = project_ids(c)["Linked"]
+        assert project["id"] == pid and project["path"] == str(repo)
+        assert project["permissions"] == dict(conversation=True, planning=True, agent_execution=True,
+                                              apply_changes=False, providers=["claude", "codex"])
+        assert project["execution"]["mode_ceiling"] == "auto"
+        assert project["profiles"] == ["engineering_lead"]
+    entry = catalog_entry(catalog, "Linked")
+    assert entry["marker"] == "README.md" and entry["root"] == str(repo)
+    assert entry["execution"]["roles"] == ["engineering_lead"]
+    assert entry["execution"]["role_write"] == {"engineering_lead": ["project"]}
+    assert entry["execution"]["path_classes"]["project"] == dict(globs=["**"], protection="writable")
+    # the catalog still loads, so the next start accepts it
+    assert {s.name for s in projects.catalog()} == {"Sample", "Linked"}
+
+
+def test_link_applies_template_limits_and_work_switch_off(app):
+    base, catalog, build, _ = app
+    repo = repo_at(base / "lib", ("pyproject.toml", "README.md"))
+    with build() as c:
+        ok(c, **link(repo, template="python-library", execution=False))
+        project = project_ids(c)["Linked"]
+        assert project["permissions"]["agent_execution"] is False
+        assert project["permissions"]["providers"] == []
+        assert project["execution"]["max_files"] == 15 and project["execution"]["roles"] == []
+    entry = catalog_entry(catalog, "Linked")
+    assert entry["marker"] == "README.md" and "profiles" not in entry or entry["profiles"] == []
+
+
+def test_template_limits_merge_when_work_switch_on(app):
+    base, catalog, build, _ = app
+    repo = repo_at(base / "lib", ("README.md",))
+    with build() as c:
+        ok(c, **link(repo, template="python-library", providers=["codex"]))
+        project = project_ids(c)["Linked"]
+        assert project["execution"]["max_files"] == 15 and project["execution"]["mode_ceiling"] == "auto"
+        assert project["permissions"]["providers"] == ["codex"]
+
+
+# ---------------------------------------------------------------- git setup
+
+def test_link_without_git_initialises_and_commits(app):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "# plain\n", "src/a.py": "x = 1\n", "debug.log": "noise",
+                                    "node_modules/pkg/index.js": "x", ".env": "TOKEN_VALUE=1"})
+    with build() as c:
+        ok(c, **link(folder, init_git=True))
+    assert run_git(["symbolic-ref", "--short", "HEAD"], folder).strip() == "main"
+    assert run_git(["log", "--format=%an <%ae>|%cn <%ce>|%s"], folder).strip() == (
+        "Void Foundry <foundry@localhost>|Void Foundry <foundry@localhost>|Initial commit (Void Foundry)")
+    tracked = set(run_git(["ls-files"], folder).split())
+    assert tracked == {".gitignore", "README.md", "src/a.py"}
+    assert (folder / ".gitignore").read_text() == onboarding.GITIGNORE
+    assert (folder / ".env").exists() and run_git(["status", "--porcelain"], folder).strip() == ""
+    assert catalog_entry(catalog, "Linked")["marker"] == "README.md"
+
+
+def test_existing_gitignore_is_kept_byte_for_byte(app):
+    base, _, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x", ".gitignore": "custom/\n"})
+    with build() as c:
+        ok(c, **link(folder, init_git=True))
+    assert (folder / ".gitignore").read_text() == "custom/\n"
+
+
+def test_no_git_is_refused_until_init_git(app):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    before, text = tree(folder), catalog.read_bytes()
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder))
+        assert (r.status_code, error(r)) == (409, "no_git")
+        assert "no_git" in c.post("/api/projects/register/preview", json=link(folder)).json()["problems"]
+    assert tree(folder) == before and not (folder / ".git").exists() and catalog.read_bytes() == text
+
+
+def test_no_marker_is_refused_and_nothing_written(app):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"notes.txt": "x"})
+    before = tree(folder)
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (409, "no_marker")
+    assert tree(folder) == before
+
+
+def test_marker_order_without_readme(app):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"pyproject.toml": "[project]\n", "package.json": "{}"})
+    with build() as c:
+        ok(c, **link(folder, init_git=True))
+    assert catalog_entry(catalog, "Linked")["marker"] == "package.json"
+
+
+@pytest.mark.parametrize("bad", [".env.local", "deploy/server.pem", "keys/id_rsa", "cert.key", "big.bin"])
+def test_refused_file_removes_what_this_request_created(app, bad):
+    base, catalog, build, _ = app
+    files = {"README.md": "x", bad: "A" * (4096 if bad == "big.bin" else 3)}
+    folder = plain(base / "plain", files)
+    before, text = tree(folder), catalog.read_bytes()
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (409, "refused_files")
+        assert r.json()["detail"]["files"] == [bad]
+    assert tree(folder) == before, "the new .git and .gitignore are removed again"
+    assert not (folder / ".git").exists() and catalog.read_bytes() == text
+
+
+def test_failure_after_git_setup_undoes_it(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    before = tree(folder)
+
+    def broken(*args, **kwargs):
+        raise onboarding.Refusal("catalog_changed")
+
+    monkeypatch.setattr(onboarding, "finish", broken)
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (409, "catalog_changed")
+    assert tree(folder) == before
+
+
+# ---------------------------------------------------------------- new project
+
+def test_new_project_is_created_with_readme_and_first_commit(app):
+    base, catalog, build, _ = app
+    parent = base / "parent"
+    parent.mkdir()
+    with build() as c:
+        pid = ok(c, **fresh(parent))["id"]
+        assert project_ids(c)["Fresh Game"]["id"] == pid
+    root = parent / "fresh"
+    assert (root / "README.md").read_text() == "# Fresh Game\n"
+    assert run_git(["log", "--format=%an|%s"], root).strip() == "Void Foundry|Initial commit (Void Foundry)"
+    assert set(run_git(["ls-files"], root).split()) == {".gitignore", "README.md"}
+    entry = catalog_entry(catalog, "Fresh Game")
+    assert entry["marker"] == "README.md" and entry["permissions"]["agent_execution"] is True
+
+
+def test_new_refuses_existing_folder_and_bad_parents(app):
+    base, _, build, _ = app
+    parent = base / "parent"
+    (parent / "taken").mkdir(parents=True)
+    with build() as c:
+        r = c.post("/api/projects/register", json=fresh(parent, "taken"))
+        assert (r.status_code, error(r)) == (409, "exists")
+        r = c.post("/api/projects/register", json=fresh(base / "missing"))
+        assert (r.status_code, error(r)) == (422, "not_found")
+        r = c.post("/api/projects/register", json=fresh(parent, "a.b."))
+        assert r.status_code == 422
+        r = c.post("/api/projects/register", json=fresh("relative"))
+        assert (r.status_code, error(r)) == (422, "invalid_path")
+
+
+# ---------------------------------------------------------------- refusals
+
+def test_overlaps_are_refused_in_both_directions(app, monkeypatch):
+    base, _, build, sample = app
+    reserved = base / "reserved"
+    (reserved / "inside").mkdir(parents=True)
+    monkeypatch.setattr(projects, "WORKSPACES", reserved)
+    (sample / "sub").mkdir()
+    with build() as c:
+        for target in (projects.ROOT, reserved / "inside", reserved, sample / "sub", sample, base):
+            r = c.post("/api/projects/register", json=link(target, init_git=True))
+            assert (r.status_code, error(r)) == (409, "overlap"), target
+        assert c.post("/api/projects/register/preview", json=link(reserved)).json()["overlaps"] == [str(reserved)]
+
+
+def test_junction_and_path_through_junction_are_refused(app):
+    base, _, build, _ = app
+    real = repo_at(base / "real")
+    junction = base / "jn"
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(real)], capture_output=True)
+    if made.returncode != 0:
+        pytest.skip("junctions cannot be created here")
+    with build() as c:
+        for target in (junction, junction / "sub"):
+            r = c.post("/api/projects/register", json=link(target))
+            assert r.status_code == 422 and error(r) in {"link", "not_found"}, target
+        assert error(c.post("/api/projects/register", json=link(junction))) == "link"
+    # a differently cased spelling of a real folder is the same folder, not a link
+    with build() as c:
+        ok(c, **link(real))
+
+
+def test_drive_root_and_non_directories_and_missing(app):
+    base, _, build, _ = app
+    file = base / "file.txt"
+    file.write_text("x")
+    with build() as c:
+        r = c.post("/api/projects/register", json=link("C:\\"))
+        assert (r.status_code, error(r)) == (422, "drive_root")
+        assert error(c.post("/api/projects/register", json=link(file))) == "not_directory"
+        assert error(c.post("/api/projects/register", json=link(base / "nope"))) == "not_found"
+        for text in ("relative\\dir", "\\\\server\\share\\x", "C:folder", f"{base}\\..\\x", "\\\\?\\C:\\x"):
+            assert error(c.post("/api/projects/register", json=link(text))) == "invalid_path", text
+
+
+@pytest.mark.parametrize("text", [
+    "D:\\SoftwareEng\\Game", "d:/softwareeng/GAME/sub/deep", "D:\\SoftwareEng\\Game.\\x",
+    "E:\\anything\\ChampionsInsight", "D:\\x\\championsinsight\\y", "D:\\SoftwareEng", "D:\\",
+])
+def test_protected_locations_are_refused_without_touching_the_disk(app, text):
+    _, _, build, _ = app
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(text, init_git=True))
+        assert (r.status_code, error(r)) == (422, "protected_location"), text
+        facts = c.post("/api/projects/register/preview", json=link(text)).json()
+        assert facts["protected"] is True and facts["problems"] == ["protected_location"]
+        assert (facts["exists"], facts["files"], facts["git"]) == (False, 0, None)
+
+
+def test_protected_parent_for_new(app):
+    _, _, build, _ = app
+    with build() as c:
+        r = c.post("/api/projects/register", json=fresh("D:\\SoftwareEng\\Game"))
+        assert (r.status_code, error(r)) == (422, "protected_location")
+        r = c.post("/api/projects/register", json=fresh("D:\\SoftwareEng\\ChampionsInsight\\x"))
+        assert (r.status_code, error(r)) == (422, "protected_location")
+
+
+def test_secret_in_name_and_other_request_shape_errors(app):
+    base, _, build, _ = app
+    repo = repo_at(base / "mine")
+    with build() as c:
+        r = c.post("/api/projects/register", json={**link(repo), "name": "password=hunter22x"})
+        assert (r.status_code, error(r)) == (422, "secret_name")
+        assert error(c.post("/api/projects/register", json={**link(repo), "confirmed": False})) == "not_confirmed"
+        for bad in (dict(marker="README.md"), dict(providers=["claude", "claude"]), dict(providers=[]),
+                    dict(providers=["mock"]), dict(execution="yes"), dict(init_git=1), dict(folder="x"),
+                    dict(parent=str(base))):
+            assert c.post("/api/projects/register", json={**link(repo), **bad}).status_code == 422, bad
+        # the old modes take no link/new fields
+        old = dict(name="Old", folder="mine", mode="register", confirmed=True)
+        for extra in (dict(path=str(repo)), dict(init_git=False), dict(execution=True), dict(providers=["claude"])):
+            assert c.post("/api/projects/register", json={**old, **extra}).status_code == 422, extra
+        assert c.post("/api/projects/register", json={**fresh(base), "path": str(repo)}).status_code == 422
+        assert c.post("/api/projects/register", json={**link(repo), "template": "nope"}).status_code == 422
+
+
+def test_duplicate_name_is_refused(app):
+    base, _, build, _ = app
+    repo = repo_at(base / "mine")
+    with build() as c:
+        r = c.post("/api/projects/register", json={**link(repo), "name": "sample"})
+        assert (r.status_code, error(r)) == (409, "name_conflict")
+
+
+def test_git_directory_that_is_not_a_directory_is_refused(app):
+    base, _, build, _ = app
+    folder = plain(base / "odd", {"README.md": "x", ".git": "gitdir: elsewhere\n"})
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (422, "git_invalid")
+    assert (folder / ".git").read_text() == "gitdir: elsewhere\n"
+
+
+def test_catalog_changed_on_disk_is_409_and_writes_nothing(app):
+    base, catalog, build, _ = app
+    repo = repo_at(base / "mine")
+    other = repo_at(base / "other")
+    with build() as c:
+        entries = json.loads(catalog.read_bytes())
+        entries.append(dict(name="Other", root=str(other), marker="README.md"))
+        catalog.write_text(json.dumps(entries))
+        text = catalog.read_bytes()
+        r = c.post("/api/projects/register", json=link(repo))
+        assert (r.status_code, error(r)) == (409, "catalog_changed")
+    assert catalog.read_bytes() == text
+
+
+# ---------------------------------------------------------------- preview
+
+def test_preview_reports_facts_and_writes_nothing(app):
+    base, catalog, build, _ = app
+    plain_dir = plain(base / "plain", {"README.md": "x", "src/a.py": "1", ".env.local": "z", "node_modules/q": "1"})
+    repo = repo_at(base / "mine")
+    (repo / "dirty.txt").write_text("untracked")
+    parent = base / "parent"
+    parent.mkdir()
+    watched = [(plain_dir, tree(plain_dir)), (repo, tree(repo)), (parent, tree(parent))]
+    text = catalog.read_bytes()
+    with build() as c:
+        facts = c.post("/api/projects/register/preview", json=link(plain_dir)).json()
+        assert facts["exists"] and facts["is_dir"] and facts["git"] is None and facts["marker"] == "README.md"
+        assert facts["files"] == 3 and facts["problems"] == ["no_git"] and facts["refused_files"] == []
+        with_init = c.post("/api/projects/register/preview", json=link(plain_dir, init_git=True)).json()
+        assert with_init["refused_files"] == [".env.local"] and with_init["problems"] == ["refused_files"]
+
+        git_facts = c.post("/api/projects/register/preview", json=link(repo)).json()
+        assert git_facts["git"] == dict(present=True, branch="main", clean=False)
+        assert git_facts["files"] == 2 and git_facts["problems"] == [] and git_facts["marker"] == "README.md"
+        assert set(git_facts) == {"path", "exists", "is_dir", "git", "files", "refused_files", "marker",
+                                  "overlaps", "protected", "problems"}
+
+        new = c.post("/api/projects/register/preview", json=fresh(parent)).json()
+        assert (new["exists"], new["marker"], new["problems"]) == (False, "README.md", [])
+        # preview ignores `confirmed`
+        assert c.post("/api/projects/register/preview", json={**link(repo), "confirmed": False}).status_code == 200
+        # and only previews link/new
+        old = dict(name="Old", folder="mine", mode="register", confirmed=True)
+        assert c.post("/api/projects/register/preview", json=old).status_code == 422
+    for folder, snapshot in watched:
+        assert tree(folder) == snapshot, folder
+    assert catalog.read_bytes() == text and not (plain_dir / ".git").exists()
+
+
+# ---------------------------------------------------------------- sessions
+
+def test_session_starts_in_a_linked_project_when_the_work_switch_is_on(app):
+    base, _, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    with build() as c:
+        pid = ok(c, **link(folder, init_git=True, providers=["claude"]))["id"]
+        sessions = f"/api/projects/{pid}/sessions"
+        listing = c.get(sessions).json()
+        assert listing["enabled"] is True and [p["id"] for p in listing["providers"]] == ["claude"]
+        r = c.post(sessions, json=dict(provider="claude", mode="auto"))
+        assert r.status_code == 201, r.text
+        assert r.json()["branch"]
+        # a provider that was not chosen is refused,
+        assert c.post(sessions, json=dict(provider="codex", mode="auto")).status_code == 409
+
+
+def test_session_is_refused_when_the_work_switch_is_off(app):
+    base, _, build, _ = app
+    repo = repo_at(base / "mine")
+    with build() as c:
+        pid = ok(c, **link(repo, execution=False))["id"]
+        sessions = f"/api/projects/{pid}/sessions"
+        assert c.get(sessions).json()["enabled"] is False
+        r = c.post(sessions, json=dict(provider="claude", mode="ask"))
+        assert (r.status_code, r.json()["detail"]["code"]) == (409, "disabled")

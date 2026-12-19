@@ -3,15 +3,19 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
+import subprocess
 import tempfile
 from collections import Counter
 from pathlib import Path, PureWindowsPath
 from typing import Literal
 
-from pydantic import Field, StrictBool
+from pydantic import Field, StrictBool, model_validator
 from sqlalchemy import select
 
 from . import database as db, projects
+from .gitsafe import GitError, git, git_bytes
 from .knowledge import Index, SENSITIVE, read_document
 from .planning import Strict, Label
 from .plans import digest
@@ -81,14 +85,340 @@ def describe_templates():
 
 class Registration(Strict):
     name: Label
-    folder: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$")
-    mode: Literal["create", "register"]
+    folder: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,79}$")
+    mode: Literal["create", "register", "link", "new"]
     marker: Label | None = None
     template: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9-]{0,39}$")
-    confirmed: StrictBool
+    confirmed: StrictBool = False
+    # link: an existing folder anywhere. new: parent + folder, created here. Both modes only.
+    path: str | None = Field(default=None, min_length=1, max_length=260)
+    parent: str | None = Field(default=None, min_length=1, max_length=260)
+    init_git: StrictBool = False
+    execution: StrictBool = True
+    providers: list[Literal["claude", "codex"]] = Field(default=["claude", "codex"], min_length=1, max_length=2)
+
+    @model_validator(mode="after")
+    def shape(self):
+        extra = {"path", "parent", "init_git", "execution", "providers"} & self.model_fields_set
+        if self.mode in ("create", "register"):
+            if self.folder is None or extra:
+                raise ValueError("folder is required and link/new fields are not allowed in this mode")
+        elif self.marker is not None:
+            raise ValueError("marker is chosen by the platform in link/new mode")
+        elif self.mode == "link":
+            if self.path is None or self.folder is not None or self.parent is not None:
+                raise ValueError("link takes a path only")
+        elif self.parent is None or self.folder is None or self.path is not None:
+            raise ValueError("new takes a parent and a folder")
+        if len(set(self.providers)) != len(self.providers):
+            raise ValueError("duplicate provider")
+        return self
+
+
+# ---------------------------------------------------------------- link / new (T-DIR-10a)
+GAME = ("d:", "softwareeng", "game")
+HIDDEN_NAMES = {"championsinsight"}
+MARKERS = ("README.md", "package.json", "pyproject.toml", "project.godot")
+SKIP_DIRS = {".git", "node_modules", ".venv"}
+FILE_CAP = 100000
+BIG_FILE = 50 * 1024 * 1024
+LISTED = 50
+GITIGNORE = "__pycache__/\nnode_modules/\n.venv/\n*.log\n.env\n"
+# State conflicts answer 409; everything else a refusal returns is 422.
+CONFLICTS = {"overlap", "name_conflict", "exists", "no_git", "no_marker", "refused_files", "catalog_changed"}
+
+
+class Refusal(Exception):
+    """A coded refusal for the link/new flow: the route answers with {code, detail, files?}."""
+
+    def __init__(self, code, detail="", files=None):
+        super().__init__(code)
+        self.code, self.detail, self.files = code, detail or code.replace("_", " "), files
+        self.status = 409 if code in CONFLICTS else 422
+
+
+def protected(text, ancestors=True):
+    """String-level and case-insensitive, so it never touches the disk. The human's own projects
+    can only be linked by editing the catalog by hand."""
+    parts = tuple(p.rstrip("\\ .").casefold() for p in PureWindowsPath(text).parts)
+    if HIDDEN_NAMES & set(parts):
+        return True
+    if parts[:3] == GAME:
+        return True
+    return ancestors and bool(parts) and parts == GAME[:len(parts)]
+
+
+def absolute(text):
+    """Local drive paths only: no UNC, device or extended prefixes, no dot segments."""
+    name = PureWindowsPath(text)
+    return bool(name.drive and name.root and not text.startswith("\\\\") and not text.startswith("//")
+                and not (name.drive.startswith("\\\\") or ":" in text[2:] or "\0" in text)
+                and not {".", ".."} & set(name.parts))
+
+
+def reparse(path):
+    try:
+        checked(path)
+        return False
+    except PermissionError:
+        return True
+
+
+def sound(path, problems):
+    """Existing, canonical, link-free directory. Appends a problem code and returns None if not."""
+    try:
+        real = Path(path).resolve(strict=True)
+    except OSError:
+        problems.append("not_found")
+        return None
+    if os.path.normcase(str(real)) != os.path.normcase(str(Path(path))) or reparse(real):
+        problems.append("link")
+        return None
+    if not real.is_dir():
+        problems.append("not_directory")
+        return None
+    if real.parent == real:
+        problems.append("drive_root")
+        return None
+    return real
+
+
+def refusable(rel):
+    name = rel.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return bool(find_secret(rel) or name.startswith((".env", "id_rsa")) or name.endswith((".pem", ".key")))
+
+
+def walk_files(root):
+    """Capped file listing without Git: skips .git, node_modules and .venv."""
+    found = []
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.casefold() not in SKIP_DIRS]
+        for f in files:
+            found.append(os.path.relpath(os.path.join(directory, f), root))
+            if len(found) >= FILE_CAP:
+                return found
+    return found
+
+
+def default_ignored(rel):
+    """What the .gitignore written here would hide, so a preview matches the real commit."""
+    parts = rel.replace("\\", "/").split("/")
+    return "__pycache__" in parts[:-1] or parts[-1] == ".env" or parts[-1].endswith(".log")
+
+
+def oversize(root, rel):
+    try:
+        return (Path(root) / rel).lstat().st_size > BIG_FILE
+    except OSError:
+        return False
+
+
+def flagged(root, names):
+    return sorted(n for n in names if refusable(n) or oversize(root, n))
+
+
+def git_facts(root):
+    """Read-only. Files respect .gitignore."""
+    git_dir = root / ".git"
+    if git_dir.is_symlink() or git_dir.is_junction() or not git_dir.is_dir():
+        return None, []
+    try:
+        branch = git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=root, check=False).strip() or None
+    except (GitError, OSError, subprocess.SubprocessError):
+        branch = None
+    try:
+        clean = not git(["status", "--porcelain"], cwd=root).strip()
+    except (GitError, OSError, subprocess.SubprocessError):
+        clean = None
+    try:
+        raw = git_bytes(["ls-files", "-co", "--exclude-standard", "-z"], cwd=root, timeout=60, limit=64 << 20)
+        files = [f for f in raw.decode("utf-8", errors="replace").split("\0") if f][:FILE_CAP]
+    except (GitError, OSError, subprocess.SubprocessError):
+        files = []
+    return dict(present=True, branch=branch, clean=clean), files
+
+
+def pick_marker(root, template_marker):
+    if (root / "README.md").is_file():
+        return "README.md"
+    if template_marker and not find_secret(template_marker) and (root / template_marker).is_file():
+        return template_marker
+    return next((m for m in MARKERS if (root / m).is_file()), None)
+
+
+def examine(session, state, data):
+    """Everything link/new checks, shared by preview and register. Writes nothing."""
+    facts = dict(path=None, exists=False, is_dir=False, git=None, files=0, refused_files=[], marker=None,
+                 overlaps=[], protected=False, problems=[], root=None, create=False, template=None, has_git=False)
+    problems = facts["problems"]
+    new = data.mode == "new"
+    base = data.parent if new else data.path
+    folder = data.folder if new else None
+    facts["path"] = str(PureWindowsPath(base) / folder) if new and folder else base
+    if not absolute(base) or (new and (os.path.isreserved(folder) or folder.endswith("."))):
+        problems.append("invalid_path")
+        return facts
+    # Protected locations first, on strings, before any disk access.
+    facts["protected"] = protected(facts["path"]) or protected(base, ancestors=False)
+    if facts["protected"]:
+        problems.append("protected_location")
+        return facts
+    if find_secret(data.name) or find_secret(facts["path"]):
+        problems.append("secret_name")
+        return facts
+    if data.template is not None:
+        facts["template"] = templates().get(data.template)
+        if facts["template"] is None:
+            problems.append("unknown_template")
+            return facts
+    base_real = sound(base, problems)
+    if base_real is None:
+        return facts
+    if protected(str(base_real), ancestors=not new):
+        facts["protected"] = True
+        problems.append("protected_location")
+        return facts
+    root = base_real / folder if new else base_real
+    facts["root"] = root
+    reserved = [projects.ROOT, projects.WORKSPACES, *(Path(p) for p in session.scalars(select(db.Project.path)))]
+    facts["overlaps"] = [str(p) for p in reserved if projects.overlaps(root, p)]
+    if facts["overlaps"]:
+        problems.append("overlap")
+    if any(p.name.casefold() == data.name.casefold() for p in state.projects):
+        problems.append("name_conflict")
+    if new:
+        if os.path.lexists(root):
+            problems.append("exists")
+            return facts
+        facts.update(create=True, files=1, marker="README.md")
+        return facts
+    facts.update(exists=True, is_dir=True)
+    git_info, files = git_facts(root)
+    facts["has_git"] = os.path.lexists(root / ".git")
+    if facts["has_git"] and git_info is None:
+        problems.append("git_invalid")
+        return facts
+    facts["git"] = git_info
+    if not facts["has_git"]:
+        files = walk_files(root)
+        if not os.path.lexists(root / ".gitignore"):
+            files = [f for f in files if not default_ignored(f)]
+        if not data.init_git:
+            problems.append("no_git")
+        else:
+            facts["refused_files"] = flagged(root, files)[:LISTED]
+            if facts["refused_files"]:
+                problems.append("refused_files")
+    facts["files"] = len(files)
+    chosen = facts["template"]
+    facts["marker"] = pick_marker(root, chosen[0].sets.get("marker") if chosen else None)
+    if facts["marker"] is None:
+        problems.append("no_marker")
+    return facts
+
+
+def preview(session, state, data):
+    facts = examine(session, state, data)
+    facts.pop("root"), facts.pop("create"), facts.pop("has_git")
+    facts.pop("template")
+    return facts
+
+
+def remove_tree(path):
+    def writable(func, target, _):
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+    shutil.rmtree(path, onerror=writable)
+
+
+def initialize(root, name, new):
+    """Create the repository and its first commit. Returns an undo function; on a refusal or any
+    failure everything this request created is removed first."""
+    made = []
+    if new:
+        root.mkdir()
+
+    def undo():
+        if new:
+            remove_tree(root)
+            return
+        for item in reversed(made):
+            if item.name == ".git" and item.exists():
+                remove_tree(item)
+            elif item.name != ".git":
+                item.unlink(missing_ok=True)
+
+    try:
+        if new:
+            (root / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+        made.append(root / ".git")
+        git(["init", "-q", "--template=", "-b", "main"], cwd=root)
+        if not os.path.lexists(root / ".gitignore"):
+            (root / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
+            made.append(root / ".gitignore")
+        git(["add", "-A"], cwd=root, timeout=120)
+        staged = git_bytes(["ls-files", "-z"], cwd=root, limit=64 << 20).decode("utf-8", errors="replace")
+        bad = flagged(root, [f for f in staged.split("\0") if f])
+        if bad:
+            raise Refusal("refused_files", "files that must not be committed", bad[:LISTED])
+        git(["-c", "user.name=Void Foundry", "-c", "user.email=foundry@localhost",
+             "commit", "-q", "-m", "Initial commit (Void Foundry)"], cwd=root, timeout=120)
+    except BaseException:
+        undo()
+        raise
+    return undo
+
+
+def grant(data, chosen):
+    """Spec fields for a link/new project. The work switch is the only way permissions appear."""
+    fields = {k: v for k, v in (dict(chosen[0].sets) if chosen else {}).items() if k != "marker"}
+    if data.execution:
+        limits = dict(fields.get("execution") or {})
+        fields.update(
+            permissions=dict(conversation=True, planning=True, agent_execution=True, providers=list(data.providers)),
+            profiles=["engineering_lead"],
+            execution={**limits, "roles": ["engineering_lead"],
+                       "path_classes": {"project": {"globs": ["**"], "protection": "writable"}},
+                       "role_write": {"engineering_lead": ["project"]}, "mode_ceiling": "auto"})
+    return fields
+
+
+def add(session, state, data):
+    if not data.confirmed:
+        raise Refusal("not_confirmed", "the registration was not confirmed")
+    facts = examine(session, state, data)
+    # Whether files are refused is decided on the real staged list after `git add`.
+    problems = [p for p in facts["problems"] if p != "refused_files"]
+    if problems:
+        raise Refusal(problems[0])
+    root, new = facts["root"], facts["create"]
+    path = projects.catalog_path()
+    raw = path.read_bytes()
+    if projects.catalog() != state.projects:
+        raise Refusal("catalog_changed", "the project catalog changed on disk; reload and retry")
+    chosen = facts["template"]
+    fields = grant(data, chosen)
+    marker = facts["marker"]
+    spec = projects.ProjectSpec(root=root, name=data.name, marker=marker, **fields)
+    undo = None
+    if not facts["has_git"]:
+        undo = initialize(root, data.name, new)
+    try:
+        projects.verify_root(spec)
+        result = finish(session, state, spec, set(fields), raw, path, chosen)
+    except BaseException as exc:
+        session.rollback()
+        if undo:
+            undo()
+        if isinstance(exc, PermissionError):
+            raise Refusal("invalid_project", "the project folder failed its safety checks") from None
+        raise
+    return result
 
 
 def register(session, state, data):
+    if data.mode in ("link", "new"):
+        return add(session, state, data)
     parent = checked(Path(os.environ.get("VF_PROJECTS_PARENT", "")))
     root = parent / data.folder
     if (not data.confirmed or os.path.isreserved(data.folder) or data.folder.endswith(".")
@@ -98,7 +428,7 @@ def register(session, state, data):
     path = projects.catalog_path()
     raw = path.read_bytes()
     if projects.catalog() != state.projects:
-        raise ValueError("catalog changed")
+        raise Refusal("catalog_changed", "the project catalog changed on disk; reload and retry")
     reserved = [projects.ROOT, projects.WORKSPACES, *(Path(p) for p in session.scalars(select(db.Project.path)))]
     if any(projects.overlaps(root, p) for p in reserved) or any(
             p.name.casefold() == data.name.casefold() for p in state.projects):
@@ -118,17 +448,23 @@ def register(session, state, data):
     if create:
         root.mkdir()
     projects.verify_root(spec)
+    return finish(session, state, spec, set(defaults), raw, path, chosen)
+
+
+def finish(session, state, spec, included, raw, path, chosen):
+    """Shared tail: the database row, the atomic catalog append and the live state."""
+    root = spec.root
     row = db.Project(name=spec.name, path=str(root), is_default=False)
     session.add(row)
     session.flush()
     catalog = json.loads(raw)
     catalog.append(dict(name=spec.name, root=str(root), marker=spec.marker,
-                        **spec.model_dump(mode="json", include=set(defaults))))
+                        **spec.model_dump(mode="json", include=included)))
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         tmp.write(json.dumps(catalog, indent=2).encode() + b"\n")
     try:
         if path.read_bytes() != raw:
-            raise ValueError("catalog changed")
+            raise Refusal("catalog_changed", "the project catalog changed on disk; reload and retry")
         os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
