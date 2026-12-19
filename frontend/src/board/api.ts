@@ -1,8 +1,13 @@
 // Client for the per-session board API (T-DIR-3 contract). Every call carries the local guard header.
-export type ItemKind = "model" | "image" | "code" | "diff" | "document" | "note";
+export type ItemKind = "model" | "image" | "code" | "diff" | "document" | "note" | "compare";
 export type Viewport = { x: number; y: number; zoom: number };
+export type CompareSide = { path: string; revision: string };
 export type ItemContent = {
   text?: string; language?: string; path?: string; revision?: string; previous?: string | null; deleted?: boolean;
+  // Upload-backed items (a file the human dropped on the board; stored by Foundry, not in the project).
+  upload?: string; media_type?: string; name?: string; bytes?: number;
+  // Compare items (a before/after pair the agent posted).
+  before?: CompareSide; after?: CompareSide; before_from?: "now" | "session_start";
 };
 export type BoardItem = {
   id: string; kind: ItemKind; title: string; origin: "human" | "agent" | "auto";
@@ -31,8 +36,12 @@ export class TooLarge extends Error {
 export const boardUrl = (projectId: string, sessionId: string) =>
   `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/board`;
 
-/** Where a file-backed item's bytes come from (served from T-DIR-4 onward). */
+const sessionUrl = (projectId: string, sessionId: string) =>
+  `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}`;
+
+/** Where a file-backed item's bytes come from: an upload's own route, or the session's file route at a revision. */
 export function itemFileUrl(item: BoardItem, projectId: string, sessionId: string) {
+  if (typeof item.content.upload === "string") return `${boardUrl(projectId, sessionId)}/uploads/${encodeURIComponent(item.content.upload)}`;
   const base = `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/files`;
   return `${base}?path=${encodeURIComponent(item.content.path ?? "")}&revision=${encodeURIComponent(item.content.revision ?? "")}`;
 }
@@ -41,7 +50,20 @@ export function itemDiffUrl(item: BoardItem, projectId: string, sessionId: strin
   const base = `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/files/diff`;
   return `${base}?path=${encodeURIComponent(item.content.path ?? "")}&from=${encodeURIComponent(item.content.previous ?? "")}&to=${encodeURIComponent(item.content.revision ?? "")}`;
 }
-export const isFileBacked = (item: BoardItem) => typeof item.content.path === "string";
+/** The two file URLs of a compare item (each side at its own revision). */
+export function compareUrls(item: BoardItem, projectId: string, sessionId: string) {
+  const { before, after } = item.content;
+  if (!before || !after) return null;
+  const side = (s: CompareSide) => `${sessionUrl(projectId, sessionId)}/files?path=${encodeURIComponent(s.path)}&revision=${encodeURIComponent(s.revision)}`;
+  return { before: side(before), after: side(after) };
+}
+/** Made from a file: a project file at a revision, or an upload. */
+export const isFileBacked = (item: BoardItem) => typeof item.content.path === "string" || typeof item.content.upload === "string";
+export const isProjectFile = (item: BoardItem) => typeof item.content.path === "string";
+/** The name a card is known by in chat and tooltips: the project path, the upload's file name, or the after side of a comparison. */
+export const itemPath = (item: BoardItem) => item.content.path ?? item.content.name ?? item.content.after?.path;
+/** "Posted by agent" and the turn badge apply to what the server or the agent made. */
+export const isAgentPost = (item: BoardItem) => item.origin === "agent";
 
 async function ok(r: Response) {
   if (!r.ok) throw new Error(`Board request failed (${r.status})`);
@@ -77,5 +99,26 @@ export async function patchItem(projectId: string, sessionId: string, id: string
 export async function createItem(projectId: string, sessionId: string, item: NewItem): Promise<BoardItem> {
   const r = await ok(await fetch(boardUrl(projectId, sessionId) + "/items",
     { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(item) }));
+  return (await r.json()) as BoardItem;
+}
+
+export class UploadRefused extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+const UPLOAD_MESSAGES: Record<number, string> = {
+  413: "is too large (at most 25 MiB).",
+  415: "is not a type the board can show (images, .glb models, .md and .txt files).",
+  409: "was not added: this board already has the most uploads it can hold.",
+};
+
+/** Upload one dropped file as a board item at scene position x, y. The server decides the type from the bytes. */
+export async function uploadFile(projectId: string, sessionId: string, file: File, x: number, y: number): Promise<BoardItem> {
+  const form = new FormData();
+  form.append("file", file, file.name);
+  form.append("x", String(Math.round(x)));
+  form.append("y", String(Math.round(y)));
+  // No Content-Type: the browser adds the multipart boundary.
+  const r = await fetch(boardUrl(projectId, sessionId) + "/uploads", { method: "POST", headers: HEADERS, body: form });
+  if (!r.ok) throw new UploadRefused(r.status, `${file.name} ${UPLOAD_MESSAGES[r.status] ?? "could not be uploaded."}`);
   return (await r.json()) as BoardItem;
 }

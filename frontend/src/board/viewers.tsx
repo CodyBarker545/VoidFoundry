@@ -2,11 +2,13 @@
 import { ModelViewerElement } from "@google/model-viewer";
 import { DiffModeEnum, DiffView } from "@git-diff-view/react";
 import "@git-diff-view/react/styles/diff-view.css";
-import { Component, useEffect, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
+import { Component, useEffect, useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Box, EyeOff, FileDiff, FileText, Image as ImageIcon, Maximize2, StickyNote, X, Code } from "lucide-react";
+import { Box, Columns2, EyeOff, FileDiff, FileText, GripVertical, Image as ImageIcon, Maximize2, MessageSquarePlus, StickyNote, X, Code } from "lucide-react";
 import Markdown from "../Markdown";
-import { isFileBacked, type BoardItem, type ItemKind } from "./api";
+import { isAgentPost, isFileBacked, itemPath, type BoardItem, type ItemKind } from "./api";
+import { unifiedDiff } from "./diff";
+import { ITEM_DRAG_TYPE } from "../shell/reference";
 
 declare module "react" {
   namespace JSX {
@@ -20,11 +22,11 @@ declare module "react" {
 }
 
 export const KIND_LABEL: Record<ItemKind, string> = {
-  model: "3D model", image: "Image", code: "Code", diff: "Diff", document: "Document", note: "Note",
+  model: "3D model", image: "Image", code: "Code", diff: "Diff", document: "Document", note: "Note", compare: "Comparison",
 };
 const KIND_ICON: Record<ItemKind, ReactNode> = {
   model: <Box size={13} />, image: <ImageIcon size={13} />, code: <Code size={13} />,
-  diff: <FileDiff size={13} />, document: <FileText size={13} />, note: <StickyNote size={13} />,
+  diff: <FileDiff size={13} />, document: <FileText size={13} />, note: <StickyNote size={13} />, compare: <Columns2 size={13} />,
 };
 // Draco and KTX2 decoders are served from our own build, not the CDN model-viewer defaults to.
 ModelViewerElement.dracoDecoderLocation = "/board-assets/draco/";
@@ -92,6 +94,55 @@ function DiffText({ text, fallback, enlarged }: { text: string; fallback: string
     diffViewTheme="dark" diffViewHighlight diffViewWrap={false} diffViewFontSize={12} /></div>;
 }
 
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
+const sideLabel = (side: string, sessionStart: boolean) => side + (side === "Before" && sessionStart ? " (session start)" : "");
+
+/** Before/after images: one clipped over the other, a slider moves the edge between them. */
+function ImageCompare({ before, after, sessionStart, title }: { before: string; after: string; sessionStart: boolean; title: string }) {
+  const [pct, setPct] = useState(50);
+  const a = useFile(before, true), b = useFile(after, true);
+  if (a.missing || b.missing) return <Missing />;
+  if (!a.blobUrl || !b.blobUrl) return <Loading />;
+  return <div className="bd-compare">
+    <div className="bd-cmp-stage">
+      <img className="bd-image" src={b.blobUrl} alt={title + " after"} draggable={false} />
+      <img className="bd-image bd-cmp-before" src={a.blobUrl} alt={title + " before"} draggable={false}
+        style={{ clipPath: `inset(0 ${100 - pct}% 0 0)` }} />
+      <div className="bd-cmp-edge" style={{ left: pct + "%" }} aria-hidden="true" />
+      <span className="bd-cmp-label bd-cmp-left">{sideLabel("Before", sessionStart)}</span>
+      <span className="bd-cmp-label bd-cmp-right">{sideLabel("After", sessionStart)}</span>
+    </div>
+    <input type="range" className="bd-cmp-slider" min={0} max={100} value={pct} aria-label="Before and after slider"
+      onPointerDown={(e) => e.stopPropagation()} onChange={(e) => setPct(Number(e.target.value))} />
+  </div>;
+}
+
+/** Before/after text or code: the two files are read, each side capped, and diffed here. */
+function TextCompare({ before, after, name, sessionStart, enlarged }: {
+  before: string; after: string; name: string; sessionStart: boolean; enlarged?: boolean;
+}) {
+  const a = useFile(before, false), b = useFile(after, false);
+  const diff = useMemo(() => (a.text === undefined || b.text === undefined ? null
+    : unifiedDiff(a.text.slice(0, TEXT_MAX), b.text.slice(0, TEXT_MAX), name)), [a.text, b.text, name]);
+  if (a.missing || b.missing) return <Missing />;
+  if (diff === null) return <Loading />;
+  const capped = (a.text?.length ?? 0) > TEXT_MAX || (b.text?.length ?? 0) > TEXT_MAX;
+  return <div className="bd-compare-text">
+    <p className="bd-note-line muted"><strong>{sideLabel("Before", sessionStart)}</strong> → <strong>After</strong></p>
+    {capped && <p className="bd-note-line muted">Comparing only the first 1 MiB of each file.</p>}
+    {diff === "" ? <p className="bd-missing muted">No differences</p> : <DiffText text={diff} fallback={name} enlarged={enlarged} />}
+  </div>;
+}
+
+function Compare({ item, urls, enlarged }: { item: BoardItem; urls: { before: string; after: string } | null; enlarged?: boolean }) {
+  const { before, after } = item.content;
+  if (!urls || !before || !after) return <Missing />;
+  const sessionStart = item.content.before_from === "session_start";
+  return IMAGE_EXT.test(after.path)
+    ? <ImageCompare before={urls.before} after={urls.after} sessionStart={sessionStart} title={item.title} />
+    : <TextCompare before={urls.before} after={urls.after} name={after.path} sessionStart={sessionStart} enlarged={enlarged} />;
+}
+
 /** The bytes of a 3D model; a .gltf that points at other files cannot load from one blob. */
 function Model({ src, title, path }: { src: string; title: string; path?: string }) {
   const ref = useRef<HTMLElement>(null);
@@ -133,9 +184,10 @@ function CodeFile({ item, fileUrl, diffUrl, text, enlarged }: {
   return <div className="bd-withtabs">{tabs}<div className="bd-tabbody">{body}</div></div>;
 }
 
-export type BodyProps = { item: BoardItem; enlarged?: boolean; fileUrl: string | null; diffUrl?: string | null };
+export type CompareUrls = { before: string; after: string } | null;
+export type BodyProps = { item: BoardItem; enlarged?: boolean; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls };
 
-function LiveBody({ item, enlarged, fileUrl, diffUrl = null }: BodyProps) {
+function LiveBody({ item, enlarged, fileUrl, diffUrl = null, compareUrls = null }: BodyProps) {
   const backed = isFileBacked(item);
   const binary = item.kind === "image" || item.kind === "model";
   const file = useFile(backed ? fileUrl : null, binary);
@@ -157,7 +209,7 @@ function LiveBody({ item, enlarged, fileUrl, diffUrl = null }: BodyProps) {
     : <pre className="bd-code" tabIndex={0}>{highlight(text)}</pre>;
   if (item.kind === "diff") return <DiffText text={text} fallback={item.title} enlarged={enlarged} />;
   if (item.kind === "document") {
-    const plain = backed && /\.txt$/i.test(item.content.path ?? "");
+    const plain = backed && /\.txt$/i.test(itemPath(item) ?? "");
     return plain ? <pre className="bd-code bd-plain" tabIndex={0}>{text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text}</pre>
       : <div className="bd-doc"><Markdown text={text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text} /></div>;
   }
@@ -169,6 +221,7 @@ export function ItemBody(props: BodyProps) {
   if (props.item.content.deleted) {
     return <p className="bd-missing muted">Deleted in turn {props.item.source.turn ?? "?"}</p>;
   }
+  if (props.item.kind === "compare") return <Compare item={props.item} urls={props.compareUrls ?? null} enlarged={props.enlarged} />;
   return <LiveBody {...props} />;
 }
 
@@ -193,48 +246,57 @@ function Body({ children }: { children: ReactNode }) {
 }
 
 /** Title bar (drag handle) plus viewer; this is what the embeddable renders. */
-/** "Turn 3" for items the server made after a turn. */
-const turnLabel = (item: BoardItem) => (item.origin === "auto" && item.source.turn != null ? `Turn ${item.source.turn}` : null);
+/** "Turn 3" for items the server made after a turn (automatic or posted by the agent). */
+const turnLabel = (item: BoardItem) => ((item.origin === "auto" || item.origin === "agent") && item.source.turn != null ? `Turn ${item.source.turn}` : null);
+const AgentBadge = ({ item }: { item: BoardItem }) => (isAgentPost(item) ? <span className="bd-agent" title="The agent put this on the board">Posted by agent</span> : null);
 
-export function ItemCard({ item, fileUrl, diffUrl = null, fresh, onEnlarge, onHide }: {
-  item: BoardItem; fileUrl: string | null; diffUrl?: string | null; fresh?: boolean; onEnlarge: () => void; onHide: () => void;
+export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, onEnlarge, onHide, onSend }: {
+  item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; fresh?: boolean;
+  onEnlarge: () => void; onHide: () => void; onSend?: () => void;
 }) {
   const turn = turnLabel(item);
   return (
     <div className={"bd-card" + (fresh ? " bd-fresh" : "")} data-item-id={item.id}>
-      <div className="bd-titlebar" title={item.content.path}>
+      <div className="bd-titlebar" title={itemPath(item)}>
         <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[item.kind]}</span>
         <span className="bd-title">{item.title}</span>
         {turn && <span className="bd-turn">{turn}</span>}
+        <AgentBadge item={item} />
         <span className="bd-kind">{KIND_LABEL[item.kind]}</span>
-        <button type="button" className="bd-btn bd-first" aria-label={`Enlarge ${item.title}`} title="Enlarge"
+        {onSend && <span className="bd-grip bd-first" draggable role="img" aria-label={`Drag ${item.title} to the chat`} title="Drag to the chat"
+          onPointerDown={(e) => e.stopPropagation()}
+          onDragStart={(e) => { e.dataTransfer.setData(ITEM_DRAG_TYPE, item.id); e.dataTransfer.effectAllowed = "copy"; }}><GripVertical size={12} /></span>}
+        {onSend && <button type="button" className="bd-btn" aria-label={`Send ${item.title} to chat`} title="Send to chat"
+          onPointerDown={(e) => e.stopPropagation()} onClick={onSend}><MessageSquarePlus size={12} /></button>}
+        <button type="button" className={"bd-btn" + (onSend ? "" : " bd-first")} aria-label={`Enlarge ${item.title}`} title="Enlarge"
           onPointerDown={(e) => e.stopPropagation()} onClick={onEnlarge}><Maximize2 size={12} /></button>
         <button type="button" className="bd-btn" aria-label={`Hide ${item.title}`} title="Hide"
           onPointerDown={(e) => e.stopPropagation()} onClick={onHide}><EyeOff size={12} /></button>
       </div>
-      <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} /></Body>
+      <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} /></Body>
     </div>
   );
 }
 
 /** Full-screen viewer over everything. Esc (handled by the board) or the close button closes it. */
-export function EnlargedItem({ item, fileUrl, diffUrl = null, onClose }: {
-  item: BoardItem; fileUrl: string | null; diffUrl?: string | null; onClose: () => void;
+export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose }: {
+  item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; onClose: () => void;
 }) {
   const turn = turnLabel(item);
   return createPortal(
     <div className="bd-overlay" role="dialog" aria-label={`${item.title} enlarged`}
       onPointerDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="bd-overlay-card">
-        <div className="bd-titlebar bd-titlebar-large" title={item.content.path}>
+        <div className="bd-titlebar bd-titlebar-large" title={itemPath(item)}>
           <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[item.kind]}</span>
           <span className="bd-title">{item.title}</span>
           {turn && <span className="bd-turn">{turn}</span>}
+          <AgentBadge item={item} />
           <span className="bd-kind">{KIND_LABEL[item.kind]}</span>
           <span className="bd-hint">Esc to close</span>
           <button type="button" className="bd-btn" aria-label="Close" onClick={onClose}><X size={14} /></button>
         </div>
-        <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} enlarged /></Body>
+        <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} enlarged /></Body>
       </div>
     </div>, document.body);
 }

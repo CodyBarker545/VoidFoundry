@@ -4,6 +4,7 @@ import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import Workbench from "../Workbench";
 import { BoardPanel } from "./BoardPanel";
 import { SessionList, type SessionRow } from "./SessionList";
+import { ReferenceProvider } from "./reference";
 import "./shell.css";
 
 const PREFIX = "#/session/";
@@ -69,7 +70,7 @@ export function SessionScreen({ projectId }: { projectId: string }) {
   // The board keeps refreshing while the open session has not ended.
   const row = sessions.data?.find(r => r.id === sessionId);
   const live = !!row && (row.state === "starting" || row.state === "active"); // the backend's LIVE_STATES
-  return <div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}>
+  return <ReferenceProvider><div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}>
     {showBoard && <BoardPanel projectId={projectId} sessionId={sessionId} live={live} />}
     <div className="sh-dock">
       {!hidden && <aside className="sh-list" aria-label="Sessions">
@@ -86,5 +87,5 @@ export function SessionScreen({ projectId }: { projectId: string }) {
       </section>
     </div>
     {narrow && <button className="sh-view" onClick={() => setBoardView(v => !v)}>{boardView ? "Chat" : "Board"}</button>}
-  </div>;
+  </div></ReferenceProvider>;
 }

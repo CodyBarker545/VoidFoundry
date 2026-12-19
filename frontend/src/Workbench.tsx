@@ -6,6 +6,7 @@ import { ChangeAssets } from "./changes/AssetPreview";
 import { AttachmentTray, type Attachment, MAX_ATTACHMENTS, attachmentMessage, imageFiles, uploadImage } from "./workbench/Attachments";
 import { ReviewPanel, type ReviewRequest } from "./workbench/ReviewPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ITEM_DRAG_TYPE, deliver, useReferenceBridge } from "./shell/reference";
 import type { FormEvent } from "react";
 import { Transcript } from "./session/Transcript";
 import { Usage } from "./session/Usage";
@@ -157,6 +158,8 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   const [pending, setPending] = useState<Set<string>>(new Set());
   const actions = useRef(new Set<string>());
   const bottom = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const bridge = useReferenceBridge();
   const selected = session?.id === id ? session : undefined;
   const entries = events.id === id ? events.entries : [];
   const turns = useMemo(() => timeline(entries.filter(entry => entry.sequence > (cuts[id] ?? 0))), [entries, cuts, id]);
@@ -320,6 +323,32 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
       }).finally(() => setUploads(previous => ({ ...previous, [target]: Math.max((previous[target] ?? 1) - 1, 0) })));
     }
   }
+
+  /** A board card sent to the chat: its reference goes in at the cursor (the end when the box is not focused), and its picture is attached. */
+  function addReference(reference: string, image?: File) {
+    if (!active) { setError("This session has ended, so the message box is read-only."); return; }
+    const box = composer.current;
+    const focused = !!box && document.activeElement === box;
+    const start = focused ? box.selectionStart : null, end = focused ? box.selectionEnd : null;
+    let caret = 0;
+    if (reference) setMessage(old => {
+      const from = Math.min(start ?? old.length, old.length), to = Math.min(end ?? old.length, old.length);
+      const before = old.slice(0, from), after = old.slice(to);
+      const add = (before && !/\s$/.test(before) ? " " : "") + reference + (after && !/^\s/.test(after) ? " " : after ? "" : " ");
+      caret = (before + add).length;
+      return before + add + after;
+    });
+    if (reference) setTimeout(() => { composer.current?.focus(); composer.current?.setSelectionRange(caret, caret); }, 0);
+    if (!image) return;
+    // At the image limit the text still goes in; addImages tells the human why the picture did not.
+    if (selected?.images === false) setError("This session's provider does not accept images, so only the reference was added.");
+    else addImages([image]);
+  }
+  useEffect(() => {
+    if (!bridge) return;
+    bridge.addReference = addReference;
+    return () => { if (bridge.addReference === addReference) bridge.addReference = null; };
+  });
 
   useEffect(() => {
     if (!selected?.interruptible) return;
@@ -503,9 +532,15 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
         </div>
         <form className="wb-composer" onSubmit={send}
           onPaste={e => { const files = imageFiles(e.clipboardData?.files); if (files.length) { e.preventDefault(); addImages(files); } }}
-          onDragOver={e => { if (canAttach && Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault(); }}
-          onDrop={e => { const files = imageFiles(e.dataTransfer?.files); if (files.length) { e.preventDefault(); addImages(files); } }}>
-          <label>Message<textarea disabled={!active || working || ending} rows={3} maxLength={90_000}
+          onDragOver={e => {
+            const types = Array.from(e.dataTransfer?.types ?? []);
+            if (types.includes(ITEM_DRAG_TYPE) || (canAttach && types.includes("Files"))) e.preventDefault();
+          }}
+          onDrop={e => {
+            const card = Array.from(e.dataTransfer?.types ?? []).includes(ITEM_DRAG_TYPE) ? e.dataTransfer.getData(ITEM_DRAG_TYPE) : "";
+            if (card) { e.preventDefault(); void deliver(bridge, bridge?.resolve?.(card) ?? null); return; }
+            const files = imageFiles(e.dataTransfer?.files); if (files.length) { e.preventDefault(); addImages(files); } }}>
+          <label>Message<textarea ref={composer} disabled={!active || working || ending} rows={3} maxLength={90_000}
             value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
