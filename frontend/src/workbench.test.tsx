@@ -15,10 +15,11 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; images?: boolean; uploadRefusal?: { status: number; code: string }; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
+  const uploads: { media_type: string; data: string; name?: string }[] = [];
   const row = { id: "session", state: fixtures.failedKeep ? "failed" : fixtures.ended || fixtures.outcome ? "ended" : "active", outcome: fixtures.failedKeep ? "keep_failed" : fixtures.outcome ?? null, error: fixtures.failedKeep ? "keep_failed: git output limit" : null, branch: "vf/session",
-    provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0,
+    provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0, images: fixtures.images ?? true,
     running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 } } };
   const result = (data: unknown) => ({ ok: true, json: async () => data });
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -41,6 +42,13 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
     if (target === path + "/merge" && fixtures.merge) return fixtures.merge();
     if (target === path + "/review") return result({ approval: fixtures.approval ?? null, ...(fixtures.missingFindings ? {} : { findings: fixtures.findings ?? [] }), outcome: "reviewed", extra: true, escalation: fixtures.escalation ?? null });
     if (target === path + "/diff") return result({ diff: fixtures.patch ?? "+synthetic committed diff" });
+    // T-WB-2 contract: POST .../attachments -> 201 {attachment_id, sha256, media_type, width, height, bytes}; refusals {detail: {code, detail}}.
+    if (target === path + "/attachments" && method === "POST") {
+      if (fixtures.uploadRefusal) return { ok: false, status: fixtures.uploadRefusal.status, json: async () => ({ detail: { code: fixtures.uploadRefusal!.code, detail: "server wording" } }) };
+      const upload = data as { media_type: string; data: string; name?: string };
+      uploads.push(upload);
+      return { ok: true, status: 201, json: async () => ({ attachment_id: "att-" + uploads.length, sha256: "f".repeat(64), media_type: upload.media_type, width: 10, height: 20, bytes: 5 }) };
+    }
     if (target === path + "/messages" && fixtures.refuseSend) {
       return { ok: false, status: 409, json: async () => ({ detail: { code: "secret", detail: "The message contains a credential." } }) };
     }
@@ -48,7 +56,7 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
       row.turns = 1;
       const recorded = events.length;
       events.push(
-        { sequence: 1, kind: "message.sent", data: { text: (data as { text: string }).text } },
+        { sequence: 1, kind: "message.sent", data: { text: (data as { text: string }).text, ...((data as { attachments?: string[] }).attachments ? { attachments: (data as { attachments: string[] }).attachments } : {}) } },
         { sequence: 1, kind: "turn.started", data: {} },
         { sequence: 2, kind: "message.delta", data: { text: "Synthetic " } },
         { sequence: 3, kind: "message.completed", data: { text: "Synthetic answer" } },
@@ -74,8 +82,10 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
     if (target === path + "/end") return result({ ...row, state: "ended", outcome: "discarded", branch: null });
     throw new Error("Unexpected request");
   });
-  return calls;
+  return Object.assign(calls, { uploads });
 }
+
+const image = (name: string, type = "image/png") => new File([new Uint8Array([137, 80, 78, 71])], name, { type });
 
 test("creates and sends, then renders streamed output, tools, diffs, plans and usage", async () => {
   const log: EventData[] = [];
@@ -91,6 +101,14 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   fireEvent.click(screen.getByRole("button", { name: "Start session" }));
   const composer = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(composer, { target: { value: "Synthetic prompt" } });
+  // Image input: picker, thumbnails served by the GET route, remove one, disclosure that images go to the provider's service.
+  expect(screen.getByText(/sent to Mock's service/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("a.png"), image("b.png")] } });
+  await screen.findByAltText("b.png");
+  expect(screen.getByAltText("a.png").getAttribute("src")).toBe(path + "/attachments/att-1");
+  expect(calls.uploads[0]).toEqual({ media_type: "image/png", data: "iVBORw==", name: "a.png" });
+  fireEvent.click(screen.getByRole("button", { name: "Remove a.png" }));
+  expect(screen.queryByAltText("a.png")).toBeNull();
   fireEvent.keyDown(composer, { key: "Enter", shiftKey: true });
   fireEvent.keyDown(composer, { key: "Enter", isComposing: true });
   expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(0);
@@ -101,7 +119,9 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(calls.some(call => call.path === base && call.method === "POST" &&
     JSON.stringify(call.data) === JSON.stringify({ provider: "mock", model: "fixture", mode: "ask", effort: "high" }))).toBe(true);
   expect(calls.some(call => call.path === path + "/messages" && JSON.stringify(call.data) ===
-    JSON.stringify({ text: "Synthetic prompt" }))).toBe(true);
+    JSON.stringify({ text: "Synthetic prompt", attachments: ["att-2"] }))).toBe(true);
+  expect(screen.getByText("1 image attached", { exact: false })).toBeTruthy();
+  expect(screen.queryByAltText("b.png")).toBeNull();
   expect(screen.getByText("Reasoning").parentElement?.hasAttribute("open")).toBe(false);
   expect(screen.getByText(/pytest.*Exit 0/)).toBeTruthy();
   expect(screen.getByText("+pass")).toBeTruthy();
@@ -534,4 +554,61 @@ test("a refused send shows no sent message and keeps the composer text, and a re
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Reply");
   expect(screen.getAllByText("Synthetic recorded")).toHaveLength(1);
+});
+
+test("pastes and drops images, caps at four, shows refusal messages, and hides the picker when images are unsupported", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const calls = fake([]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const composer = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.paste(composer, { clipboardData: { files: [image("pasted.png")] } });
+  await screen.findByAltText("pasted.png");
+  fireEvent.drop(composer, { dataTransfer: { files: [image("dropped.jpg", "image/jpeg")], types: ["Files"] } });
+  await screen.findByAltText("dropped.jpg");
+  expect(calls.uploads.map(u => [u.media_type, u.name])).toEqual([["image/png", "pasted.png"], ["image/jpeg", "dropped.jpg"]]);
+  // A non-image paste is left to the textarea; images beyond four are not uploaded.
+  fireEvent.paste(composer, { clipboardData: { files: [] } });
+  fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("3.png"), image("4.png"), image("5.png")] } });
+  await screen.findByAltText("4.png");
+  expect(screen.getByRole("alert").textContent).toBe("At most 4 images can be attached to one message.");
+  expect(calls.uploads).toHaveLength(4);
+  expect((screen.getByRole("button", { name: "Attach images" }) as HTMLButtonElement).disabled).toBe(true);
+  // Send refused as attachment_unknown: the message returns to the box and the stale images are dropped.
+  cleanup();
+  const refused = fake([], false, { extra: (target) => target === path + "/messages"
+    ? { ok: false, status: 409, json: async () => ({ detail: { code: "attachment_unknown", detail: "x" } }) } as Response : undefined });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const box = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("c.png")] } });
+  await screen.findByAltText("c.png");
+  fireEvent.change(box, { target: { value: "look" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await screen.findByText("An attached image is no longer available. Attach it again.");
+  expect(refused.filter(call => call.path === path + "/messages").map(call => call.data)).toEqual([{ text: "look", attachments: ["att-1"] }]);
+  expect(screen.queryByAltText("c.png")).toBeNull();
+  expect((box as HTMLTextAreaElement).value).toBe("look");
+  // Upload refusals show each code's message, not the server's wording.
+  for (const [code, status, message] of [["unsupported_image", 422, /not a PNG, JPEG, WebP or GIF/], ["media_type_mismatch", 422, /do not match/],
+    ["too_large", 413, /at most 5 MiB/], ["images_unsupported", 409, /does not accept images/], ["busy", 409, /agent is busy/], ["state", 409, /not active/]] as const) {
+    cleanup();
+    fake([], false, { uploadRefusal: { status, code } });
+    render(<Workbench projectId="synthetic" onBack={() => {}} />);
+    await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("x.png")] } });
+    expect((await screen.findByRole("alert")).textContent).toMatch(message);
+  }
+  // A file the browser reports as another type is refused before upload.
+  cleanup();
+  const local = fake([]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("x.bmp", "image/bmp")] } });
+  expect((await screen.findByRole("alert")).textContent).toMatch(/not a PNG, JPEG, WebP or GIF/);
+  expect(local.uploads).toHaveLength(0);
+  cleanup();
+  fake([], false, { images: false });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByRole("textbox", { name: "Message" });
+  expect(screen.queryByRole("button", { name: "Attach images" })).toBeNull();
+  expect(screen.queryByLabelText("Choose images")).toBeNull();
 });
