@@ -32,7 +32,7 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 | `[x]` mock | Agent todo list rendered from `plan.updated`. |
 | `[~]` mock | Per-project session list and event replay after browser refresh. 2026-12-16: state, provider and text filters covered by mock tests. Backend restart resume, rename, archive and fork remain open. |
 | `[ ]` | Checkpoints per turn and rewind (workspace and conversation) |
-| `[ ]` | Context meter and compaction |
+| `[~]` mock | Context meter and compaction. 2026-12-19: the context meter is built (`frontend/src/workbench/ContextMeter.tsx`, rendered at `Workbench.tsx:571`) and counts provider-reported compactions (`ContextMeter.tsx:24`; the Claude adapter maps `compact_boundary` to `context.usage` with `compacted=True`, `adapters/claude.py:214-215`). Missing: there is no `/compact` command (the help lists /help, /diff, /review, /cost and /clear only, `Workbench.tsx:604`) and compaction is not offered near the limit. |
 | `[~]` mock | The workbench supports /help, /diff, /cost and view-only /clear. 2026-12-16: help lists these supported commands only; other commands remain open. |
 | `[~]` mock | 2026-12-16: the session diff panel shows review attempts, findings, change approval and text-only per-file committed diffs with counts; approval uses the displayed patch hash. Keep branch and Discard remain available. |
 | `[~]` mock | `/review [claude|codex]`: a read-only review session over the kept branch's committed diff (2026-12-18, T-BE-33). Reuses the manual review; optional reviewer provider; workbench sessions get a synthesized read-only contract (acceptance and validation "not available (workbench session)"); panel shows queued, running, passed, failed (findings) or error. Mock adapters only; no real browser render. |
@@ -41,7 +41,7 @@ C runtime (C4–C9). Read [AGENT_RUNTIME.md](../AGENT_RUNTIME.md) and [SECURITY.
 | `[~]` mock | Opt-in notifications for new approvals and turn completion in the selected session while the browser document is hidden. |
 | `[ ]` | Web search and fetch toggle per session (off by default; through the proxy; results marked untrusted) |
 | `[x]` mock | Usage per turn and per session from normalized telemetry. Missing metrics display as unavailable. |
-| `[~]` mock | Ctrl/Cmd+Enter sends, Escape interrupts, and A or D on a focused approval allows once or denies. |
+| `[~]` mock | 2026-12-19 (T-UI-6, decided by the human): Enter sends and Shift+Enter inserts a new line (no send during IME composition; `Workbench.tsx:619`, help text `Workbench.tsx:604`, key test `workbench.test.tsx:87`). Escape interrupts, and A or D on a focused approval allows once or denies. The operator's message is recorded once as a `message.sent` event after every refusal check and before the turn starts (`sessions.py:471-473`, human-driven sessions only), shown once in the timeline after reload (`test_workbench.py:99-106`, `workbench.test.tsx:492`). Mock only. |
 | `[x]` mock | The existing plan card opens a read-only task timeline through the session events feed. |
 
 ## Technical requirements

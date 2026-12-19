@@ -28,7 +28,7 @@ C (session manager, contracts, local mode) and C.5 (workbench). B.5 tool recomme
 | `[ ]` | Operator-owned hooks for agent sessions (project hooks stay data) |
 | `[ ]` | Approved external development tools (linters, formatters, test runners) as typed invocations |
 | `[ ]` | Asset browsing |
-| `[ ]` | Three.js model inspection (first slice: inline preview of a branch `.glb` on the Changes card; no inspection data or Assets page yet) |
+| `[~]` mock | Three.js model inspection (first slice: inline preview of a branch `.glb` on the Changes card; no inspection data or Assets page yet). 2026-12-19: the preview exists (`frontend/src/changes/AssetPreview.tsx`, `ChangeAssets` used at `Execution.tsx:12` and `Workbench.tsx:5`; T-BE-25 `3689f2c`, three 0.187.0); the viewer was never rendered with real WebGL, so the evidence is mock (jsdom) only. |
 | `[x]` | Review flag for a branch `.glb` (T-BE-36): a valid `.glb` within 50 MiB on a local branch is a `GP-ASSET-1` finding (merge needs the operator's confirm), other binaries stay refused, the gate diff holds blob ids so a 5+ MiB file keeps; the workbench kept-session id also serves the asset routes; the asset list shows "3D asset: review before merging" |
 | `[ ]` | Animation playback |
 | `[ ]` | Source-to-runtime asset traceability (for example `.blend` → `.glb`) |

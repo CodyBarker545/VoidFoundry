@@ -4,7 +4,22 @@ Token efficiency is an architectural requirement: Void Foundry should add as lit
 
 ## Supervised native vs Foundry comparison
 
-One small synthetic task (`backend/benchmarks/compare-task.json`, the evaluation suite format, one task), one exact model, one starting commit, two separate disposable copies: Claude Code run natively in copy A, then the same task through Foundry's single-agent session in copy B. Operator command only (`python -m backend.app.compare`), no route. Written by T-BE-24; **not yet run against a real model**, and `prepare` never calls one.
+One small synthetic task (`backend/benchmarks/compare-task.json`, the evaluation suite format, one task), one exact model, one starting commit, two separate disposable copies: Claude Code run natively in copy A, then the same task through Foundry's single-agent session in copy B. Operator command only (`python -m backend.app.compare`), no route. Written by T-BE-24; `prepare` never calls a model. 2026-12-19 correction: it **has been run once against a real model** (see "Result: one sample" below); the earlier text here, "not yet run against a real model", was out of date.
+
+**Result: one sample (BENCH-prepare-1, BENCH-launch-1, BENCH-clean-1).** Recorded 2026-12-19 from the run files in `VoidFoundryWorkspaces\runs\BENCH-*.json/.log/.err` only. This is one sample on one tiny task; **no conclusion is drawn from it**.
+
+| Item | What the run files show |
+|---|---|
+| Date | `prepare` 2026-12-17 22:16:35 to 22:16:48 (exit 0). `launch` 2026-12-17 22:18:17 to 22:18:48 (exit 0, one launch, no retry). `clean` 2026-12-18 13:55:43 to 13:55:46 (exit 0). The real run was on 2026-12-17, not 2026-12-18 |
+| Provider and model | Claude Code 2.1.347 (adapter-verified), model `claude-sonnet-5-5` |
+| Limits | `--max-turns 20` on both sides; Foundry budget 20 units; 900 s timeout per side; the launch deadline field was 40 minutes |
+| Task | `fix_slugify` (hash `8eb9faa7bf9ad9cd`), start commit `4a5d238351bc8ec6056e3f89f7d9f082930d7281`, plan `compare-be2b9ffe` |
+| Native result | verified, total 14.661 s, stop completed, 1 file changed |
+| Foundry result | verified, total 14.079 s, stop completed, 1 file changed |
+| Cost, turns or requests, tokens, gate findings, diffs | not recorded in the surviving run files. `launch` printed only the two result lines and the report path; `report.md` and `report.json` were deleted when `clean` removed the plan folder on 2026-12-18. `TICKETS.md` (Benchmark plan row) quotes figures (cli cost 0.156 and 0.171 USD, 3 turns or requests each, output 431 and 704 tokens, 0 gate findings) that came from that report; they cannot be re-checked from the files |
+| Errors | `BENCH-*.err` files are all empty (0 bytes) |
+
+Method notes that apply to this sample: the two sides are not identical (see the asymmetries above), the times include start-up and the check scripts, and the real-call check was supervised by the human.
 
 **Prepare** (calls no model):
 

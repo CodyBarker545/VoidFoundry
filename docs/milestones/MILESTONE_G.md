@@ -1,6 +1,6 @@
 # Milestone G — Project activation
 
-Status: `[ ]` pending. Revised 2026-12-15 for trusted local mode. [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md §2](../AGENT_RUNTIME.md#2-architecture-and-execution-modes).
+Status: `[~]` backend and UI built, mock checks only (nine rows `[~]`; matches the roadmap cell). Revised 2026-12-15 for trusted local mode. [Master roadmap](../MILESTONE.md). Design: [AGENT_RUNTIME.md §2](../AGENT_RUNTIME.md#2-architecture-and-execution-modes).
 
 ## Purpose
 Turn agent work on for a real project (Pawns of Divinity, ChampionsInsight or any new one), one project at a time, with a short checklist that makes sure Git and backups can undo anything an agent does.
