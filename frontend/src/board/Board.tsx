@@ -204,6 +204,12 @@ function Scene({ projectId, sessionId, data, reload }: {
 
   // Without a saved viewport, fit what is there into the part of the board the docked panels do not cover.
   const rootRef = useRef<HTMLDivElement>(null);
+  /** Width of the board covered by the docked panels, from the board's left edge (hidden panels measure 0). */
+  function coveredWidth() {
+    const box = rootRef.current?.getBoundingClientRect();
+    const dock = rootRef.current?.closest(".sh-screen")?.querySelector(".sh-dock");
+    return dock && box ? Math.max(0, ...[...dock.children].map((c) => c.getBoundingClientRect().right - box.left)) + 12 : 0;
+  }
   useEffect(() => {
     if (!api || data.viewport || (!data.items.length && !data.scene.length)) return;
     const t = setTimeout(() => {
@@ -212,10 +218,7 @@ function Scene({ projectId, sessionId, data, reload }: {
       const minX = Math.min(...els.map((e) => e.x)), minY = Math.min(...els.map((e) => e.y));
       const maxX = Math.max(...els.map((e) => e.x + e.width)), maxY = Math.max(...els.map((e) => e.y + e.height));
       const { width, height } = api.getAppState();
-      const box = rootRef.current?.getBoundingClientRect();
-      const dock = rootRef.current?.closest(".sh-screen")?.querySelector(".sh-dock");
-      // Right edge of the visible panels, from the board's left edge (hidden panels measure 0).
-      const covered = dock && box ? Math.max(0, ...[...dock.children].map((c) => c.getBoundingClientRect().right - box.left)) + 12 : 0;
+      const covered = coveredWidth();
       const free = Math.max(200, width - covered);
       const zoom = Math.min(1, (free * 0.92) / Math.max(1, maxX - minX), (height * 0.92) / Math.max(1, maxY - minY));
       // A scene x shows at (x + scrollX) * zoom: centre the content in the free area.
@@ -265,10 +268,17 @@ function Scene({ projectId, sessionId, data, reload }: {
     if (!board || !text) return;
     const { scrollX, scrollY, zoom, width, height } = board.getAppState();
     const w = 280, h = 200;
+    // Centre of the part of the board the panels do not cover, nudged off any card already sitting there.
+    const covered = coveredWidth();
+    const free = Math.max(200, width - covered);
+    let x = -scrollX + (covered + free / 2) / zoom.value - w / 2;
+    let y = -scrollY + height / zoom.value / 2 - h / 2;
+    const cards = board.getSceneElements().filter(isCard);
+    while (cards.some((c) => Math.abs(c.x - x) < 20 && Math.abs(c.y - y) < 20)) { x += 24; y += 24; }
     try {
       const item = await createItem(projectId, sessionId, {
         kind: "note", title: text.split("\n")[0].slice(0, 60) || "Note", content: { text },
-        x: -scrollX + width / zoom.value / 2 - w / 2, y: -scrollY + height / zoom.value / 2 - h / 2, width: w, height: h,
+        x, y, width: w, height: h,
       });
       items.current.set(item.id, item);
       applyItems();
