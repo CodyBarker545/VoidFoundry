@@ -20,9 +20,14 @@ Void Foundry is a viewer and control surface around real Claude Code and Codex s
 
 ## Layout
 
-| Left | Middle | Right |
-|---|---|---|
-| Projects, and each project's sessions (newest first). New session button. | The session's chat: a straight mirror of the Claude Code or Codex session (messages, tool calls, outputs, approvals), with the composer at the bottom. | The board: an infinite whiteboard of the session's items. Items can be moved, resized, grouped, enlarged and annotated. |
+Revised 2026-12-19 on the human's Meshy screenshot: "the board is like underneath the chat so we can move the board around and the chat stays in the same place so we do not need to worry about board space".
+
+- **The board fills the whole work area**, edge to edge, underneath everything else: an infinite whiteboard of the session's items that can be panned, zoomed, moved, resized, grouped, enlarged and annotated. It has no width of its own to manage: no splitter, no collapse.
+- **On top of it, docked on the left, two fixed panels:**
+  - **Sessions:** projects and each project's sessions (newest first), search, New session. It can be hidden with one button, leaving more board.
+  - **Chat:** the session's chat, a straight mirror of the Claude Code or Codex session (messages, tool calls, outputs, approvals), with the composer at the bottom. Fixed width; it stays put while the board moves behind it.
+- **The app menu** becomes a narrow icon rail on this screen so the board gets the space.
+- Board controls (zoom, fit, full screen) sit in the board's bottom-right corner, never under the panels.
 
 ## The chat: a mirror, not a new chat
 
