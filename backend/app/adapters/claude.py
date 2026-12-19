@@ -253,7 +253,16 @@ class ClaudeAdapter(Wire):
             if not failed and tool in ("edit", "write"):
                 yield event("file.changed", path=relative(ctx, data["file_path"]), change=tool)
 
+    def clear_images(self):
+        self.images.clear()
+
     def exchange(self, ctx, text):
+        try:
+            yield from self._exchange(ctx, text)
+        finally:
+            self.images.clear()  # whether the turn ended, failed or was closed early: nothing rides to the next
+
+    def _exchange(self, ctx, text):
         turn = str(uuid.uuid4())
         blocks = [{"type": "text", "text": text}]
         for key, mime, data in self.images:

@@ -262,6 +262,16 @@ def test_claude_mode_model_and_prevalidated_image():
     assert result[0].kind == "attachment.added" and "synthetic" not in str(result[0])
     assert worker.sent[3]["message"]["content"][1]["source"]["media_type"] == "image/png"
     assert all(m["response"]["response"]["behavior"] == "deny" for m in worker.sent[-2:])
+    assert adapter.images == []  # consumed by the turn
+    # Images attached for a turn that never completes (the turn is closed early) do not ride to the next.
+    adapter.attach("late", "image/png", b"synthetic")
+    turn = adapter.exchange(ctx, "Stop")
+    next(turn)
+    turn.close()
+    assert adapter.images == []
+    adapter.attach("later", "image/png", b"synthetic")
+    adapter.clear_images()
+    assert adapter.images == []
 
 
 @pytest.mark.parametrize("fault", ["root", "missing", "move", "escape"])
