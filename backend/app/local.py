@@ -968,3 +968,14 @@ def revision_patch(root: Path, base: str, revision: str) -> str:
     diff = git_bytes(["diff", "--full-index", "--no-renames", "--no-textconv", "--no-ext-diff",
                       base, revision], cwd=Path(root))
     return hashlib.sha256(diff).hexdigest()
+
+
+def object_exists(root: Path, oid: str) -> bool:
+    """False only when Git answers that the object is not there; a timeout or other fault raises."""
+    if not REV.fullmatch(oid or ""):
+        raise ValueError("invalid object id")
+    try:
+        git_bytes(["cat-file", "-e", oid], cwd=root, timeout=15)
+    except GitError:
+        return False
+    return True

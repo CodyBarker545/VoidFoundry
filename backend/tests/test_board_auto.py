@@ -152,7 +152,7 @@ def test_items_appear_update_and_keep_their_place(rig):
     t2 = rig.turn(sid, 2, "tweak it", TURN2)
     second = rig.board(sid)
     by_path2 = {i["source"]["path"]: i for i in second["items"]}
-    assert len(second["items"]) == len(first["items"]) + 2  # old.txt (deleted) and docs/more.md
+    assert len(second["items"]) == len(first["items"]) + 1  # docs/more.md
     moved = by_path2["src/main.py"]
     assert moved["id"] == main["id"] and (moved["x"], moved["y"], moved["width"], moved["height"]) == (900, -50, 500, 250)
     assert moved["content"] == dict(path="src/main.py", revision=t2, previous=t1, deleted=False)
@@ -160,16 +160,21 @@ def test_items_appear_update_and_keep_their_place(rig):
     assert by_path2["my notes.md"]["hidden"] is True  # a card the human hid stays hidden...
     assert by_path2["my notes.md"]["content"]["revision"] == t2  # ...but is kept current
     assert by_path2["art/sword.png"]["id"] == by_path["art/sword.png"]["id"]
-    gone = by_path2["old.txt"]
-    assert gone["content"] == dict(path="old.txt", revision=t2, previous=t1, deleted=True)
-    assert gone["kind"] == "document" and gone["source"]["turn"] == 2
+    assert "old.txt" not in by_path2  # deleted, and never had a card: none is made
+    more = by_path2["docs/more.md"]
     # the new column starts to the right of every existing card (the moved one reaches x = 1400)
-    assert gone["x"] == by_path2["docs/more.md"]["x"] == 1424 and {gone["y"], by_path2["docs/more.md"]["y"]} == {0, 324}
+    assert (more["x"], more["y"]) == (1424, 0)
     with Session(engine) as s:
         assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=sid)) == 2
         keys = s.scalars(select(db.BoardItem.auto_key).filter_by(session_id=sid)).all()
-        assert len(keys) == len(set(keys)) == 7
+        assert len(keys) == len(set(keys)) == 6
 
+
+    # a deleted file that has a card keeps it, marked deleted
+    t3 = rig.turn(sid, 3, "remove it", {"docs/more.md": None})
+    gone = {i["source"]["path"]: i for i in rig.board(sid)["items"]}["docs/more.md"]
+    assert gone["id"] == more["id"] and (gone["x"], gone["y"]) == (1424, 0)
+    assert gone["content"] == dict(path="docs/more.md", revision=t3, previous=t2, deleted=True)
 
 
 def test_two_readers_make_no_duplicates(rig):
@@ -298,3 +303,27 @@ def test_diff_route(rig, story, monkeypatch):
     assert r.status_code == 200 and r.text.rstrip("\n").endswith("[diff truncated]") and len(r.content) < 1100
     monkeypatch.setattr(boards, "MAX_FILE_BYTES", 10)
     assert rig.get(sid, "/diff", path="art/sword.png", to=t2, **{"from": t1}).status_code == 413
+
+
+def test_transient_failure_is_retried_not_skipped(rig, monkeypatch):
+    """A git fault that is not 'the tree is gone' must not advance the pointer: the next read retries."""
+    sid = rig.session(rig.start)
+    rig.turn(sid, 1, "one", {"t/a.py": "1\n"})
+    rig.turn(sid, 2, "two", {"t/b.py": "2\n"})
+    real, calls = boards.changed_paths, []
+
+    def flaky(root, old, new):
+        calls.append(new)
+        if len(calls) == 2:  # the second checkpoint fails once
+            raise boards.GitError("git diff-tree failed (128)")
+        return real(root, old, new)
+
+    monkeypatch.setattr(boards, "changed_paths", flaky)
+    first = rig.board(sid)["items"]
+    assert [i["source"]["path"] for i in first] == ["t/a.py"]  # checkpoint 1 done, 2 not skipped
+    with Session(rig.engine) as s:
+        assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=sid)) == 1
+    again = rig.board(sid)["items"]
+    assert sorted(i["source"]["path"] for i in again) == ["t/a.py", "t/b.py"]
+    with Session(rig.engine) as s:
+        assert s.scalar(select(db.SessionBoard.auto_checkpoint).filter_by(session_id=sid)) == 2
