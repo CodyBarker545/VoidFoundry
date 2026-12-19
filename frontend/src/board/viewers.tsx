@@ -97,6 +97,7 @@ function Model({ src, title, path }: { src: string; title: string; path?: string
   const ref = useRef<HTMLElement>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
+    setFailed(false);
     const el = ref.current;
     if (!el) return;
     const fail = () => setFailed(true);
