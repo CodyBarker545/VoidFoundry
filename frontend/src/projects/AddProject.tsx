@@ -36,6 +36,7 @@ export const PROBLEMS: Record<string, string> = {
   no_git: "This folder has no Git history yet.",
   no_marker: "The folder has no README.md, package.json, pyproject.toml or project.godot to identify it.",
   refused_files: "Some files look like secrets or are too large to save in a first commit.",
+  git_failed: "Git could not save the first commit.",
   catalog_changed: "The project list changed on disk. Run the preview again.",
   not_confirmed: "Tick the confirmation box.",
   invalid_project: "The project settings were refused. Check the fields.",
@@ -104,10 +105,10 @@ export function AddProject({ initialMode, onClose, onAdded }: {
 
   // Any change to the inputs makes an earlier preview stale.
   const reset = () => { setPreview(null); setConfirm(false); setGitSetup(false); setError(""); setRefused([]); };
-  const body = (confirmed: boolean) => ({
+  const body = (confirmed: boolean, git = gitSetup) => ({
     mode, name: name.trim(),
     ...(mode === "link" ? { path: path.trim() } : { parent: parent.trim(), folder: folder.trim() }),
-    init_git: mode === "new" ? true : gitSetup,
+    init_git: mode === "new" ? true : git,
     execution, providers: chosen,
     ...(template ? { template } : {}),
     confirmed,
@@ -130,10 +131,10 @@ export function AddProject({ initialMode, onClose, onAdded }: {
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   };
 
-  const run = async () => {
+  const run = async (git = gitSetup) => {
     setBusy(true); setError(""); setRefused([]);
     try {
-      setPreview(await post("register/preview", body(false)));
+      setPreview(await post("register/preview", body(false, git)));
       setConfirm(false);
     } catch (e) {
       setPreview(null);
@@ -215,11 +216,11 @@ export function AddProject({ initialMode, onClose, onAdded }: {
             <ul aria-label="Refused files">{preview.refused_files.map(f => <li key={f}><code>{f}</code></li>)}</ul></div>}
           {preview.problems.filter(c => c !== "no_git" && c !== "refused_files").map(c => <p key={c} role="alert" className="error">{problemText(c)}</p>)}
           {noGit && mode === "link" && <label className="ap-check"><input type="checkbox" checked={gitSetup}
-            onChange={e => setGitSetup(e.target.checked)} /> Set up Git and save the current files as a first commit</label>}
+            onChange={e => { setGitSetup(e.target.checked); void run(e.target.checked); }} /> Set up Git and save the current files as a first commit</label>}
           {!blocked && <label className="ap-check"><input type="checkbox" checked={confirm}
             onChange={e => setConfirm(e.target.checked)} /> I confirm adding this project{execution ? " with agents allowed to work in it" : " with agents not allowed to work in it"}</label>}
           <div className="ap-actions">
-            <button type="button" onClick={() => void run()} disabled={busy}>Preview again</button>
+            <button type="button" onClick={() => void run(gitSetup)} disabled={busy}>Preview again</button>
             <button type="submit" disabled={!canAdd}>{busy ? "Adding…" : "Add project"}</button>
           </div>
         </section>}
