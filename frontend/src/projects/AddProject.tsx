@@ -36,6 +36,7 @@ export const PROBLEMS: Record<string, string> = {
   no_git: "This folder has no Git history yet.",
   no_marker: "The folder has no README.md, package.json, pyproject.toml or project.godot to identify it.",
   refused_files: "Some files look like secrets or are too large to save in a first commit.",
+  foundry_checkout: "This folder is a copy of Void Foundry's own code and cannot be added as a project.",
   git_failed: "Git could not save the first commit.",
   catalog_changed: "The project list changed on disk. Run the preview again.",
   not_confirmed: "Tick the confirmation box.",
@@ -167,21 +168,21 @@ export function AddProject({ initialMode, onClose, onAdded }: {
       <div role="tablist" aria-label="How to add">{tab("link", "Link folder")}{tab("new", "New project")}</div>
       <form id="ap-panel" role="tabpanel" aria-labelledby={"ap-tab-" + mode} onSubmit={e => { e.preventDefault(); void (preview ? (canAdd && add()) : (ready && run())); }}>
         {mode === "link" ? <>
-          <label>Folder path
-            <input value={path} placeholder="D:\Projects\my-game" onChange={e => { setPath(e.target.value); reset(); }} />
+          <label htmlFor="ap-path">Folder path
+            <input id="ap-path" value={path} placeholder="D:\Projects\my-game" onChange={e => { setPath(e.target.value); reset(); }} />
           </label>
-          <label>Project name
-            <input value={name} onChange={e => { setNameEdit(e.target.value); reset(); }} />
+          <label htmlFor="ap-name">Project name
+            <input id="ap-name" value={name} onChange={e => { setNameEdit(e.target.value); reset(); }} />
           </label>
         </> : <>
-          <label>Project name
-            <input value={name} onChange={e => { setNameEdit(e.target.value); reset(); }} />
+          <label htmlFor="ap-name">Project name
+            <input id="ap-name" value={name} onChange={e => { setNameEdit(e.target.value); reset(); }} />
           </label>
-          <label>Parent folder
-            <input value={parent} placeholder="D:\Projects" onChange={e => { setParent(e.target.value); reset(); }} />
+          <label htmlFor="ap-parent">Parent folder
+            <input id="ap-parent" value={parent} placeholder="D:\Projects" onChange={e => { setParent(e.target.value); reset(); }} />
           </label>
-          <label>Folder name
-            <input value={folder} onChange={e => { setFolderEdit(e.target.value); reset(); }} />
+          <label htmlFor="ap-folder">Folder name
+            <input id="ap-folder" value={folder} onChange={e => { setFolderEdit(e.target.value); reset(); }} />
           </label>
         </>}
         <label>Template (optional)
