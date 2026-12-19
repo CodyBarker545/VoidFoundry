@@ -131,7 +131,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   }, [flush]);
 
   /** Make the scene's item cards match the items: add new ones, delete hidden ones, restore shown ones. */
-  function applyItems() {
+  function applyItems(undoable = true) {
     const board = apiRef.current;
     if (!board) return;
     const current = board.getSceneElementsIncludingDeleted();
@@ -151,7 +151,8 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     });
     const fresh = [...items.current.values()].filter((i) => !i.hidden && passes(i, filterRef.current) && !known.has(i.id)).sort(byOrder).map(cardElement);
     if (!changed && !fresh.length) return;
-    board.updateScene({ elements: [...fresh, ...next], captureUpdate: CaptureUpdateAction.IMMEDIATELY });
+    // A filter or a refresh is not the user's edit: keep it out of undo. Only the user's own hide/show stays undoable.
+    board.updateScene({ elements: [...fresh, ...next], captureUpdate: undoable ? CaptureUpdateAction.IMMEDIATELY : CaptureUpdateAction.NEVER });
   }
 
   // Live refresh: read the board again, add what the server made, update what changed; geometry and hiding stay the user's.
@@ -176,7 +177,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         }
       }
       if (!changed) return;
-      applyItems();
+      applyItems(false);
       bump();
       if (added.length) {
         setFresh((s) => new Set([...s, ...added]));
@@ -204,7 +205,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     wasLive.current = live;
   }, [live, pollOnce]);
 
-  useEffect(() => { filterRef.current = filter; applyItems(); bump(); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { filterRef.current = filter; applyItems(false); bump(); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function setHidden(id: string, hidden: boolean) {
     const item = items.current.get(id);

@@ -68,7 +68,7 @@ export function SessionScreen({ projectId }: { projectId: string }) {
   const showBoard = !narrow || boardView;
   // The board keeps refreshing while the open session has not ended.
   const row = sessions.data?.find(r => r.id === sessionId);
-  const live = !!row && row.state !== "ended";
+  const live = !!row && (row.state === "starting" || row.state === "active"); // the backend's LIVE_STATES
   return <div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}>
     {showBoard && <BoardPanel projectId={projectId} sessionId={sessionId} live={live} />}
     <div className="sh-dock">
