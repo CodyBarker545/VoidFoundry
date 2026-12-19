@@ -549,11 +549,10 @@ def test_drop_branch_is_a_compare_and_swap(repo):
     assert lm.branch_tip(repo, "vf/run-1") is None
 
 
-def test_a_failed_worktree_cleanup_after_a_merge_is_a_warning_not_an_error(kept, review_rig, monkeypatch):
-    """One real merge whose cleanup fails with a GitError. The clause is `except (OSError, GitError)`
-    (sessions.py), so the PermissionError the old case used reaches it as an OSError subclass,
-    checked on the next test."""
-    error = GitError("worktree busy")
+@pytest.mark.parametrize("error", [PermissionError(32, "in use"), GitError("worktree busy")])
+def test_a_failed_worktree_cleanup_after_a_merge_is_a_warning_not_an_error(error, kept, review_rig, monkeypatch):
+    """A real merge whose cleanup fails: the Windows 'in use' PermissionError and a GitError are both
+    a session warning, never a failed merge (the `except (OSError, GitError)` clause in sessions.py)."""
     r = kept()
     approve(r)
 
@@ -571,10 +570,3 @@ def test_a_failed_worktree_cleanup_after_a_merge_is_a_warning_not_an_error(kept,
             db.SessionEvent.session_id == r["sid"], db.SessionEvent.kind == "session.warning"))]
     [cleanup] = [d for d in codes if d.get("code") == "worktree_cleanup_failed"]
     assert cleanup["path"] and type(error).__name__ in cleanup["error"]
-
-
-def test_a_permission_error_is_covered_by_the_cleanup_warning_clause():
-    """The Windows 'in use' case: PermissionError is an OSError, so `except (OSError, GitError)`
-    around LocalWorker.discard after a merge catches it as it catches the GitError flow above."""
-    assert issubclass(PermissionError, OSError) and not issubclass(PermissionError, GitError)
-    assert PermissionError(32, "in use").errno == 32
