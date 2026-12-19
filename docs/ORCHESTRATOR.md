@@ -24,10 +24,10 @@ Either Claude Code or Codex can be the orchestrator. Both read AGENTS.md, which 
 | Role | Owns | Role file | Default provider and model |
 |---|---|---|---|
 | Orchestrator | Turns milestone rows into tickets. Writes briefs. Chooses and dispatches roles. Verifies each result and runs the combined gate. Reports, and asks the human before any merge or push. Writes no feature code. | this file | the main session |
-| Backend builder | API routes, persistence and migrations, adapters and runtime, and the backend tests for its ticket. | `.claude/agents/backend-builder.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` |
-| Frontend builder | The workbench and other UI, and their frontend tests, built against the brief's API contract. | `.claude/agents/frontend-builder.md` | Claude Sonnet 5.5, or Codex `gpt-6.2-sol` |
-| Test engineer | Shared fixtures, the test runner, test-suite refactors, reliability investigations. | `.claude/agents/test-engineer.md` | Claude Sonnet 5.5 |
-| Reviewer | Inspects one exact revision and its evidence. Reports findings; the builder owns the fixes. | `.claude/agents/reviewer.md` | Claude Sonnet 5.5, or the other provider where a review requires it (Reviews) |
+| Backend builder | API routes, persistence and migrations, adapters and runtime, and the backend tests for its ticket. | `.claude/agents/backend-builder.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` (effort medium) |
+| Frontend builder | The workbench and other UI, and their frontend tests, built against the brief's API contract. | `.claude/agents/frontend-builder.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` (effort medium) |
+| Test engineer | Shared fixtures, the test runner, test-suite refactors, reliability investigations. | `.claude/agents/test-engineer.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`) |
+| Reviewer | Inspects one exact revision and its evidence. Reports findings; the builder owns the fixes. | `.claude/agents/reviewer.md` | Claude Sonnet 5.5 (`claude-sonnet-5-5`), or Codex `gpt-6.2-sol` where a review must be cross-provider (Reviews) |
 
 The `explorer` agent (`.claude/agents/explorer.md`, Claude Haiku) is a helper, not a role. It does cheap read-only searches while the orchestrator writes a brief.
 
@@ -84,21 +84,23 @@ Don't claim a check you didn't run.
 
 ## Parallel work and dispatch
 
-**Default: at most two active builders,** on independent tickets, in separate worktrees.
+**Two builders by default.** Add more (of either kind) when each one has:
+- an independent outcome;
+- separate ownership: its own files and worktree;
+- a settled contract: no open design, decision or API contract it waits on;
+- someone assigned to verify the combined result.
 
-**Add another builder** (of either kind) only when the extra builder:
-- owns a distinct, verifiable outcome;
-- works in separate files and its own worktree;
-- isn't waiting on an unsettled design, decision or API contract.
-
-A free slot alone is no reason to add a builder.
+Two is the starting point, not a ceiling. A free slot alone is no reason to add a builder.
 
 **A backend and a frontend builder can run in parallel on one feature** once the API contract is in both briefs. The frontend builds against the contract with a faked server; the backend builds exactly the contract.
 
 **Before dispatch, the orchestrator shows the human:**
-- each assignment: ticket, role, provider and model, worktree and branch;
-- its dependencies;
-- who verifies the pieces together. Usually the orchestrator: it combines the branches, reruns each focused check, then runs the combined gate.
+- **each assignment:** ticket, role, worktree and branch, and the **exact provider and model**:
+  - for Claude, the model id, for example `claude-sonnet-5-5`;
+  - for Codex, the model and effort, for example `gpt-6.2-sol`, effort medium, via `codex exec -m gpt-6.2-sol -s workspace-write -c model_reasoning_effort=medium`;
+  - where both providers are possible (backend and frontend builders), say which one was chosen;
+- **its dependencies;**
+- **who verifies the combined result.** Usually the orchestrator: it combines the branches, reruns each focused check, then runs the combined gate.
 
 **Don't silently substitute a provider or model.** If the chosen one isn't available (a limit, a budget, an outage), stop that dispatch and say so.
 
@@ -150,9 +152,16 @@ Every builder job and test run goes through the runner and is tracked there, not
 
 The ticket's Proof field says whether it gets one.
 
-**A different provider where required.** For approvals, migrations and Git operations, the reviewer runs on a different provider than the builder. If that provider isn't available, the orchestrator says so, and asks the human whether to wait or accept a same-provider review for that ticket. It never substitutes silently.
+**A different provider where required.** For approvals, migrations and Git operations, the reviewer runs on a different provider than the builder.
+- **If that provider isn't available,** the orchestrator says so, and asks the human whether to wait or to grant a same-provider exception for that ticket. It never substitutes silently.
+- **A same-provider exception is explicit and recorded.** It goes in the ticket row and the merge report with the human's words and the date. It never counts as satisfying the cross-provider check: that check stays recorded as `not done` until a different-provider review of the final revision is recorded.
+- **Merging with that check `not done`** needs the human's yes for that merge, given with the gap stated.
 
-The reviewer inspects the exact revision and the builder's evidence, and reports findings. The ticket's builder owns the fixes. A must-fix finding blocks the gate until fixed and re-checked.
+**What is reviewed:** the ticket's final revision, the one that will be merged.
+- When the builder fixes findings, the fixed revision is reviewed again as a whole diff against its base, not just the fix commit.
+- A review of an earlier revision doesn't count for a later one.
+
+The reviewer inspects that revision and the builder's evidence, and reports findings. The ticket's builder owns the fixes. A must-fix finding blocks the gate until it is fixed and the final revision is re-reviewed.
 
 ## Verification and merging
 
