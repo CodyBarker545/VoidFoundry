@@ -20,7 +20,7 @@ const MESSAGES: Record<string, string> = {
 export function attachmentMessage(code: string | undefined, sending: boolean): string | undefined {
   if (code === "too_large") return sending
     ? "The attached images are too large to send together (at most 4 images and 512 KiB in total)."
-    : "That image is too large to send (at most 5 MiB, 8000 pixels on a side, and it must shrink under 512 KiB).";
+    : "That image is too large. Images can be up to 5 MiB, 8000 pixels on a side and 16,777,216 pixels in total (for example 4096 × 4096). Resize it and try again.";
   return code ? MESSAGES[code] : undefined;
 }
 
@@ -70,9 +70,9 @@ function Thumbnail({ src, alt }: { src: string; alt: string }) {
     }).catch(() => { if (!stale) setFailed(true); });
     return () => { stale = true; if (blobUrl) URL.revokeObjectURL(blobUrl); };
   }, [src]);
-  if (shown) return <img src={shown} alt={alt} width={64} height={64} style={{ objectFit: "cover", borderRadius: ".3rem" }} />;
-  return <span role={failed ? "img" : undefined} aria-label={failed ? alt + " (preview unavailable)" : undefined}
-    style={{ display: "inline-block", width: 64, height: 64 }}>{failed ? "No preview" : "Loading…"}</span>;
+  if (shown) return <img className="wb-thumb" src={shown} alt={alt} width={64} height={64} />;
+  return <span className="wb-thumb wb-thumb-empty" role={failed ? "img" : undefined} aria-label={failed ? alt + " (preview unavailable)" : undefined}
+    >{failed ? "No preview" : "Loading…"}</span>;
 }
 
 export function imageFiles(list: FileList | File[] | null | undefined): File[] {
@@ -84,15 +84,15 @@ export function AttachmentTray({ url, items, uploading, disabled, provider, onPi
   onPick: (files: File[]) => void; onRemove: (id: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
-  return <div className="wb-attachments" style={{ flexBasis: "100%", display: "grid", gap: ".4rem" }}>
-    <div style={{ display: "flex", gap: ".5rem", alignItems: "center", flexWrap: "wrap" }}>
+  return <div className="wb-attachments">
+    <div className="wb-attach-bar">
       <button type="button" disabled={disabled || items.length + uploading >= MAX_ATTACHMENTS} onClick={() => input.current?.click()}>Attach images</button>
       <input ref={input} type="file" accept={IMAGE_TYPES.join(",")} multiple hidden aria-label="Choose images"
         onChange={e => { onPick(imageFiles(e.target.files)); e.target.value = ""; }} />
-      <small>Attached images are sent to {provider}'s service with your message. Up to {MAX_ATTACHMENTS}; paste or drop works too.</small>
+      <small className="muted wb-attach-note">Attached images are sent to {provider}'s service with your message. Up to {MAX_ATTACHMENTS}; paste or drop works too.</small>
     </div>
-    {(items.length > 0 || uploading > 0) && <ul aria-label="Attached images" style={{ display: "flex", gap: ".5rem", listStyle: "none", margin: 0, padding: 0, flexWrap: "wrap" }}>
-      {items.map(item => <li key={item.id} style={{ display: "grid", gap: ".2rem", justifyItems: "start" }}>
+    {(items.length > 0 || uploading > 0) && <ul className="wb-thumbs" aria-label="Attached images">
+      {items.map(item => <li key={item.id} className="wb-thumb-item">
         <Thumbnail src={url + "/attachments/" + encodeURIComponent(item.id)} alt={item.name || "Attached image"} />
         <button type="button" disabled={disabled} aria-label={"Remove " + (item.name || "image")} onClick={() => onRemove(item.id)}>Remove</button>
       </li>)}

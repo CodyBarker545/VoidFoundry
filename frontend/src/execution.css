@@ -1,0 +1,280 @@
+/* Execution (T-UI-8b): supervised execution in Chat (.exec) and the Tasks and Changes pages (.exec-page).
+   Built on the style.css design system; status labels are badges, never colour alone. */
+
+/* Status label: <span class="state completed">completed</span> reads as a badge. */
+.state {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-2);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  line-height: 1.5;
+  white-space: nowrap;
+  vertical-align: 1px;
+  color: var(--neutral-fg);
+  background: var(--neutral-bg);
+  border: 1px solid var(--neutral-border);
+  border-radius: var(--radius-pill);
+}
+.state.queued,
+.state.running,
+.state.active {
+  color: var(--info-fg);
+  background: var(--info-bg);
+  border-color: var(--info-border);
+}
+.state.completed,
+.state.approved {
+  color: var(--success-fg);
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+.state.failed,
+.state.blocked,
+.state.invalidated {
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+.state.cancelled,
+.state.interrupted,
+.state.superseded,
+.state.stale {
+  color: var(--warning-fg);
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+}
+.state.waiting {
+  color: var(--neutral-fg);
+  background: var(--neutral-bg);
+  border-color: var(--neutral-border);
+}
+
+/* Execution block inside a chat plan card. */
+.exec {
+  margin-top: var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  padding-top: var(--space-3);
+}
+.exec-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+.exec-bar > * {
+  margin: 0;
+}
+.exec-bar small,
+.exec-note {
+  margin: 0;
+  color: var(--text-muted);
+}
+.exec-note {
+  font-size: var(--fs-sm);
+}
+
+/* Task and run rows. */
+.exec-list {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-2) 0;
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.exec-list > li {
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.exec-list > li b {
+  color: var(--text);
+  font-weight: var(--fw-semibold);
+}
+.exec-list button {
+  margin-left: var(--space-2);
+}
+
+/* Tasks and Changes pages. */
+.exec-page {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.exec-page > * {
+  margin: 0;
+}
+.exec-page .panel {
+  min-width: 0;
+}
+.exec-page h3 {
+  margin: 0 0 var(--space-3);
+}
+.exec-page h4 {
+  margin: var(--space-4) 0 var(--space-2);
+}
+.exec-page .panel > ul:not(.exec-list):not(.files) {
+  padding-left: var(--space-5);
+  list-style: disc;
+}
+.exec-page .panel.change {
+  display: grid;
+  gap: var(--space-3);
+}
+.exec-page .panel.change > * {
+  margin: 0;
+}
+.exec-page > p.warn {
+  margin: 0;
+}
+
+.exec-table {
+  width: 100%;
+}
+.exec-table tr {
+  cursor: pointer;
+}
+.exec-table td {
+  line-height: 1.4;
+}
+.exec-table td:first-child {
+  white-space: nowrap;
+}
+.exec-table tr[aria-selected="true"] > td {
+  background: var(--accent-subtle);
+}
+.exec-table tr[aria-selected="true"] > td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.exec-table small {
+  margin: 0;
+}
+
+.events {
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  padding-left: var(--space-5);
+}
+.events b {
+  color: var(--text);
+  font-weight: var(--fw-semibold);
+}
+.exec-page pre,
+.run-panel pre {
+  overflow: auto;
+  max-height: 420px;
+}
+
+/* Patch diff colours. */
+.diff .add { color: var(--success-fg); }
+.diff .del { color: var(--danger-fg); }
+.diff .hunk { color: var(--info-fg); }
+
+.files {
+  list-style: none;
+  padding: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.files li + li {
+  margin-top: var(--space-1);
+}
+.chg {
+  display: inline-block;
+  min-width: 72px;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.chg.added { color: var(--success-fg); }
+.chg.deleted { color: var(--danger-fg); }
+.chg.modified { color: var(--warning-fg); }
+
+.run-panel {
+  margin-top: var(--space-2);
+  display: grid;
+  gap: var(--space-3);
+}
+.run-panel > * {
+  margin: 0;
+}
+.run-panel .diff {
+  overflow: auto;
+  max-height: 420px;
+}
+
+.timeline {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border-left: 2px solid var(--info-border);
+}
+.timeline .events {
+  margin: 0 0 var(--space-1);
+  font-size: var(--fs-xs);
+  max-height: 260px;
+  overflow: auto;
+}
+
+.branch-actions {
+  margin: var(--space-2) 0;
+  padding: var(--space-3);
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+.branch-actions > * {
+  margin: 0;
+}
+.branch-actions .findings {
+  padding-left: var(--space-5);
+}
+.branch-actions label,
+.run-panel label {
+  font-size: var(--fs-sm);
+}
+.full-access {
+  font-size: var(--fs-sm);
+  margin: var(--space-1) 0;
+}
+
+/* Validation classes rendered inside the run view. T-UI-8c owns validation/*; these are the
+   previous rules moved here from chat.css with tokens, kept so nothing regresses until 8c
+   styles them in its own stylesheet (which loads later or wins by specificity). */
+.result-card {
+  margin: var(--space-2) 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.result-card p {
+  margin: var(--space-1) 0;
+  overflow-wrap: anywhere;
+}
+.validation {
+  border-left: 2px solid var(--border);
+  margin: var(--space-2) 0 var(--space-2) var(--space-1);
+  padding-left: var(--space-3);
+}
+.validation .attempts,
+.validation .corrections {
+  margin: var(--space-1) 0;
+  padding-left: var(--space-5);
+}
+.validation pre {
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.validation .escalation {
+  margin-top: var(--space-2);
+}
