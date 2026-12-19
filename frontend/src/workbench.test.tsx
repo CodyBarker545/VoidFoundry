@@ -275,12 +275,12 @@ test("shows session markers and filters sessions", async () => {
   fake(kinds.map((kind, index) => ({ sequence: index + 1, kind, data: kind === "context.usage" ? { compacted: true, tokens: 42 } : kind === "attachment.added" ? { name: "fixture.png" } : kind === "checkpoint.created" ? { id: "cp1" } : kind === "provider.other" ? { text: "provider payload" } : {} })));
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context compacted · tokens: 42");
-  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "2 provider events"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
+  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "Other events · 3"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
   expect(screen.queryByText("unknown.future")).toBeNull();
   expect(screen.queryByText("provider.other", { exact: true })).toBeNull();
-  fireEvent.click(screen.getByText("2 provider events"));
+  fireEvent.click(screen.getByText("Other events · 3"));
   expect(screen.getAllByText(/provider payload/)).toHaveLength(2);
-  expect(screen.getByText("2 provider events").parentElement?.hasAttribute("open")).toBe(true);
+  expect(screen.getByText("Other events · 3").parentElement?.hasAttribute("open")).toBe(true);
   fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "another" } });
   expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
   expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
@@ -343,7 +343,7 @@ test("timeline handles uncompacted usage and collapses CLI events", async () => 
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context usage");
   expect(screen.getByText("session.cli").parentElement?.hasAttribute("open")).toBe(false);
-  expect(screen.getByText("2 provider events").parentElement?.hasAttribute("open")).toBe(false);
+  expect(screen.getByText("Other events · 3").parentElement?.hasAttribute("open")).toBe(false);
 });
 
 test("help lists the supported commands only", async () => {

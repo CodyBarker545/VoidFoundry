@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 
 // Same fake canvas as board-persistence.test.tsx (jsdom cannot draw Excalidraw); one fake server for this file.
 const h = vi.hoisted(() => ({
-  props: null as any, els: [] as any[], force: () => {},
+  props: null as any, els: [] as any[], force: () => {}, views: [] as any[],
   app: { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 },
 }));
 vi.mock("@excalidraw/excalidraw", async () => {
@@ -14,7 +14,8 @@ vi.mock("@excalidraw/excalidraw", async () => {
     getSceneElementsIncludingDeleted: () => h.els,
     getSceneElements: () => h.els.filter((e: any) => !e.isDeleted),
     getAppState: () => h.app,
-    updateScene: ({ elements }: any) => {
+    updateScene: ({ elements, appState }: any) => {
+      if (appState) { Object.assign(h.app, appState); h.views.push(appState); }
       if (elements) { h.els = elements; h.force(); setTimeout(() => h.props.onChange(h.els, h.app), 0); }
     },
   });
@@ -78,7 +79,8 @@ beforeAll(() => {
   }));
 });
 beforeEach(() => {
-  calls.length = 0; created.length = 0;
+  calls.length = 0; created.length = 0; h.views.length = 0;
+  Object.assign(h.app, { scrollX: 0, scrollY: 0, zoom: { value: 1 } });
   for (const k of Object.keys(files)) delete files[k];
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 });
@@ -257,4 +259,49 @@ test("the filter hides cards locally and saves nothing", async () => {
   await new Promise((r) => setTimeout(r, 900));
   expect(calls.every((c) => c.method === "GET")).toBe(true); // no PATCH or PUT
   expect(screen.queryByRole("button", { name: /Show hidden/ })).toBeNull(); // filtering is not hiding
+});
+
+const farItem = (x: number) => auto("far", "code", "far.ts", 2, { x, y: 0, width: 400, height: 300 });
+const filesFor = (path: string) => { files[`${FILES}?path=${path}&revision=t2`] = { status: 200, body: "far" }; };
+
+test("the first cards of a board that started empty get the first fit when they arrive by polling", async () => {
+  board = { scene: [], viewport: null, revision: 1, items: [] };
+  await mount();
+  await new Promise((r) => setTimeout(r, 300));
+  expect(h.views).toHaveLength(0); // nothing to fit yet
+  board.items.push(auto("first", "code", "a.ts", 1, { x: 0, y: 0, width: 400, height: 300 }));
+  files[`${FILES}?path=a.ts&revision=t1`] = { status: 200, body: "a" };
+  await tickPoll();
+  await new Promise((r) => setTimeout(r, 200));
+  expect(h.views).toHaveLength(1);
+  expect(h.views[0]).toMatchObject({ zoom: { value: 1 } }); // fitted (centred), not left at the scene origin
+  expect(h.views[0].scrollX).toBeGreaterThan(0);
+});
+
+test("new cards entirely off screen are scrolled into view, never zoomed", async () => {
+  board = { scene: [], viewport: { x: 0, y: 0, zoom: 1 }, revision: 1, items: [item("n", "note")] };
+  await mount();
+  board.items.push(farItem(2000)); filesFor("far.ts");
+  await tickPoll();
+  await new Promise((r) => setTimeout(r, 200));
+  expect(h.views).toHaveLength(1);
+  expect(h.views[0]).toEqual({ scrollX: 1000 - 24 - 2400, scrollY: 0 });
+  expect(h.views[0].zoom).toBeUndefined();
+});
+
+test("cards already on screen, or a view the user has moved, are left alone (only highlighted)", async () => {
+  board = { scene: [], viewport: { x: 0, y: 0, zoom: 1 }, revision: 1, items: [item("n", "note")] };
+  await mount();
+  board.items.push(auto("near", "code", "near.ts", 2, { x: 100, y: 50, width: 400, height: 300 }));
+  files[`${FILES}?path=near.ts&revision=t2`] = { status: 200, body: "near" };
+  await tickPoll();
+  await screen.findByText("near");
+  expect(h.views).toHaveLength(0);
+  // The user pans; a card far away arrives: the view stays.
+  h.app.scrollX = -300;
+  board.items.push(farItem(5000)); filesFor("far.ts");
+  await tickPoll();
+  await screen.findByText("far");
+  expect(h.views).toHaveLength(0);
+  expect(document.querySelector('[data-item-id="far"]')!.className).toContain("bd-fresh");
 });

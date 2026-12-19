@@ -79,8 +79,8 @@ test("outcomes, warnings, provider events and unknown kinds all have a place", (
   expect(turns.map(t => t.status)).toEqual([undefined, "completed", "failed", "interrupted", undefined]);
   expect(turns.find(t => t.number === 2)!.outcome).toBe("failed · boom");
   expect(items(2).find(i => i.kind === "notice")).toMatchObject({ text: "careful", tone: "warning" });
-  expect(one(2, "collapsed").entries.map(x => x.label)).toEqual(["provider.other", "session.cli"]);
-  expect(one(2, "other").entries.map(x => x.label)).toEqual(["unknown.future", "another.unknown"]);
+  expect(one(2, "collapsed").entries.map(x => x.label)).toEqual(["session.cli"]);
+  expect(items(2).flatMap(i => i.kind === "other" ? i.entries.map(x => x.label) : [])).toEqual(["provider.other", "unknown.future", "another.unknown"]);
   expect(turns[0].items[0]).toMatchObject({ kind: "notice", text: "Session started · provider: mock" });
 });
 
@@ -95,4 +95,18 @@ test("a rewind marks the turns after the one rewound to, and the before-rewind c
   expect(turns.filter(t => t.undone).map(t => t.number)).toEqual([2, 3]);
   expect(one(3, "checkpoint")).toMatchObject({ reason: "before_rewind", undoes: true });
   expect(items(3).find(i => i.kind === "notice" && i.text.startsWith("Files rewound to the end of turn 1"))).toBeDefined();
+});
+
+test("provider.other events that carry usage become the compact usage line; the rest fold into Other events", () => {
+  const rows = timeline([e(1, "turn.started"),
+    e(2, "provider.other", { usage: { input_tokens: 10, output_tokens: 3 } }),
+    e(3, "provider.other", { message: "unknown_update" }),
+    e(4, "provider.other", { message: "unknown_notification" }),
+    e(5, "turn.completed")]);
+  const list = rows.find(t => t.number === 1)!.items;
+  expect(list[0]).toMatchObject({ kind: "notice", text: "Context usage · input tokens: 10 · output tokens: 3" });
+  expect(list).toHaveLength(2);
+  expect(list[1]).toMatchObject({ kind: "other" });
+  expect((list[1] as { entries: unknown[] }).entries).toHaveLength(2); // one disclosure, not a heading per event
+  expect(list.some(i => i.kind === "collapsed")).toBe(false);
 });
