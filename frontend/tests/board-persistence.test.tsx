@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 // keeps the scene elements, and reports every change like the real one. What it cannot cover: real drawing, drag,
 // pan, the pointer handling of viewers inside the canvas, and the look of the controls (see the ticket report).
 const h = vi.hoisted(() => ({
-  props: null as any, els: [] as any[], force: () => {},
+  props: null as any, appStateUpdate: null as any, els: [] as any[], force: () => {},
   app: { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 },
 }));
 vi.mock("@excalidraw/excalidraw", async () => {
@@ -17,7 +17,10 @@ vi.mock("@excalidraw/excalidraw", async () => {
     getSceneElements: () => h.els.filter((e: any) => !e.isDeleted),
     getAppState: () => h.app,
     scrollToContent: () => {},
-    updateScene: ({ elements }: any) => { h.els = elements; h.force(); setTimeout(() => h.props.onChange(h.els, h.app), 0); },
+    updateScene: ({ elements, appState }: any) => {
+      if (appState) h.appStateUpdate = appState;
+      if (elements) { h.els = elements; h.force(); setTimeout(() => h.props.onChange(h.els, h.app), 0); }
+    },
   });
   const Excalidraw = (props: any) => {
     const [, set] = React.useState(0);
@@ -38,7 +41,10 @@ vi.mock("@excalidraw/excalidraw", async () => {
 // DiffView measures text on a canvas, which jsdom lacks: the fake shows the diff text and the mode it was given.
 vi.mock("@git-diff-view/react", () => ({
   DiffModeEnum: { Split: 1, Unified: 4 },
-  DiffView: (p: any) => <pre data-testid="diff" data-mode={p.diffViewMode}>{p.data.hunks[0]}</pre>,
+  DiffView: (p: any) => {
+    if (p.data.hunks[0] === "hello") throw new Error("cannot parse"); // stands in for a viewer that breaks on odd input
+    return <pre data-testid="diff" data-mode={p.diffViewMode}>{p.data.hunks[0]}</pre>;
+  },
 }));
 vi.mock("@git-diff-view/react/styles/diff-view.css", () => ({}));
 vi.mock("@google/model-viewer", () => ({ ModelViewerElement: {} }));
@@ -52,7 +58,8 @@ const item = (id: string, kind: string, extra: Record<string, unknown> = {}) => 
   id, kind, title: id + " title", origin: "human", source: {}, content: { text: id + " text" },
   x: 10, y: 20, width: 300, height: 200, z: 0, hidden: false, created_at: "2026-12-19T10:00:" + String(++seq).padStart(2, "0"), updated_at: "", ...extra,
 });
-type Call = { method: string; url: string; body?: any; headers?: any };
+type Call = { method: string; url: string; body?: any; headers?: any; keepalive?: boolean };
+const hold: { rev?: number; gate?: Promise<void> } = {}; // a PUT with this base revision waits for the gate
 const calls: Call[] = [];
 const boards: Record<string, { scene: any[]; viewport: any; revision: number; items: any[] }> = {};
 const stale: Record<string, number> = {}; // how many PUTs to answer 409
@@ -63,7 +70,7 @@ const on = (method: string, sid: string) => calls.filter((c) => c.method === met
 beforeAll(() => {
   vi.stubGlobal("fetch", async (url: string, init: any = {}) => {
     const method = init.method ?? "GET";
-    const call: Call = { method, url, headers: init.headers, body: init.body ? JSON.parse(init.body) : undefined };
+    const call: Call = { method, url, headers: init.headers, keepalive: init.keepalive, body: init.body ? JSON.parse(init.body) : undefined };
     calls.push(call);
     const m = /^\/api\/projects\/p\/sessions\/([^/]+)\/(board|files)(.*)$/.exec(url.split("?")[0]);
     if (!m) throw new Error("Unexpected request " + url);
@@ -72,6 +79,7 @@ beforeAll(() => {
     const b = boards[sid] ?? (boards[sid] = { scene: [], viewport: null, revision: 0, items: [] });
     if (method === "GET") return res(200, b);
     if (rest === "/scene") {
+      if (hold.gate && call.body.revision === hold.rev) await hold.gate;
       if (tooLarge[sid]) return res(413, { detail: { code: "too_large" } });
       if (stale[sid] > 0) { stale[sid]--; b.revision += 5; return res(409, { detail: { code: "stale", revision: b.revision } }); }
       if (call.body.revision !== b.revision) return res(409);
@@ -195,6 +203,23 @@ test("a stale revision reloads once, keeps the local drawing and saves again, ne
   expect(on("GET", "stale")).toHaveLength(3);
 });
 
+test("a drawing made while the stale retry is saving is kept and saved after it", async () => {
+  boards.race = { scene: [], viewport: null, revision: 1, items: [] };
+  stale.race = 1;
+  let release = () => {};
+  hold.rev = 6; hold.gate = new Promise<void>((r) => { release = r; });
+  await mount("race");
+  change((els) => [...els, sceneEl("first")]);
+  await waitFor(() => expect(on("PUT", "race")).toHaveLength(2)); // 409, then the retry (held on the server)
+  change((els) => [...els, sceneEl("late")]);
+  await new Promise((r) => setTimeout(r, 1000)); // longer than the debounce: its save now waits behind the retry
+  release();
+  await waitFor(() => expect(on("PUT", "race")).toHaveLength(3));
+  expect(on("PUT", "race").map((c) => c.body.revision)).toEqual([1, 6, 7]);
+  expect(on("PUT", "race")[2].body.scene.map((e: any) => e.id)).toEqual(["first", "late"]);
+  hold.gate = undefined;
+});
+
 test("a scene too large to save shows a short message and is not retried", async () => {
   boards.big = { scene: [], viewport: null, revision: 0, items: [] };
   tooLarge.big = true;
@@ -267,6 +292,9 @@ test("switching sessions flushes pending saves first and shows the other board, 
   expect(on("PATCH", "s1")).toHaveLength(1);
   expect(on("PATCH", "s1")[0].body).toEqual({ x: 77 });
   await waitFor(() => expect(on("PUT", "s1")).toHaveLength(1));
+  // Saves made on the way out may outlive the page; the ones made while working are ordinary requests.
+  expect([on("PATCH", "s1")[0].keepalive, on("PUT", "s1")[0].keepalive]).toEqual([true, true]);
+  expect(on("PUT", "move")[0]?.keepalive).toBeUndefined();
   await screen.findByText("Items this session produces will appear here.");
   expect(on("GET", "s2")).toHaveLength(1);
   expect(on("PUT", "s2")).toHaveLength(0);
@@ -278,4 +306,40 @@ test("without a session the panel shows the empty hint and loads nothing", () =>
   expect(screen.getByRole("region", { name: "Board" })).toBeTruthy();
   expect(screen.getByText("Items this session produces will appear here.")).toBeTruthy();
   expect(calls.length).toBe(before);
+});
+
+test("a viewer that breaks shows a message in its card and the rest of the board stays", async () => {
+  boards.broken = { scene: [], viewport: null, revision: 0, items: [
+    item("ok", "note", { title: "Fine" }), item("bad", "diff", { title: "Odd", content: { text: "hello" } })] };
+  const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+  await mount("broken");
+  expect(await screen.findByText("Can't show this item")).toBeTruthy();
+  expect(screen.getByText("ok text")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Hide Odd" })).toBeTruthy(); // the card's own controls still work
+  quiet.mockRestore();
+});
+
+test("with no saved viewport the content is fitted into the part of the board the panels do not cover", async () => {
+  boards.fit = { scene: [], viewport: null, revision: 0, items: [item("a", "note")] };
+  const rect = (right: number) => ({ left: 0, top: 0, right, bottom: 0, width: right, height: 0, x: 0, y: 0, toJSON: () => ({}) });
+  const spy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    return rect(this.classList.contains("sh-list") ? 260 : this.classList.contains("sh-chat") ? 400 : 0) as DOMRect;
+  });
+  h.appStateUpdate = null;
+  render(<div className="sh-screen"><div className="sh-dock"><aside className="sh-list" /><section className="sh-chat" /></div>
+    <Board projectId="p" sessionId="fit" /></div>);
+  await waitFor(() => expect(h.appStateUpdate).not.toBeNull());
+  spy.mockRestore();
+  // 1000 wide board, panels end at 400 (+12 gap): the 300x200 card is centred in the 588 px to their right at zoom 1.
+  expect(h.appStateUpdate).toEqual({ scrollX: 546, scrollY: 180, zoom: { value: 1 } });
+  expect(on("PUT", "fit")).toHaveLength(0);
+});
+
+test("highlighting stays cheap on hostile input: long text is left plain, runs of unterminated comments are bounded", async () => {
+  const { highlight, HIGHLIGHT_MAX } = await import("../src/board/viewers");
+  const started = Date.now();
+  expect(highlight("/*".repeat(HIGHLIGHT_MAX))).toEqual(["/*".repeat(HIGHLIGHT_MAX)]);
+  const nearCap = highlight("/* x ".repeat(HIGHLIGHT_MAX / 5 - 1));
+  expect(nearCap.length).toBeGreaterThan(0);
+  expect(Date.now() - started).toBeLessThan(2000);
 });

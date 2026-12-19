@@ -46,19 +46,24 @@ export async function loadBoard(projectId: string, sessionId: string): Promise<B
   return (await r.json()) as BoardData;
 }
 
+// keepalive lets a request outlive the page, but browsers cap such bodies at 64 KiB: above 60 KiB it is best effort.
+const KEEPALIVE_MAX = 60 * 1024;
+
 export async function saveScene(projectId: string, sessionId: string,
-  body: { scene: unknown[]; viewport: Viewport | null; revision: number }): Promise<number> {
+  body: { scene: unknown[]; viewport: Viewport | null; revision: number }, keepalive = false): Promise<number> {
+  const text = JSON.stringify(body);
   const r = await fetch(boardUrl(projectId, sessionId) + "/scene",
-    { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify(body) });
+    { method: "PUT", headers: JSON_HEADERS, body: text,
+      ...(keepalive && new TextEncoder().encode(text).length < KEEPALIVE_MAX ? { keepalive: true } : {}) });
   if (r.status === 409) throw new StaleBoard();
   if (r.status === 413) throw new TooLarge();
   await ok(r);
   return ((await r.json()) as { revision: number }).revision;
 }
 
-export async function patchItem(projectId: string, sessionId: string, id: string, patch: ItemPatch): Promise<BoardItem> {
+export async function patchItem(projectId: string, sessionId: string, id: string, patch: ItemPatch, keepalive = false): Promise<BoardItem> {
   const r = await ok(await fetch(boardUrl(projectId, sessionId) + "/items/" + encodeURIComponent(id),
-    { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify(patch) }));
+    { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify(patch), ...(keepalive ? { keepalive: true } : {}) }));
   return (await r.json()) as BoardItem;
 }
 
