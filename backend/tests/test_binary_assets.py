@@ -282,6 +282,7 @@ def test_a_glb_in_a_protected_path_still_needs_the_cross_provider_review_even_af
     assert w.merge(confirm=True).json()["merged"] is True
 
 # ---------------------------------------------------------------- reviewer prompt
+@pytest.mark.slow
 def test_the_reviewer_prompt_has_path_size_and_blob_id_but_not_the_bytes(lo):  # noqa: F811
     base = git(["rev-parse", "HEAD"], cwd=lo.repo).strip()
     git(["checkout", "-q", "-b", "side"], cwd=lo.repo)
@@ -377,6 +378,7 @@ def test_an_invalid_glb_in_a_task_is_still_a_hard_gate_failure(review_rig, rig, 
     assert out["findings"][0]["rule"].startswith("GP-FS-6 invalid 3D asset")
 
 
+@pytest.mark.slow
 def test_binary_notes_are_capped_and_a_path_cannot_forge_a_line(lo, monkeypatch):  # noqa: F811
     base = git(["rev-parse", "HEAD"], cwd=lo.repo).strip()
     git(["checkout", "-q", "-b", "many"], cwd=lo.repo)

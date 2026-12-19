@@ -262,6 +262,7 @@ def test_session_refused_while_the_real_worker_is_missing(rt, monkeypatch):
         assert s.scalars(select(db.AgentSession)).all() == []
 
 
+@pytest.mark.slow
 def test_make_bundle_reads_the_project_only(rt, monkeypatch):
     # Own bundle folder: background executors from other tests may use the shared one.
     monkeypatch.setattr(wk, "WORKSPACES", rt.tmp / "ws")
@@ -318,6 +319,7 @@ def test_policy_hash_unchanged_by_default_runtime_fields(rt):
 
 # ================================================================ task sessions
 
+@pytest.mark.slow
 def test_task_session_end_to_end_proposes_a_clean_patch(rt):
     before = snapshot(rt.repo)
     m, sid = task_session(rt, [[{"say": "Adding the cooldown."}, {"todo": ["write", "test"]},
@@ -339,6 +341,7 @@ def test_task_session_end_to_end_proposes_a_clean_patch(rt):
     assert rt.worker.workspaces(rt.pid) == [] and snapshot(rt.repo) == before
 
 
+@pytest.mark.slow
 def test_task_session_stores_patch_for_its_execution(rt):
     with Session(rt.engine) as s, s.begin():
         conv = db.Conversation(project_id=rt.pid, title="t")
@@ -364,6 +367,7 @@ def test_task_session_stores_patch_for_its_execution(rt):
         assert patch.sha256 == out["manifest"]["patch_sha256"] and patch.status == "proposed"
 
 
+@pytest.mark.slow
 def test_out_of_scope_and_protected_writes_reject_the_whole_patch(rt):
     before = snapshot(rt.repo)
     m, sid = task_session(rt, [[{"edit": "src/ok.py", "content": "ok\n"},
@@ -381,6 +385,7 @@ def test_out_of_scope_and_protected_writes_reject_the_whole_patch(rt):
     assert rt.worker.workspaces(rt.pid) == [] and snapshot(rt.repo) == before
 
 
+@pytest.mark.slow
 def test_nested_repository_is_refused_as_a_submodule(rt):
     m, sid = task_session(rt, [[{"edit": "src/sub/a.py", "content": "a\n"}]])
     m.send(sid, "go")
@@ -392,6 +397,7 @@ def test_nested_repository_is_refused_as_a_submodule(rt):
     assert ("GP-FS-7 submodule", "src/sub") in rules(out)
 
 
+@pytest.mark.slow
 def test_agent_tampering_with_its_git_dir_does_not_change_the_gate(rt):
     """The diff comes from the gate repository, not from the agent's .git."""
     m, sid = task_session(rt, [[{"edit": "src/a.py", "content": "a\n"}]])
@@ -405,6 +411,7 @@ def test_agent_tampering_with_its_git_dir_does_not_change_the_gate(rt):
     assert [f["path"] for f in out["manifest"]["files"]] == ["src/a.py"] and out["violations"] == []
 
 
+@pytest.mark.slow
 def test_upstream_patches_are_applied_and_excluded_from_the_delta(rt):
     upstream_session = task_session(rt, [[{"edit": "src/up.py", "content": "UP = 1\n"}]])
     m1, s1 = upstream_session
@@ -418,6 +425,7 @@ def test_upstream_patches_are_applied_and_excluded_from_the_delta(rt):
     assert [f["path"] for f in out["manifest"]["files"]] == ["src/down.py"]
 
 
+@pytest.mark.slow
 def test_plan_mode_is_read_only(rt):
     m, sid = task_session(rt, [[{"edit": "src/a.py", "content": "a\n"}, {"shell": "pytest"}]], mode="plan")
     m.send(sid, "look around")
@@ -426,6 +434,7 @@ def test_plan_mode_is_read_only(rt):
     assert m.end(sid, "propose")["manifest"]["files"] == []
 
 
+@pytest.mark.slow
 def test_ask_mode_contract_answers_and_defaults_to_deny(rt):
     m, sid = task_session(rt, [[{"edit": "src/a.py", "content": "a\n"}, {"edit": "docs/b.md", "content": "b\n"},
                                 {"shell": "curl example.invalid"}, {"ask": "network", "details": {"host": "x"}},
@@ -460,6 +469,7 @@ def test_repeated_denials_end_a_task_session(rt):
 
 # ================================================================ limits and budgets
 
+@pytest.mark.slow
 def test_turn_and_tool_call_limits(rt):
     spec = rt.make(max_turns=1, max_tool_calls=2)
     m, sid = task_session(rt, [[{"edit": f"src/{i}.py", "content": "x\n"} for i in range(4)]], spec=spec)
@@ -472,6 +482,7 @@ def test_turn_and_tool_call_limits(rt):
     m.end(sid, "discard")
 
 
+@pytest.mark.slow
 def test_wall_clock_limit_and_interrupt(rt):
     m, sid = task_session(rt, [[{"hang": True}], [{"hang": True}]])
     m.live[sid].ctx.deadline = time.monotonic() + 0.3
@@ -493,6 +504,7 @@ class RealFake(MockAdapter):
     real = True
 
 
+@pytest.mark.slow
 def test_real_adapters_spend_the_call_budget(rt):
     spec = rt.make()
     for budget in (None, Budget(0)):
@@ -517,6 +529,7 @@ class Broken(MockAdapter):
         raise RuntimeError("protocol error")
 
 
+@pytest.mark.slow
 def test_adapter_fault_fails_the_turn_closed(rt):
     spec = rt.make()
     m = rt.manager(adapters={"mock": lambda: Broken()})
@@ -545,6 +558,7 @@ def pending(m, sid: str, timeout: float = 5, *, after: str | None = None) -> str
         time.sleep(0.01)
 
 
+@pytest.mark.slow
 def test_human_approvals_wait_for_the_operator(rt):
     m, sid = human_session(rt, [[{"edit": "src/a.py", "content": "a\n"}, {"edit": "src/b.py", "content": "b\n"}]])
     result = {}
@@ -582,6 +596,7 @@ def test_interrupt_while_waiting_denies(rt):
     m.end(sid, "discard")
 
 
+@pytest.mark.slow
 def test_task_sessions_ignore_operator_resolve(rt):
     m, sid = task_session(rt, [[{"say": "x"}]], mode="ask")
     assert m.resolve(sid, "anything", "allow") is False
@@ -590,6 +605,7 @@ def test_task_sessions_ignore_operator_resolve(rt):
 
 # ================================================================ events, discard, recovery
 
+@pytest.mark.slow
 def test_events_are_bounded_and_redacted(rt):
     secret = "password = hunter22"
     m, sid = task_session(rt, [[{"say": f"I found {secret} in the config"}, {"todo": ["x" * 20000]}]])
@@ -606,6 +622,7 @@ def test_events_are_bounded_and_redacted(rt):
         event("approval.granted_by_model")
 
 
+@pytest.mark.slow
 def test_discard_removes_workspace_and_leaves_project(rt):
     before = snapshot(rt.repo)
     m, sid = task_session(rt, [[{"edit": "src/a.py", "content": "a\n"}]])
@@ -618,6 +635,7 @@ def test_discard_removes_workspace_and_leaves_project(rt):
     assert snapshot(rt.repo) == before
 
 
+@pytest.mark.slow
 def test_recover_interrupts_sessions_and_removes_orphans(rt):
     m, sid = task_session(rt, [[{"edit": "src/a.py", "content": "a\n"}]])
     m.send(sid, "go")
@@ -651,6 +669,7 @@ def drive(m, sid, answers, text="go"):
     return result.get("out")
 
 
+@pytest.mark.slow
 def test_allow_for_session_covers_the_same_paths_only(rt):
     m, sid = human_session(rt, [[{"edit": "src/a.py", "content": "1\n"}, {"edit": "src/a.py", "content": "2\n"},
                                  {"edit": "src/b.py", "content": "b\n"}],
@@ -666,6 +685,7 @@ def test_allow_for_session_covers_the_same_paths_only(rt):
     assert [f["path"] for f in out["manifest"]["files"]] == ["src/a.py"]
 
 
+@pytest.mark.slow
 def test_allow_for_session_commands_match_exact_text_and_never_push(rt):
     m, sid = human_session(rt, [[{"shell": "pytest -q"}, {"shell": "pytest -q"}, {"shell": "git push origin main"},
                                  {"shell": "pytest -q -x"}]])
@@ -676,6 +696,7 @@ def test_allow_for_session_commands_match_exact_text_and_never_push(rt):
     m.end(sid, "discard")
 
 
+@pytest.mark.slow
 def test_grants_belong_to_one_session(rt):
     m, first = human_session(rt, [[{"shell": "pytest -q"}]])
     assert drive(m, first, ["allow_session"]) == "completed"
@@ -686,6 +707,7 @@ def test_grants_belong_to_one_session(rt):
     m.end(first, "discard"), m.end(second, "discard")
 
 
+@pytest.mark.slow
 def test_effort_is_validated_recorded_and_needs_provider_support(rt, monkeypatch):
     m = rt.manager()
     sid = m.start(spec=rt.make(), project_id=rt.pid, provider="mock", mode="ask", driver="human", effort="high")

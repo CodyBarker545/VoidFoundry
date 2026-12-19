@@ -177,6 +177,7 @@ def test_task_session_with_a_gate_error_keeps_its_workspace_and_fails(lo, monkey
 
 
 # ------------------------------------------------------------------ normal paths are unchanged
+@pytest.mark.slow
 def test_no_changes_discard_and_a_small_change_behave_as_before(lo):
     m = lo.manager([], [edit("src/a.py", "A = 1\n")], [edit("src/b.py", "B = 1\n")])
     empty = lo.human(m)
@@ -197,6 +198,7 @@ def test_no_changes_discard_and_a_small_change_behave_as_before(lo):
 
 
 # ------------------------------------------------------------------ recovery
+@pytest.mark.slow
 def test_startup_recovery_leaves_the_retained_workspace_and_removes_real_orphans(lo, monkeypatch):
     m = lo.manager([edit("src/a.py", "A = 1\n")], [edit("src/b.py", "B = 1\n")])
     failed = lo.human(m)

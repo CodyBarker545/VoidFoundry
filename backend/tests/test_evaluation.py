@@ -97,6 +97,7 @@ def test_load_suite_refuses_invalid_file(tmp_path):
 
 # ------------------------------------------------------------ mock run
 
+@pytest.mark.slow
 def test_mock_run_records_one_result_per_attempt(rig):
     engine, work = rig
     run_id = ev.run_suite(engine, smoke(), provider="mock", model="m", repetitions=1, max_model_calls=0,
@@ -123,6 +124,7 @@ def test_mock_run_records_one_result_per_attempt(rig):
     assert work.is_relative_to(WORKSPACES) and not list(work.iterdir())
 
 
+@pytest.mark.slow
 def test_repetitions_multiply_attempts(rig):
     engine, work = rig
     run_id = ev.run_suite(engine, one_task(), provider="mock", model="m", repetitions=2, max_model_calls=0,
@@ -145,6 +147,7 @@ def test_absent_usage_stays_absent(rig):
 
 # ------------------------------------------------------------ budgets
 
+@pytest.mark.slow
 def test_budget_stop_by_model_calls(rig, monkeypatch):
     engine, work = rig
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "50")
@@ -171,6 +174,7 @@ def test_environment_budget_caps_the_run(rig, monkeypatch):
         assert run.state == "stopped" and run.used["model_calls"] == 1
 
 
+@pytest.mark.slow
 def test_budget_stop_by_time_with_injected_clock(rig):
     engine, work = rig
     ticks = iter(range(0, 10_000, 60))
@@ -206,6 +210,7 @@ def test_real_provider_refused_without_flag_or_budget(rig, monkeypatch):
 
 # ------------------------------------------------------------ operator command
 
+@pytest.mark.slow
 def test_cli_run_show_and_refusal(rig, monkeypatch, capsys):
     engine, work = rig
     monkeypatch.setattr(db, "database", lambda path=None: engine)

@@ -67,6 +67,7 @@ An independent reviewer is used only for risky tickets: session execution, permi
 
 1. Builders run only the affected checks for their ticket.
 2. The orchestrator reruns the ticket's check on the exact tree before committing it.
+2a. Per-ticket checks use the fast test tier: `python -m pytest -m "not slow" backend/tests -q -n 4` plus the slow test files the ticket touched, run in full. The full suite (`scripts/check.ps1`) is unchanged and runs once per combined candidate (see [Verification](TESTING.md), Test tiers).
 3. When a set of tickets forms a candidate, merge the lanes into a combined candidate and run the **full suite once** with the test runner (backend suite, Alembic single head, frontend tests and build). The one command is `scripts/check.ps1 -Path <worktree>`, started through `scripts/run-job.ps1`; it prints the tree fingerprint and writes one summary file next to the run records (see [Verification](TESTING.md)). A green run must be for the exact commit to be merged; any later change invalidates it.
 4. Report: candidate commit, diff summary, exact checks and outcomes, anything unverified.
 5. **Merge into `main` and push only with the human's explicit yes**, each time. Then fast-forward the lane branches to `main`.

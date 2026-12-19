@@ -129,3 +129,18 @@ def real_checks():
     and audit tests skip the subprocess. Request it, or mark the test with
     `@pytest.mark.usefixtures("real_checks")`, wherever the test asserts about validation results,
     correction rounds, failed validation, post-merge validation or re-validation."""
+
+
+# T-SUITE-3: a fast tier. `pytest -m "not slow"` skips the full-flow tests; a plain `pytest` (and
+# scripts/check.ps1) still runs everything, because markers only select and never skip.
+# These fixtures each build a git repository, worktrees and a full review/merge/workbench flow, which
+# takes seconds per test (the audit's timed run: 5-20 s each). A test whose fixture closure includes
+# one is marked `slow`. Other tests over about 3 s carry an explicit `@pytest.mark.slow`.
+SLOW_FIXTURES = frozenset({"review_rig", "kept", "escalated", "pair_rig", "pair", "gate", "wb",
+                           "workbench", "loop"})
+
+
+def pytest_collection_modifyitems(items) -> None:
+    for item in items:
+        if SLOW_FIXTURES.intersection(getattr(item, "fixturenames", ())):
+            item.add_marker(pytest.mark.slow)

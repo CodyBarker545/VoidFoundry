@@ -85,6 +85,7 @@ def launch(plan_file, plan, **over):
 
 # ------------------------------------------------------------ prepare
 
+@pytest.mark.slow
 def test_prepare_is_deterministic_and_makes_two_separate_copies(rig):
     first_file, first = prep(rig)
     second_file, second = prep(rig)
@@ -158,6 +159,7 @@ def test_launch_refusals_run_nothing(rig, monkeypatch):
 
 # ------------------------------------------------------------ full fake run
 
+@pytest.mark.slow
 def test_full_fake_run_reports_both_sides_and_cleans(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     plan_file, plan = prep(rig)
@@ -202,6 +204,7 @@ def test_full_fake_run_reports_both_sides_and_cleans(rig, monkeypatch):
         assert s.scalar(select(db.AgentSession.outcome)) in ("proposed", "blocked")
 
 
+@pytest.mark.slow
 def test_missing_usage_stays_absent(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     write_fake(rig["fake"].parent, mode="fix_nousage")
@@ -211,6 +214,7 @@ def test_missing_usage_stays_absent(rig, monkeypatch):
     assert "not reported" in (Path(plan["folder"]) / cmp.REPORT_MD).read_text(encoding="utf-8")
 
 
+@pytest.mark.slow
 def test_native_failure_is_recorded_and_not_retried(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     write_fake(rig["fake"].parent, mode="fail")
@@ -231,6 +235,7 @@ def supervised_task(steps):
     return ev.Task.model_validate(dict(task.model_dump(), mock_script=[steps]))
 
 
+@pytest.mark.slow
 def test_foundry_denies_non_edit_requests_at_once_and_allows_edits(rig):
     task = supervised_task([
         {"ask": "network", "details": {"url": "https://example.invalid"}},
@@ -294,6 +299,7 @@ def test_clean_refuses_folders_it_did_not_create(rig):
             path.unlink() if path.is_file() else path.rmdir()
 
 
+@pytest.mark.slow
 def test_main_command_flow_and_refusals(rig, monkeypatch, capsys):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     base = ["--test-fake"]
@@ -322,6 +328,7 @@ def resign(plan_file, plan, **over):
     return data
 
 
+@pytest.mark.slow
 def test_same_request_cap_on_both_sides(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     plan_file, plan = prep(rig)
@@ -364,6 +371,7 @@ def test_fake_cli_must_be_a_script(rig):
         prep(rig, cli_path=str(exe))
 
 
+@pytest.mark.slow
 def test_second_launch_after_a_crash_is_refused_by_the_lock(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     plan_file, plan = prep(rig)
@@ -382,6 +390,7 @@ def test_second_launch_after_a_crash_is_refused_by_the_lock(rig, monkeypatch):
         cmp._take_lock(Path(plan["folder"]))
 
 
+@pytest.mark.slow
 def test_default_database_is_inside_the_plan_folder_and_never_the_app_database(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     app_db = rig["tmp"] / "app.db"
@@ -410,6 +419,7 @@ def test_default_database_is_inside_the_plan_folder_and_never_the_app_database(r
         launch(plan_file2, data)
 
 
+@pytest.mark.slow
 def test_plan_commands_and_missing_keys_are_clean_refusals(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     plan_file, plan = prep(rig)
@@ -435,6 +445,7 @@ def test_plan_commands_and_missing_keys_are_clean_refusals(rig, monkeypatch):
     assert calls(rig["fake"]) == [] and calls(other) == []
 
 
+@pytest.mark.slow
 def test_gate_findings_and_notes_are_reported(rig, monkeypatch):
     monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "4")
     data = json.loads(TASK.read_text(encoding="utf-8"))
@@ -453,6 +464,7 @@ def test_gate_findings_and_notes_are_reported(rig, monkeypatch):
     assert "Foundry gate findings" in markdown and "Gate findings" in markdown
 
 
+@pytest.mark.slow
 def test_timeout_note_and_kill_errors_do_not_stop_the_report(rig, monkeypatch):
     class Dead:
         pid = 1

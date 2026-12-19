@@ -223,12 +223,14 @@ def preview(c, pid, run_id):
     return c.get(f"/api/projects/{pid}/runs/{run_id}/reexecute-preview")
 
 
+@pytest.mark.slow
 def test_reexecution_ignores_trace_fields_missing_from_an_old_contract(rig, source_run):
     c, pid, run_id = source_run
     rewrite_contracts(rig.engine, run_id, lambda d: {k: v for k, v in d.items() if k not in ex.TRACE_FIELDS})
     assert preview(c, pid, run_id).status_code == 200
 
 
+@pytest.mark.slow
 def test_reexecution_refused_when_the_approved_team_version_changed(rig, source_run):
     c, pid, run_id = source_run
     assert preview(c, pid, run_id).status_code == 200  # stored contracts say team_version None
@@ -242,6 +244,7 @@ def test_reexecution_refused_when_the_approved_team_version_changed(rig, source_
     assert refused.json()["detail"]["detail"] == "The approved team version changed from none to 1 since this task ran"
 
 
+@pytest.mark.slow
 def test_reexecution_refused_when_the_profile_changed(rig, source_run):
     c, pid, run_id = source_run
     rewrite_contracts(rig.engine, run_id, lambda d: dict(d, profile_hash="0" * 64))

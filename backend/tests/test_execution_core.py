@@ -343,6 +343,7 @@ DIAMOND = [scoped("base", "gameplay_engineer"), scoped("checks", "qa_engineer", 
 ROLES = {t["key"]: t["role"] for t in DIAMOND}
 
 
+@pytest.mark.slow
 def test_scheduler_runs_tasks_in_dependency_order(rig):
     before = snapshot(rig.root)
     fake = Fake([plan_reply(*DIAMOND)], respond=lambda k: writes_own_file(k, ROLES[k]))
@@ -365,6 +366,7 @@ def test_scheduler_runs_tasks_in_dependency_order(rig):
     assert snapshot(rig.root) == before
 
 
+@pytest.mark.slow
 def test_failed_task_blocks_only_its_dependents(rig):
     def respond(key):
         return "no edit block" if key == "checks" else writes_own_file(key, ROLES[key])
@@ -380,6 +382,7 @@ def test_failed_task_blocks_only_its_dependents(rig):
         assert run.state == "failed" and "checks" in run.detail and "final" in run.detail
 
 
+@pytest.mark.slow
 def test_selective_reexecution_keeps_unaffected_attempts(rig):
     def respond(key):
         if key == "checks" and fake.executed.count(key) == 1:
@@ -412,6 +415,7 @@ def test_reexecution_tracks_path_overlap_and_dependents():
     assert affected(tuple(deps), deps, paths, {"failed"}) == ["failed", "overlap", "downstream"]
 
 
+@pytest.mark.slow
 def test_blocked_status_stops_dependents(rig):
     blocked = json.dumps(dict(status="blocked", summary="Needs a decision", escalations=["Pick a radius"]))
     fake = Fake([plan_reply(*DIAMOND[:2])],
@@ -423,6 +427,7 @@ def test_blocked_status_stops_dependents(rig):
         assert run.state == "failed" and fake.executed == ["base"]
 
 
+@pytest.mark.slow
 def test_concurrency_runs_independent_classes_in_parallel(rig):
     rig.state["spec"] = rig.make(concurrency=2)
     plan = [scoped("code", "gameplay_engineer"), scoped("checks", "qa_engineer")]
@@ -442,6 +447,7 @@ def test_concurrency_runs_independent_classes_in_parallel(rig):
 
 # ================================================================ leases
 
+@pytest.mark.slow
 def test_lease_conflict_defers_dispatch_until_release(rig):
     rig.state["spec"] = rig.make(concurrency=2)
     plan = [scoped("first", "gameplay_engineer"), scoped("second", "gameplay_engineer")]  # same class
@@ -467,6 +473,7 @@ def test_lease_conflict_defers_dispatch_until_release(rig):
         assert active_leases(rig.engine) == []
 
 
+@pytest.mark.slow
 def test_lease_released_on_failure(rig):
     fake = Fake([plan_reply(scoped("rules", "gameplay_engineer"))], respond=lambda k: "garbage")
     with rig.client(fake) as c:
@@ -595,6 +602,7 @@ def test_collect_manifest_is_the_tasks_own_delta(tmp_path, ws):
     assert m["patch_sha256"] == hashlib.sha256(out["diff"].encode()).hexdigest()
 
 
+@pytest.mark.slow
 def test_collected_patch_reproduces_the_workspace_on_a_fresh_clone(tmp_path, ws):
     (ws.path / "src/game/a.py").write_text("changed\n")
     (ws.path / "src/game/b.py").unlink()
@@ -643,6 +651,7 @@ def test_patch_gate_rechecks_paths_written_outside_the_gateway(tmp_path, ws, act
     assert hit[path] is rule.startswith("GP-PROT") and hit["src/game/a.py"] is False
 
 
+@pytest.mark.slow
 def test_patch_gate_failure_rejects_the_whole_patch_end_to_end(rig, monkeypatch):
     """If the gateway were bypassed, the patch gate still fails the task and stores nothing."""
     before = snapshot(rig.root)
@@ -669,6 +678,7 @@ def test_patch_gate_failure_rejects_the_whole_patch_end_to_end(rig, monkeypatch)
 # ================================================================ recovery
 
 @pytest.mark.parametrize("crashed_state", ["queued", "running"])
+@pytest.mark.slow
 def test_recover_after_simulated_crash(rig, crashed_state):
     before = snapshot(rig.root)
     rig.state["spec"] = rig.make(max_attempts=1)

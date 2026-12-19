@@ -140,6 +140,7 @@ def workspaces_left(engine):
 
 # ---------------------------------------------------------------- end to end
 
+@pytest.mark.slow
 def test_end_to_end_execution(env):
     root, before = env["root"], snapshot(env["root"])
 
@@ -198,6 +199,7 @@ def test_end_to_end_execution(env):
     assert workspaces_left(env["engine"]) == []
 
 
+@pytest.mark.slow
 def test_mock_specialist_end_to_end(env):
     env["state"]["spec"] = env["make"](permissions=dict(conversation=True, planning=True, agent_execution=True,
                                                         providers=["mock"]))
@@ -271,6 +273,7 @@ def test_policy_schema_refuses_escalation(env):
         PlanTask.model_validate(task_)
 
 
+@pytest.mark.slow
 def test_approvals_bound_to_revision_and_policy(env):
     root = env["root"]
     with env["client"](Specialist([fenced("vf-plan", PLAN)])) as c:
@@ -359,6 +362,7 @@ def test_scope_rules():
         normalize("src/../x")
 
 
+@pytest.mark.slow
 def test_model_output_cannot_escalate(env):
     """Out-of-scope edits fail the task; extra fields cannot ask for more authority."""
     root, before = env["root"], snapshot(env["root"])
@@ -390,6 +394,7 @@ def test_model_output_cannot_escalate(env):
     assert workspaces_left(env["engine"]) == []
 
 
+@pytest.mark.slow
 def test_failed_upstream_blocks_dependents(env):
     replies = [fenced("vf-plan", PLAN), lambda p: "no edit block here"]
     with env["client"](Specialist(replies)) as c:
@@ -404,6 +409,7 @@ def test_failed_upstream_blocks_dependents(env):
 
 # ---------------------------------------------------------------- lifecycle
 
+@pytest.mark.slow
 def test_cancel_releases_leases(env):
     provider = Specialist([fenced("vf-plan", PLAN)])
     with env["client"](provider) as c:
@@ -448,6 +454,7 @@ def test_one_active_lease_per_resource(env):
         s.close()
 
 
+@pytest.mark.slow
 def test_restart_recovery_and_resume(env, monkeypatch):
     provider = Specialist([fenced("vf-plan", PLAN)])
     with env["client"](provider) as c:
@@ -492,6 +499,7 @@ def test_restart_recovery_and_resume(env, monkeypatch):
         assert c.post(f"/api/projects/{pid}/runs/{run['id']}/resume").status_code == 409
 
 
+@pytest.mark.slow
 def test_plan_revision_supersedes_active_run(env):
     patch = dict(upsert=[{**PLAN["tasks"][1], "description": "Changed after approval"}])
     provider = Specialist([fenced("vf-plan", PLAN)])

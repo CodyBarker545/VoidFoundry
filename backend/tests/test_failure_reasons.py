@@ -40,6 +40,7 @@ def report_provider_reason(monkeypatch, reason):
     ("usageLimitExceeded", TASK_USAGE),
     ("unexpected provider reason with internal information", "The task session failed. No patch was accepted."),
 ], ids=["usage_limit", "unknown"])
+@pytest.mark.slow
 def test_task_session_failure_text(rig, monkeypatch, reason, message):
     report_provider_reason(monkeypatch, reason)
     spec = rig.make(mode_ceiling="ask")
@@ -113,6 +114,7 @@ def test_manual_review_reports_provider_reason(review_rig, monkeypatch):
      "fix_pricing: attempt limit reached for this plan version",
      ["fix_pricing: approval is pending", "fix_pricing: attempt limit reached for this plan version"]),
 ], ids=["base_changed", "approval_only", "attempt_limit_only", "mixed"])
+@pytest.mark.slow
 def test_stale_run_detail_matches_preview_and_post(rig, base_changed, approval_removed, limit, message, problems):
     rig.state["spec"] = rig.make(max_attempts=limit)
     key = "fix_pricing"

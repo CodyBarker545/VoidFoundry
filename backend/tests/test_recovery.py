@@ -86,6 +86,7 @@ def test_restart_reconciles_sessions_reviews_and_analysis_jobs(rig, tmp_path):  
         assert sorted(j.state for j in s.scalars(select(db.AnalysisJob))) == ["completed", "interrupted"]
 
 
+@pytest.mark.slow
 def test_restart_removes_orphan_worktrees_and_branches_but_keeps_branches_awaiting_review(rig, tmp_path):  # noqa: F811
     """RECOVERY.md sections 1 and 2: startup cleanup of local worktrees, including one whose folder
     was deleted by hand (the Explorer case), while a kept (proposed) branch survives."""

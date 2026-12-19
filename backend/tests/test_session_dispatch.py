@@ -36,6 +36,7 @@ def sessions(engine):
         return s.scalars(select(db.AgentSession).order_by(db.AgentSession.created_at)).all()
 
 
+@pytest.mark.slow
 def test_three_task_plan_through_session_manager(rig):
     before = snapshot(rig.root)
     tasks = [scoped("first", "gameplay_engineer"), scoped("second", "qa_engineer", ["first"]),
@@ -76,6 +77,7 @@ def test_three_task_plan_through_session_manager(rig):
 
 
 @pytest.mark.parametrize("case", ["gate", "cancel", "worker", "failure", "secret"])
+@pytest.mark.slow
 def test_session_dispatch_failures_do_not_fall_back(rig, case, monkeypatch):
     before = snapshot(rig.root)
     task = scoped("first","gameplay_engineer")

@@ -258,6 +258,7 @@ def test_protocol_mismatch_is_the_result_and_not_retried(rig, monkeypatch):
     assert [x["method"] for x in lines(rig["fake"], "received.jsonl")] == ["initialize"]
 
 
+@pytest.mark.slow
 def test_timeout_is_recorded_and_the_process_is_killed(rig, monkeypatch):
     plan_file, plan = prep(rig, timeout=2)
     write_fake(rig["fake"].parent, mode="hang")

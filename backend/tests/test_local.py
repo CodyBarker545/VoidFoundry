@@ -132,6 +132,7 @@ def test_catalog_defaults_and_validation(lo):
     assert ex.policy_hash(lo.make(allow_full_access=True)) != ex.policy_hash(spec)
 
 
+@pytest.mark.slow
 def test_mode_selects_the_worker(lo):
     m = lo.manager()
     assert m.worker_for(lo.make()) is lo.local
@@ -244,6 +245,7 @@ def test_no_changes_keeps_nothing(lo):
 
 # ================================================================ merge, discard, integration (C24)
 
+@pytest.mark.slow
 def test_merge_no_ff_into_the_checked_out_branch(lo):
     m = lo.manager([edit("src/cooldown.py", "COOLDOWN = 2\n")])
     sid, _ = lo.proposed(m, None)
@@ -258,6 +260,7 @@ def test_merge_no_ff_into_the_checked_out_branch(lo):
         m.merge(sid, lo.pid, lo.repo, "main")
 
 
+@pytest.mark.slow
 def test_findings_block_the_merge_until_confirmed(lo):
     m = lo.manager([edit("AGENTS.md", "# anything goes\n"), edit("src/ok.py", "OK = 1\n")])
     sid, result = lo.proposed(m, None)
@@ -270,6 +273,7 @@ def test_findings_block_the_merge_until_confirmed(lo):
     assert events_of(lo.engine, sid, "session.warning")[-1]["confirmed_findings"] is True
 
 
+@pytest.mark.slow
 def test_merge_conflict_is_reported_and_aborted(lo):
     m = lo.manager([edit("src/taunt.py", "def taunt(unit):\n    return 'agent'\n")])
     sid, _ = lo.proposed(m, None)
@@ -299,6 +303,7 @@ def test_merge_refuses_a_dirty_target_and_bad_names(lo):
     m.discard_branch(sid, lo.pid)
 
 
+@pytest.mark.slow
 def test_merge_into_a_branch_that_is_not_checked_out(lo):
     git(["branch", "release"], cwd=lo.repo)
     m = lo.manager([edit("src/a.py", "A = 1\n")])
@@ -322,6 +327,7 @@ def test_discard_deletes_worktree_and_branch(lo):
         m.discard_branch(sid, str(uuid.uuid4()))
 
 
+@pytest.mark.slow
 def test_downstream_branches_from_upstream_branches(lo):
     m = lo.manager([edit("src/a.py", "A = 1\n")], [edit("src/c.py", "C = 1\n")],
                    [edit("src/b.py", "B = 1\n")])
@@ -339,6 +345,7 @@ def test_downstream_branches_from_upstream_branches(lo):
         lo.human(m, upstream_branches=("main",))
 
 
+@pytest.mark.slow
 def test_integration_branch_in_dependency_order(lo):
     m = lo.manager([edit("src/a.py", "A = 1\n")], [edit("src/b.py", "B = 1\n")])
     a, _ = lo.proposed(m, None)
@@ -353,6 +360,7 @@ def test_integration_branch_in_dependency_order(lo):
         m.integrate(lo.pid, lo.repo, "vf/run-1", base, [a])
 
 
+@pytest.mark.slow
 def test_integration_stops_on_conflict(lo):
     m = lo.manager([edit("src/taunt.py", "one\n")], [edit("src/taunt.py", "two\n")])
     a, _ = lo.proposed(m, None)
@@ -362,6 +370,7 @@ def test_integration_stops_on_conflict(lo):
     assert "vf/run-2" not in branches(lo.repo)
 
 
+@pytest.mark.slow
 def test_orphans_are_removed_after_a_restart(lo):
     m = lo.manager([edit("src/a.py", "A = 1\n")], [edit("src/b.py", "B = 1\n")])
     kept, _ = lo.proposed(m, None)
@@ -378,6 +387,7 @@ def test_orphans_are_removed_after_a_restart(lo):
 
 # ================================================================ parallel sessions
 
+@pytest.mark.slow
 def test_two_sessions_in_parallel_in_separate_worktrees(lo):
     gate = threading.Barrier(2)
 
@@ -618,6 +628,7 @@ def alive(pid):
         handle.Close()
 
 
+@pytest.mark.slow
 def test_local_launcher_runs_in_the_worktree_under_a_job_object(lo, monkeypatch):
     script = lo.tmp / "fake_cli.py"
     script.write_text(FAKE_CLI)
@@ -657,6 +668,7 @@ def test_resolve_cli_refuses_shims(monkeypatch, tmp_path):
 
 # ================================================================ API routes (C24)
 
+@pytest.mark.slow
 def test_branch_routes_behind_the_guard(lo, monkeypatch):
     monkeypatch.setenv("VF_SCHEDULER", "0")
     monkeypatch.setattr(main, "catalog", lambda: [lo.make()])
@@ -686,6 +698,7 @@ def test_branch_routes_behind_the_guard(lo, monkeypatch):
 
 # ================================================================ a plan run in local mode (end to end)
 
+@pytest.mark.slow
 def test_plan_run_in_local_mode_branches_downstream_and_integrates(rig, monkeypatch):
     from backend.tests.test_execution_core import Fake, drive, executions, plan_reply, scoped, start
     before = snapshot(rig.root)
@@ -759,6 +772,7 @@ def test_asset_folders_must_be_plain_paths_and_task_mode_needs_an_auto_ceiling()
     assert projects.ExecutionPolicy(**dict(POLICY, task_mode="auto")).task_mode == "auto"
 
 
+@pytest.mark.slow
 def test_copy_mode_brings_ignored_assets_read_only_and_keeps_them_out_of_the_branch(lo, art):
     live = {p: p.read_bytes() for p in art.rglob("*") if p.is_file()}
     m = lo.manager([edit("src/a.py", "A = 1\n")])
@@ -825,6 +839,7 @@ def test_no_assets_mode_and_isolated_contracts_are_unchanged(lo, art):
     assert ex.policy_hash(lo.make()) != ex.policy_hash(lo.make(task_mode="auto"))
 
 
+@pytest.mark.slow
 def test_branches_route_lists_merge_targets_and_merges_into_one(lo, monkeypatch):
     monkeypatch.setenv("VF_SCHEDULER", "0")
     monkeypatch.setattr(main, "catalog", lambda: [lo.make()])

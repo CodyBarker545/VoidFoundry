@@ -76,6 +76,7 @@ def test_program_inside_the_project_is_refused(repo):
 
 # ------------------------------------------------------------------ real runs (the test interpreter)
 
+@pytest.mark.slow
 def test_passing_and_failing_revisions_are_classified(repo):
     root, base = repo
     broken = commit(root, {"src/calc.py": "def add(a, b):\n    return a - b\n\n\ndef half(n):\n    return n / 2\n",
@@ -99,6 +100,7 @@ def test_passing_and_failing_revisions_are_classified(repo):
     assert not list((v.VALIDATIONS).iterdir())
 
 
+@pytest.mark.slow
 def test_failing_on_base_too_is_pre_existing(repo):
     root, _ = repo
     base = commit(root, {"tests/test_calc.py": "def test_known_bad():\n    assert False\n"})
@@ -107,6 +109,7 @@ def test_failing_on_base_too_is_pre_existing(repo):
     assert [(f.detail, f.route) for f in report.failures] == [("pre_existing", "none")] and report.passed
 
 
+@pytest.mark.slow
 def test_timeout_kills_the_process_tree(repo):
     root, base = repo
     slow = v.Check(name="slow", kind="build", program=PY, timeout=2,

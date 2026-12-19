@@ -116,6 +116,7 @@ def test_scope_lists_overlap_when_any_pair_does():
 
 # ================================================================ C18: parallel dispatch
 
+@pytest.mark.slow
 def test_one_action_approves_everything_and_runs_tasks_in_parallel_with_their_own_providers(rig):
     tracker = Tracker({"gameplay": [edit("src/gameplay.py", "G = 1\n")],
                        "checks": [edit("tests/test_checks.py", "def test_checks(): pass\n")]},
@@ -156,6 +157,7 @@ def test_one_action_approves_everything_and_runs_tasks_in_parallel_with_their_ow
     assert snapshot(rig.root) == before
 
 
+@pytest.mark.slow
 def test_overlapping_write_scopes_wait_without_starving_independent_tasks(rig):
     tracker = Tracker({"first": [edit("src/first.py", "A = 1\n")], "second": [edit("src/second.py", "B = 1\n")],
                        "checks": [edit("tests/test_c.py", "def test_c(): pass\n")]}, hold={"first", "checks"})
@@ -193,6 +195,7 @@ def test_approve_all_without_execution_only_approves(rig):
 
 # ================================================================ C19: run view
 
+@pytest.mark.slow
 def test_run_view_session_timeline_and_cancel_one_or_all(rig):
     tracker = Tracker({"first": [edit("src/first.py", "A = 1\n"), {"shell": "pytest -q"}],
                        "checks": [edit("tests/test_c.py", "def test_c(): pass\n")]}, hold={"first", "checks"})
@@ -238,6 +241,7 @@ def test_run_view_session_timeline_and_cancel_one_or_all(rig):
 # ================================================================ C2, C7: task permission mode
 
 @pytest.mark.parametrize("task_mode", ["ask", "auto"])
+@pytest.mark.slow
 def test_task_sessions_run_in_the_contract_permission_mode(rig, task_mode):
     from sqlalchemy import select
     from sqlalchemy.orm import Session

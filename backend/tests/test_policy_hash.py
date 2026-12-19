@@ -81,6 +81,7 @@ def change_live_policy(c, pid):
     return spec
 
 
+@pytest.mark.slow
 def test_review_policy_change_stales_plan_and_task_approvals(approved_run):
     c, pid, url, cid, run_id = approved_run
     runs = f"/api/projects/{pid}/runs"
@@ -160,6 +161,7 @@ def test_review_session_reports_stale_contract_policy(dispatched_task, rig, same
 
 
 @pytest.mark.parametrize("policy_changed", [True, False])
+@pytest.mark.slow
 def test_reexecution_reports_when_original_contract_policy_changed(dispatched_task, rig, policy_changed):
     c, pid, url, _, execution_id, _, _ = dispatched_task
     with Session(rig.engine) as s, s.begin():

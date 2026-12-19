@@ -70,6 +70,7 @@ def test_revert_succeeds_and_flags_when_the_audit_fails(kept, review_rig, monkey
     assert rows_of(r["client"], "integration.revert") == []
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_automatic_revert_is_audited_with_the_platform_actor(kept, review_rig):
     r = kept()
@@ -153,6 +154,7 @@ def test_run_create_succeeds_and_flags_when_the_audit_fails(rig, monkeypatch):
         assert rows_of(c, "run.create") == []
 
 
+@pytest.mark.slow
 def test_run_reexecute_writes_an_audit_row(rig):
     fake = make_run(rig, DIAMOND, respond=lambda k: "no edit block" if k == "checks" else writes_own_file(k, ROLES[k]))
     with rig.client(fake) as c:
@@ -168,6 +170,7 @@ def test_run_reexecute_writes_an_audit_row(rig):
 
 # ---------------------------------------------------------------- dispatch execution check (T-BE-28)
 
+@pytest.mark.slow
 def test_dispatch_refuses_when_execution_was_disabled_and_resumes_after_re_enabling(rig):
     fake = make_run(rig, [scoped("rules", "gameplay_engineer")])
     with rig.client(fake) as c:

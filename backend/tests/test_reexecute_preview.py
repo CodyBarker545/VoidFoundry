@@ -89,6 +89,7 @@ def test_preview_reports_reasons_and_retained_in_plan_order_without_writes(rig, 
 
 
 @pytest.mark.parametrize("confirm", [True, False], ids=["matching_hash", "no_body"])
+@pytest.mark.slow
 def test_reexecute_selects_previewed_tasks(rig, source_run, confirm):
     c, pid, source_id = source_run
     url = f"/api/projects/{pid}/runs/{source_id}/reexecute"
@@ -105,6 +106,7 @@ def test_reexecute_selects_previewed_tasks(rig, source_run, confirm):
     assert list(run_row(rig.engine, run["id"]).selection["retained_executions"]) == preview["retained"]
 
 
+@pytest.mark.slow
 def test_reexecute_rejects_stale_selection_without_creating_run(rig, source_run):
     c, pid, source_id = source_run
     url = f"/api/projects/{pid}/runs/{source_id}/reexecute"
@@ -123,6 +125,7 @@ def test_reexecute_rejects_stale_selection_without_creating_run(rig, source_run)
 
 
 @pytest.mark.parametrize("value", ["a" * 63, "g" * 64, " " + "a" * 64, 123])
+@pytest.mark.slow
 def test_reexecute_rejects_malformed_hash(rig, source_run, value):
     c, pid, source_id = source_run
     before = snapshot_rows(rig.engine)
@@ -132,6 +135,7 @@ def test_reexecute_rejects_malformed_hash(rig, source_run, value):
 
 
 @pytest.mark.parametrize("code", ["run_state", "run_active", "nothing_to_retry", "stale_run"])
+@pytest.mark.slow
 def test_preview_conflicts_match_reexecute(rig, source_run, code):
     c, pid, source_id = source_run
     with Session(rig.engine) as s, s.begin():

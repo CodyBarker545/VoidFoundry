@@ -144,6 +144,7 @@ def test_project_binding_is_hashed_and_does_not_authorize_chat(rt):
 
 
 @pytest.mark.parametrize("fault", [None, "reported_version", "reported_model"])
+@pytest.mark.slow
 def test_default_app_dispatch_uses_registered_worker_and_zero_budget(lo, monkeypatch, fault):
     binary, data = install_fixture(lo.tmp, monkeypatch)
     agent = enabled(data)

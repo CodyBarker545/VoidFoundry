@@ -39,6 +39,11 @@ def finding(severity="blocking", path="src/calc.py", rule="VF-CORRECTNESS", line
 @pytest.fixture
 def review_rig(rig, monkeypatch, tmp_path, request):
     if "real_checks" not in request.fixturenames:
+        # T-SUITE-3 guard: a validation_test needs real checks; the prepared result would pass silently.
+        if request.node.get_closest_marker("validation_test"):
+            pytest.fail("this test is marked validation_test but does not request the real_checks fixture, so "
+                        "review_rig would give it a prepared passing validation result instead of a real one. "
+                        'Add @pytest.mark.usefixtures("real_checks") (docs/TESTING.md).', pytrace=False)
         prepared_checks(monkeypatch)
     monkeypatch.setattr(v, "VALIDATIONS", tmp_path / "validation")
     monkeypatch.setattr(v, "BASE_CACHE", tmp_path / "validation-cache")
@@ -176,6 +181,7 @@ def test_review_passes_on_another_provider_in_its_own_read_only_worktree(review_
     assert view["reviews"][0]["status"] == "passed" and view["reviews"][0]["provider"] == "codex"
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_blocking_finding_is_corrected_in_the_same_session_then_re_reviewed(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)], [edit("src/calc.py", FIXED)]],
@@ -197,6 +203,7 @@ def test_blocking_finding_is_corrected_in_the_same_session_then_re_reviewed(revi
     assert git(["show", f"{out['branch']}:src/calc.py"], cwd=review_rig.root) == FIXED
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_a_repeated_blocking_finding_escalates_and_holds_the_branch(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)], [edit("src/calc.py", ADDED + "# tried\n")]],
@@ -273,6 +280,7 @@ def test_protected_paths_need_a_cross_provider_review(review_rig):
     assert not review_rig.seen.reviews  # no reviewer started
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_review_off_keeps_validation_only(review_rig):
     r = review_rig.run([[edit("src/calc.py", ADDED)]], [[reply(finding())]],
@@ -281,6 +289,7 @@ def test_review_off_keeps_validation_only(review_rig):
     assert not rows(review_rig.engine, db.ReviewRun) and not review_rig.seen.reviews
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_failing_validation_is_not_reviewed(review_rig):
     review_rig.run([[edit("src/calc.py", BROKEN)], [edit("src/calc.py", ADDED)]], [[reply()]])

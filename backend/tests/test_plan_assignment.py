@@ -4,6 +4,7 @@ Mock providers only (VF_MODEL_CALL_BUDGET stays 0); the repository is synthetic.
 The preferred provider is a fake named "claude" that must never run when the operator
 approves the mock adapter instead.
 """
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -86,6 +87,7 @@ def test_catalog_binding_is_shown_and_fixed(rig):
             "Assignment fixed by operator binding"
 
 
+@pytest.mark.slow
 def test_approved_override_runs_on_that_adapter_and_is_recorded(rig):
     c, pid, url, mock, preferred = setup(rig)
     with c:
@@ -126,6 +128,7 @@ def test_invalid_assignments_are_rejected(rig):
         assert set(c.get(url).json()["plan"]["approvals"].values()) == {"pending"}
 
 
+@pytest.mark.slow
 def test_approve_all_with_assignments(rig):
     c, _, url, _, _ = setup(rig)
     with c:
@@ -137,6 +140,7 @@ def test_approve_all_with_assignments(rig):
         assert set(view["approvals"].values()) == {"approved"}
 
 
+@pytest.mark.slow
 def test_reapproval_supersedes_and_changed_assignment_makes_old_approval_stale(rig):
     c, _, url, _, _ = setup(rig)
     with c:
@@ -163,7 +167,6 @@ def test_reapproval_supersedes_and_changed_assignment_makes_old_approval_stale(r
 
 import threading  # noqa: E402
 
-import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from backend.app import local as lm  # noqa: E402
@@ -200,6 +203,7 @@ def session_rig(rig):
     return c, pid, f"{base}/{cid}", cid, made
 
 
+@pytest.mark.slow
 def test_session_path_runs_the_approved_adapter(rig):
     c, pid, url, cid, made = session_rig(rig)
     with c:

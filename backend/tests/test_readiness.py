@@ -20,6 +20,7 @@ def report(client, url):
     return body, {item["id"]: item for item in body["items"]}
 
 
+@pytest.mark.slow
 def test_readiness_and_human_activation(rig):
     git(["branch", "-M", "main"], cwd=rig.root)
     with rig.client(Fake()) as client:
@@ -62,6 +63,7 @@ def test_readiness_and_human_activation(rig):
         assert report(client, url)[0]["next_level"] is None
 
 
+@pytest.mark.slow
 def test_readiness_git_and_catalog_checks(rig):
     root = rig.root
     git(["branch", "-M", "main"], cwd=root)
@@ -122,6 +124,7 @@ def refused(response, expected):
     assert str(expected) in body["detail"]
 
 
+@pytest.mark.slow
 def test_activation_accepts_only_the_next_level_once(rig):
     with rig.client(Fake()) as client:
         pid, url = ready(rig, client)
@@ -135,6 +138,7 @@ def test_activation_accepts_only_the_next_level_once(rig):
         assert levels(rig, pid) == [1, 2]
 
 
+@pytest.mark.slow
 def test_concurrent_duplicate_activation_leaves_one_row(rig, monkeypatch):
     original = readiness.next_level
 

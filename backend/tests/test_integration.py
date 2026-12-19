@@ -41,6 +41,7 @@ def revert(r, iid, client=None):
     return (client or r["client"]).post(f"/api/projects/{r['pid']}/integrations/{iid}/revert")
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_merge_records_an_integration_and_validates_the_merge_commit(kept, review_rig):
     r = kept()
@@ -74,6 +75,7 @@ def move_target_with_guard(review_rig):
     commit(review_rig.root, "guard test")
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_post_integration_validation_failure_is_recorded_and_not_reverted_by_default(kept, review_rig):
     r = kept()
@@ -88,6 +90,7 @@ def test_post_integration_validation_failure_is_recorded_and_not_reverted_by_def
     assert (review_rig.root / "src" / "calc.py").read_text() == ADDED
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_revert_on_failure_reverts_automatically(kept, review_rig):
     r = kept()
@@ -166,6 +169,7 @@ def test_revert_route_is_guarded(kept, review_rig):
     assert revert(r, "0" * 36).status_code == 404
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_integration_branch_is_recorded_validated_and_rolled_back(kept, review_rig):
     r = kept()
@@ -383,6 +387,7 @@ def test_revert_refusals_are_recorded_and_the_target_is_unchanged(case, kept, re
     assert "_merge" not in git(["worktree", "list", "--porcelain"], cwd=root)
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_failed_revert_keeps_the_validation_outcome(kept, review_rig, monkeypatch):
     r, result, body = merged(kept, review_rig, guard=True)
@@ -400,6 +405,7 @@ def test_failed_revert_keeps_the_validation_outcome(kept, review_rig, monkeypatc
     assert done.json()["integration"]["revert_reason"] is None
 
 
+@pytest.mark.validation_test
 @pytest.mark.usefixtures("real_checks")
 def test_revert_on_failure_that_cannot_revert_stays_validation_failed(kept, review_rig, monkeypatch):
     r = kept()
@@ -489,6 +495,7 @@ def test_revert_refuses_a_plain_commit_and_a_merge_not_on_the_target(repo):
     assert not git(["status", "--porcelain"], cwd=repo).strip()
 
 
+@pytest.mark.slow
 def test_revert_refuses_when_the_target_moves_during_the_swap(repo, monkeypatch):
     merge_commit = lm.merge(repo, "feature", "main")["commit"]
     monkeypatch.setattr(lm, "_update_refs", lambda *a, **k: False)
@@ -498,6 +505,7 @@ def test_revert_refuses_when_the_target_moves_during_the_swap(repo, monkeypatch)
     assert lm.branch_tip(repo, "main") == merge_commit and not git(["status", "--porcelain"], cwd=repo).strip()
 
 
+@pytest.mark.slow
 def test_revert_not_restored_when_the_checkout_cannot_follow(repo, monkeypatch):
     merge_commit = lm.merge(repo, "feature", "main")["commit"]
     fail_read_tree_then_refuse_swap_back(monkeypatch)
