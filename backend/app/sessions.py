@@ -28,6 +28,7 @@ current approval, re-checked here at merge time.
 """
 import json
 import logging
+import re
 import subprocess
 import threading
 import time
@@ -423,6 +424,13 @@ class SessionManager:
             self._fail(sid, ref, "start")
             if isinstance(exc, SessionError):
                 raise
+            missing = re.fullmatch(r"(claude|codex) executable not found", str(exc)) if isinstance(
+                exc, FileNotFoundError) else None
+            if missing:  # local.resolve_cli: say what is missing and how to fix it
+                name = missing.group(1)
+                raise SessionError("cli_missing", (
+                    f"{name.title()} was not found. Install it with `npm ci --prefix tools` (see the README) "
+                    f"or set VF_{name.upper()}_EXE to its native .exe.")) from exc
             raise SessionError("start", "the session could not be started") from exc
 
     def _local_warnings(self, sid, spec, mode):

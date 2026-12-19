@@ -514,3 +514,24 @@ def test_a_turn_that_fails_before_the_exchange_leaves_no_images_for_the_next_tur
     assert [i for i, _, _ in adapter.received] == [one["attachment_id"]] and adapter.pending == []
     assert client.post(url + "/messages", json={"text": "Next"}).json()["outcome"] == "completed"
     assert adapter.pending == []
+
+
+def test_missing_agent_cli_is_named_not_generic(workbench, monkeypatch):
+    """A missing agent executable is reported as cli_missing with the fix; any other start fault keeps the generic code."""
+    client, base, scripted = workbench
+
+    def start(self, ctx):
+        raise FileNotFoundError("claude executable not found")
+
+    monkeypatch.setattr(scripted, "start", start)
+    r = client.post(base, json={"provider": "mock", "mode": "ask"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "cli_missing"
+    detail = r.json()["detail"]["detail"]
+    assert "Claude was not found" in detail and "VF_CLAUDE_EXE" in detail and "npm ci --prefix tools" in detail
+
+    def other(self, ctx):
+        raise FileNotFoundError("some other file")
+
+    monkeypatch.setattr(scripted, "start", other)
+    r = client.post(base, json={"provider": "mock", "mode": "ask"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "start"
