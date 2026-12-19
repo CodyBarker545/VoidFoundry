@@ -64,6 +64,15 @@ def temp_inside_workspaces(tmp_path_factory) -> None:
                     "set TEMP and TMP to it (docs/TESTING.md)", returncode=2)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def zero_model_calls() -> None:
+    """Refuse to run unless VF_MODEL_CALL_BUDGET is 0, so no test can reach a real model.
+    Read once at session start: tests that monkeypatch the variable inside a test are unaffected."""
+    if os.environ.get("VF_MODEL_CALL_BUDGET") != "0":
+        pytest.exit("VF_MODEL_CALL_BUDGET must be 0 to run the test suite (found "
+                    f"{os.environ.get('VF_MODEL_CALL_BUDGET')!r}); see docs/TESTING.md", returncode=2)
+
+
 @pytest.fixture(autouse=True)
 def private_worktrees(tmp_path_factory, monkeypatch):
     """Local-mode worktrees of every test go to a temporary folder, never to the shared

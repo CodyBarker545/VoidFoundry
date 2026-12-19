@@ -123,7 +123,7 @@ export default function App() {
     <div className="shell">
       <aside>
         <div className="brand">
-          <svg width="36" height="36" viewBox="0 0 36 36" fill="#ba96ff">
+          <svg className="brand-mark" aria-hidden="true" width="32" height="32" viewBox="0 0 36 36" fill="#ba96ff">
             <path d="M0 4h8l10 18L28 4h8L18 36z" />
             <path d="M12 4h12l-6 11z" />
           </svg>
@@ -160,10 +160,10 @@ export default function App() {
         </footer>
       </aside>
       <main>
-        <header>
-          <span className="flex items-center gap-3">
+        <header className="topbar">
+          <span className="crumbs">
             <Layers /> Workspace <ChevronRight />
-            {page}
+            <span>{page}</span>
           </span>
           {active && (
             <select
@@ -183,9 +183,9 @@ export default function App() {
               ))}
             </select>
           )}
-          <span className="flex items-center gap-4">
-            <span>
-              <i className={online ? "ok" : ""} />
+          <span className="topbar-status">
+            <span className="status-pill">
+              <i className={online ? "dot ok" : "dot"} />
               {health.isPending
                 ? "Connecting"
                 : online
@@ -193,20 +193,23 @@ export default function App() {
                   : "Backend offline"}
             </span>
             <button
+              className="icon-button"
               title="Refresh status"
               disabled={busy}
               onClick={() =>
                 [health, workspace, providers].forEach((q) => q.refetch())
               }
             >
-              <RefreshCw className={busy ? "animate-spin" : ""} />
+              <RefreshCw className={busy ? "spin" : ""} />
             </button>
           </span>
         </header>
         <article>
-          <h1>{page}</h1>
+          <div className="page-header">
+            <h1>{page}</h1>
+          </div>
           {workspace.isError ? (
-            <p role="alert">
+            <p role="alert" className="error">
               Workspace unavailable. Check the local backend and refresh.
             </p>
           ) : (
@@ -234,7 +237,7 @@ export default function App() {
                   .map((p) => (
                     <section key={p.path} className="hero">
                       <Mesh />
-                      <div className="relative">
+                      <div className="hero-body">
                         <h4>
                           <FolderOpen />
                           {p === active ? "Active project" : "Project"}
@@ -243,15 +246,15 @@ export default function App() {
                         <h2>{p.name}</h2>
                         <code>{p.path}</code>
                         {!overview && (
-                          <div className="mt-4 text-sm text-zinc-300">
+                          <div className="hero-details">
                             <p>{p.description}</p>
-                            <p className="mt-2">{p.technologies.join(" · ")}</p>
-                            <p className="mt-2">
+                            <p>{p.technologies.join(" · ")}</p>
+                            <p>
                               Specialties · {p.specialties.join(" · ")}
                             </p>
                           </div>
                         )}
-                        <div className="mt-5 flex gap-5 text-xs text-zinc-300">
+                        <div className="hero-meta">
                           {(overview || p !== active) && <span>
                             <LockKeyhole />{" "}
                             {p.execution_enabled === false
@@ -271,9 +274,9 @@ export default function App() {
                 <>
                   <h3>Providers</h3>
                   {providers.isError ? (
-                    <p role="alert">Provider checks unavailable</p>
+                    <p role="alert" className="error">Provider checks unavailable</p>
                   ) : providers.isPending ? (
-                    <p>Checking local providers…</p>
+                    <p className="muted">Checking local providers…</p>
                   ) : (
                     <div className="cards">
                       {[...providers.data]
@@ -291,19 +294,19 @@ export default function App() {
                                 : Asterisk;
                           return (
                             <section key={p.name}>
-                              <div className="flex items-center gap-3">
-                                <b className={p.name}>
+                              <div className="card-head">
+                                <b className={"icon-badge " + p.name}>
                                   <Icon />
                                 </b>
                                 <strong>{names[p.name]}</strong>
                                 <i
-                                  className={p.available ? "ok" : ""}
+                                  className={p.available ? "dot ok" : "dot"}
                                   title={
                                     p.available ? "Available" : "Unavailable"
                                   }
                                 />
                               </div>
-                              <div className="mt-4 flex justify-between text-xs">
+                              <div className="card-foot">
                                 <code>
                                   {!p.available
                                     ? "Unavailable"
@@ -314,8 +317,8 @@ export default function App() {
                                 <span
                                   className={
                                     p.auth === "signed out"
-                                      ? "text-amber-300"
-                                      : "text-zinc-300"
+                                      ? "badge badge-warning"
+                                      : "badge"
                                   }
                                 >
                                   {p.auth === "not required"

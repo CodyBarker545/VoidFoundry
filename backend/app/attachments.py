@@ -11,6 +11,7 @@ import hashlib
 import io
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,7 @@ EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg"}
 MAX_UPLOAD = 5 * 1024 * 1024  # decoded bytes
 MAX_BASE64 = (MAX_UPLOAD + 2) // 3 * 4
 MAX_SIDE = 8000  # pixels, per side, of the upload
+MAX_PIXELS = 16_777_216  # width x height of the upload, checked from the header before any decoding
 LONGEST = 1568  # pixels, longest side of the stored image
 JPEG_QUALITY = 85
 MAX_COUNT = 4  # images per message (the adapters' limit)
@@ -58,6 +60,11 @@ def decode(text: str) -> bytes:
     return raw
 
 
+def too_many_pixels(size: tuple[int, int]) -> AttachmentError:
+    return AttachmentError(413, "too_large", f"The image is {size[0]} x {size[1]} pixels ({size[0] * size[1]:,}), "
+                           f"more than the limit of {MAX_PIXELS:,} pixels. Resize the image and upload it again.")
+
+
 def encode(image: Image.Image, alpha: bool, quality: int = JPEG_QUALITY) -> tuple[str, bytes]:
     image.info.clear()  # comments, ICC profiles, EXIF and PNG text never reach the encoder
     out = io.BytesIO()
@@ -83,16 +90,22 @@ def process(declared: str, raw: bytes) -> Stored:
                 raise AttachmentError(422, "media_type_mismatch", "The image content does not match its declared type")
             if max(size) > MAX_SIDE:
                 raise AttachmentError(413, "too_large", "The image is wider or taller than 8000 pixels")
+            if size[0] * size[1] > MAX_PIXELS:  # from the header: nothing is decoded or resized yet
+                raise too_many_pixels(size)
             probe.seek(0)  # a GIF keeps only its first frame
             alpha = probe.mode in ("RGBA", "LA", "PA") or "transparency" in probe.info
             probe.draft("RGB", (LONGEST, LONGEST))  # JPEG: decode at a reduced scale (no-op for other formats)
             probe.load()
+            if probe.mode.startswith("I"):  # 16-bit greyscale: scale to 8 bits (clipping would turn it white)
+                probe = probe.convert("I").point(lambda value: value * (1 / 256)).convert("L")
             if probe.mode not in ("RGB", "RGBA", "L", "LA"):  # palette and the like resample badly
                 probe = probe.convert("RGBA" if alpha else "RGB")
             probe.thumbnail((LONGEST, LONGEST), Image.Resampling.LANCZOS)  # in place: no second full-size copy
             image = ImageOps.exif_transpose(probe)  # applies the orientation; metadata is dropped on encode
     except AttachmentError:
         raise
+    except Image.DecompressionBombError:  # Pillow's own header check, far above our cap
+        raise AttachmentError(413, "too_large", "The image has too many pixels. Resize it and upload it again.") from None
     except Exception:  # noqa: BLE001 - Pillow raises many types for hostile or truncated files
         raise AttachmentError(422, "unsupported_image", "The file is not a supported image") from None
     # The image is now at most 1568 px. If the result would not fit one message, shrink it further, each
@@ -111,8 +124,24 @@ def process(declared: str, raw: bytes) -> Stored:
 class Storage:
     """Content-addressed files under `root/<sha256>.<ext>`."""
 
+    swept: set[Path] = set()  # attachment folders already cleaned of crashed-save leftovers, once per process
+    TEMP_PREFIX = "save-"
+    TEMP_AGE = 600  # seconds: a younger temporary file may belong to a save in progress
+
     def __init__(self, root: Path):
         self.root = root
+        if root not in Storage.swept:
+            Storage.swept.add(root)
+            self.sweep()
+
+    def sweep(self) -> None:
+        """Remove temporary files that a crashed save left, only inside this folder, by prefix and age."""
+        try:
+            for leftover in self.root.glob(f"{self.TEMP_PREFIX}*.tmp"):
+                if leftover.is_file() and time.time() - leftover.stat().st_mtime > self.TEMP_AGE:
+                    leftover.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     @classmethod
     def beside(cls, engine) -> "Storage":
@@ -130,10 +159,10 @@ class Storage:
 
     def save(self, stored: Stored) -> None:
         target = self.path(stored.sha256, stored.media_type)
-        if target.is_file():
-            return
+        if target.is_file() and self.load(stored.sha256, stored.media_type) is not None:
+            return  # an existing file that does not match its hash is replaced below
         self.root.mkdir(parents=True, exist_ok=True)
-        handle, temporary = tempfile.mkstemp(dir=self.root, suffix=".tmp")
+        handle, temporary = tempfile.mkstemp(dir=self.root, prefix=self.TEMP_PREFIX, suffix=".tmp")
         try:
             with os.fdopen(handle, "wb") as file:
                 file.write(stored.data)

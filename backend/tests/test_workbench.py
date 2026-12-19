@@ -1,4 +1,5 @@
 """Human workbench routes with disposable Git worktrees and deterministic mock turns."""
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -321,6 +322,7 @@ def test_image_upload_link_send_and_refusals(workbench, lo, tmp_path):
     got = client.get(f"{url}/attachments/{one['attachment_id']}")
     assert got.content == stored.read_bytes() and got.headers["content-type"] == "image/jpeg"
     assert got.headers["x-content-type-options"] == "nosniff"
+    assert got.headers["cache-control"] == "private, max-age=3600"
     other, _ = create(client, base)
     assert client.get(f"{other}/attachments/{one['attachment_id']}").status_code == 404
     assert client.get(f"{url}/attachments/unknown").status_code == 404
@@ -331,6 +333,11 @@ def test_image_upload_link_send_and_refusals(workbench, lo, tmp_path):
     notimage = {"media_type": "image/png", "data": "bm90IGFuIGltYWdl"}
     assert client.post(url + "/attachments", json=notimage).status_code == 422
     assert client.post(url + "/attachments", json={**bad, "extra": 1}).status_code == 422
+    echoed = client.post(url + "/attachments", json={**bad, "name": "n" * 121, "extra": "PRIVATE-INPUT"})
+    assert echoed.status_code == 422 and "PRIVATE-INPUT" not in echoed.text and "nnnnnnnnnn" not in echoed.text
+    garbled = client.post(url + "/attachments", content=json.dumps(bad), headers={
+        "content-type": "application/json", "content-length": "not-a-number"})
+    assert garbled.status_code == 422 and garbled.json()["detail"]["code"] == "media_type_mismatch"  # no 500
     assert client.post(url + "/attachments", json={"media_type": "image/bmp", "data": "AA=="}).status_code == 422
     assert client.post(url + "/attachments", json={**bad, "media_type": "image/png", "name": "n" * 121}).status_code == 422
     assert client.post(url + "/attachments", json=bad, headers={"origin": "http://example.invalid"}).status_code == 403
@@ -409,6 +416,33 @@ def test_images_unsupported_and_busy(workbench, monkeypatch):
     refused = client.post(other + "/messages", json={"text": "Look", "attachments": ["x"]})
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "images_unsupported"
     assert client.post(other + "/messages", json={"text": "Plain"}).json()["outcome"] == "completed"
+
+
+def test_an_image_counts_as_sent_only_when_the_adapter_received_it(workbench, monkeypatch):
+    client, base, _ = workbench
+    url, row = create(client, base)
+    adapter = client.app.state.sessions.live[row["id"]].adapter
+    one = client.post(url + "/attachments", json={"media_type": "image/png", "data": png((9, 9, 9))}).json()
+    body = {"text": "Look", "attachments": [one["attachment_id"]]}
+
+    def kinds():
+        return [e["kind"] for e in client.get(url + "/events").json()["events"]]
+
+    def sent():
+        return [e["data"]["attachments"] for e in client.get(url + "/events").json()["events"] if e["kind"] == "message.sent"]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(adapter, "attach", lambda *args: (_ for _ in ()).throw(RuntimeError("attach failed")))
+        first = client.post(url + "/messages", json=body)
+    assert first.json()["outcome"] == "failed"
+    # The message is recorded with no images, then the turn fails: the image was never handed over.
+    assert sent() == [[]] and kinds().index("message.sent") < kinds().index("turn.failed")
+    assert "attachment.added" not in kinds() and adapter.received == [] and adapter.pending == []
+    second = client.post(url + "/messages", json=body)  # the same id still sends
+    assert second.status_code == 200 and second.json()["outcome"] == "completed"
+    assert sent() == [[], [one["attachment_id"]]] and "attachment.added" in kinds()
+    assert [i for i, _, _ in adapter.received] == [one["attachment_id"]]
+    assert client.post(url + "/messages", json=body).json()["detail"]["code"] == "attachment_unknown"  # now sent once
 
 
 def test_upload_holds_the_session_and_refuses_an_oversized_body(workbench, monkeypatch):

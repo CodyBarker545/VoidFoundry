@@ -534,20 +534,29 @@ class SessionManager:
         images = self._images(sid, live, list(attachment_ids)) if attachment_ids else []
         if live.adapter.real and (self.budget is None or not self.budget.take()):
             raise SessionError("budget", "no approved model calls remain")
-        if live.driver == "human":
-            # Every refusal check has passed: record the operator's message before the turn starts.
-            self._record(sid, event("message.sent", text=text, attachments=[i for i, _, _ in images]))
         live.ctx.cancel.clear()
         if live.task_cancel is not None:
             live.ctx.cancel = live.task_cancel
         self._update(sid, turns=row.turns + 1)
         tool_calls, scope = row.tool_calls, self._scope(live)
+
+        def sent(ids):  # an image counts as sent only once the adapter has it
+            if live.driver == "human":
+                self._record(sid, event("message.sent", text=text, attachments=ids))
+
         try:
             if cancel := live.task_cancel:
                 if cancel.is_set():
+                    sent([])
                     return "interrupted"
-            for image in images:
-                live.adapter.attach(*image)
+            try:
+                for image in images:
+                    live.adapter.attach(*image)
+            except Exception:
+                sent([])  # the message is recorded; its images stay unsent and can be sent again
+                getattr(live.adapter, "clear_images", lambda: None)()
+                raise
+            sent([i for i, _, _ in images])
             outcome = self._turn(sid, live, text, tool_calls, pol, scope)
         except Exception:  # noqa: BLE001 - an adapter or worker fault fails the turn, closed
             self._record(sid, event("turn.failed", error="adapter"))
