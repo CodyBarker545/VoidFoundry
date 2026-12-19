@@ -298,10 +298,12 @@ function TimelineItem({ item, canApprove, approve, busy, rewind }: { item: Item;
   }
 }
 
-export default function Workbench({ projectId, onBack }: { projectId: string; onBack: () => void }) {
+export default function Workbench({ projectId, onBack, sessionId, onSessionChange, embedded }: {
+  projectId: string; onBack?: () => void; sessionId?: string; onSessionChange?: (id: string | null) => void; embedded?: boolean;
+}) {
   const base = "/api/projects/" + encodeURIComponent(projectId) + "/sessions";
   const bookmark = "vf.workbench.session." + projectId;
-  const [id, setId] = useState(() => sessionStorage.getItem(bookmark) ?? "");
+  const [id, setId] = useState(() => embedded ? sessionId ?? "" : sessionStorage.getItem(bookmark) ?? "");
   const current = useRef(id);
   const [directory, setDirectory] = useState<Directory>();
   const [session, setSession] = useState<Detail>();
@@ -414,7 +416,8 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
 
   function select(value: string) {
     current.current = value;
-    if (value) {
+    if (embedded) { /* the shell owns the selection (URL hash) */ }
+    else if (value) {
       sessionStorage.setItem(bookmark, value);
       setTabs(previous => previous.includes(value) ? previous : [...previous, value]);
     }
@@ -423,6 +426,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
     setError("");
     setPollError("");
   }
+
+  useEffect(() => {
+    if (embedded && (sessionId ?? "") !== current.current) select(sessionId ?? "");
+  }, [embedded, sessionId]);
 
   async function act(key: string, action: () => Promise<void>) {
     if (actions.current.has(key)) return;
@@ -448,6 +455,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       } });
       setSession({ ...opened, turn_telemetry: {} });
       select(opened.id);
+      onSessionChange?.(opened.id);
     });
   }
 
@@ -565,11 +573,12 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       const detail = await request<AgentSession>(url + "/end", { data: { outcome } });
       if (current.current === id) setSession(previous => ({ ...detail, turn_telemetry: previous?.turn_telemetry ?? {} }));
       refresh(value => value + 1);
+      onSessionChange?.(id);
     });
   }
 
-  return <div className="workbench">
-    <aside className="wb-side" aria-label="Workbench sessions">
+  return <div className={embedded ? "workbench embedded" : "workbench"}>
+    {!embedded && <aside className="wb-side" aria-label="Workbench sessions">
       <div className="wb-actions">
         <button onClick={onBack}>Main Chat</button>
         <button onClick={() => select("")}>New session</button>
@@ -587,9 +596,9 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
         </button>
       </li>)}</ul>
       {directory && !directory.sessions.length && <p>No workbench sessions yet.</p>}
-    </aside>
+    </aside>}
     <section className="wb-main" aria-label="Agent workbench">
-      {tabs.length > 0 && <div className="wb-actions" aria-label="Open sessions">
+      {!embedded && tabs.length > 0 && <div className="wb-actions" aria-label="Open sessions">
         {tabs.map((tab, index) => <button key={tab} onClick={() => select(tab)} aria-pressed={tab === id}>
           Open session {index + 1}
         </button>)}

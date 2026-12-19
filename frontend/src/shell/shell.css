@@ -1,0 +1,68 @@
+/* Session screen (T-DIR-1): sessions | chat | board. Tokens come from style.css. */
+.shell > main > article.wide {
+  max-width: none;
+  padding-top: var(--space-4);
+  padding-bottom: var(--space-4);
+}
+.sh-screen {
+  --board-width: 40%;
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr) 6px minmax(0, var(--board-width));
+  gap: var(--space-3);
+  align-items: stretch;
+  min-height: calc(100vh - 8rem);
+}
+.sh-screen.board-collapsed { grid-template-columns: 260px minmax(0, 1fr) 44px; }
+.sh-list, .sh-board {
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: var(--space-3);
+  min-width: 0;
+}
+.sh-list { position: sticky; top: var(--space-4); max-height: calc(100vh - 6rem); overflow-y: auto; align-self: start; }
+.sh-chat { min-width: 0; }
+.sh-sessions { display: flex; flex-direction: column; gap: var(--space-3); }
+.sh-sessions label { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--fs-sm); color: var(--text-2); }
+.sh-sessions ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
+.sh-sessions li button {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left;
+  background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3);
+  color: var(--text);
+}
+.sh-sessions li button:hover { background: var(--surface-2); }
+.sh-sessions li button[aria-current] { background: var(--accent-subtle); border-color: var(--accent-subtle-border); color: var(--on-accent-subtle); }
+.sh-sessions li small { color: var(--text-muted); font-size: var(--fs-xs); }
+.sh-split { cursor: col-resize; background: var(--border-subtle); border-radius: var(--radius-pill); }
+.sh-split:hover, .sh-split:focus-visible { background: var(--accent); outline: none; }
+.sh-board { align-self: start; min-height: 12rem; }
+.sh-board header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.sh-board h2 { margin: 0; font-size: var(--fs-md); }
+.sh-board-collapsed header, .board-collapsed .sh-board header { justify-content: center; }
+.sh-drawer-toggle { display: none; margin-bottom: var(--space-3); }
+.workbench.embedded { display: block; }
+@media (max-width: 1000px) {
+  .sh-screen { grid-template-columns: 220px minmax(0, 1fr) 6px minmax(0, var(--board-width)); }
+  .sh-screen.board-collapsed { grid-template-columns: 220px minmax(0, 1fr) 44px; }
+}
+@media (max-width: 760px) {
+  .sh-screen, .sh-screen.board-collapsed { display: block; }
+  .sh-split { display: none; }
+  .sh-board { margin-top: var(--space-3); }
+  .sh-drawer-toggle { display: inline-flex; align-items: center; gap: var(--space-2); }
+  .sh-list { display: none; position: fixed; z-index: 20; inset: 0 auto 0 0; width: min(85vw, 320px); max-height: none; border-radius: 0; box-shadow: var(--shadow-lg); }
+  .drawer-open .sh-list { display: block; }
+}
+
+/* Sidebar "Older pages" disclosure. */
+.older-toggle {
+  display: flex; align-items: center; gap: var(--space-3); width: 100%; margin-top: var(--space-4);
+  padding: var(--space-2) var(--space-3); background: transparent; border: 0; border-radius: var(--radius);
+  color: var(--text-muted); font-size: var(--fs-sm); text-align: left;
+}
+.older-toggle:hover { background: var(--surface-3); color: var(--text); }
+.older-toggle svg { width: 16px; height: 16px; }
+.shell nav .older-item button { padding-left: var(--space-5); }
+@media (max-width: 760px) {
+  .older-toggle { width: auto; margin-top: var(--space-2); white-space: nowrap; }
+}
