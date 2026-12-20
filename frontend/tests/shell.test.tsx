@@ -65,7 +65,8 @@ test("the session screen: three columns, newest first, search, select, new sessi
   expect(board.compareDocumentPosition(dock) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(dock.contains(screen.getByRole("complementary", { name: "Sessions" }))).toBe(true);
   expect(dock.contains(screen.getByRole("region", { name: "Session" }))).toBe(true);
-  expect(screen.queryByRole("separator")).toBeNull();
+  expect(screen.getAllByRole("separator")).toHaveLength(1);
+  expect(screen.getByRole("separator", { name: "Resize chat" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /board/i })).toBeNull();
 
   // Search filters by provider and model.
