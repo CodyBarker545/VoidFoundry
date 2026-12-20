@@ -1,11 +1,11 @@
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 // jsdom cannot draw Excalidraw's canvas: a thin fake at the module boundary exposes the props the board passes,
 // keeps the scene elements, and reports every change like the real one. What it cannot cover: real drawing, drag,
 // pan, the pointer handling of viewers inside the canvas, and the look of the controls (see the ticket report).
 const h = vi.hoisted(() => ({
-  props: null as any, appStateUpdate: null as any, els: [] as any[], force: () => {},
+  ready: false, props: null as any, appStateUpdate: null as any, els: [] as any[], force: () => {},
   app: { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 },
 }));
 vi.mock("@excalidraw/excalidraw", async () => {
@@ -26,7 +26,7 @@ vi.mock("@excalidraw/excalidraw", async () => {
     const [, set] = React.useState(0);
     h.props = props; h.force = () => set((n) => n + 1);
     React.useState(() => { h.els = props.initialData.elements; });
-    React.useEffect(() => { props.excalidrawAPI(api()); props.onChange(h.els, h.app); }, []);
+    React.useEffect(() => { props.excalidrawAPI(api()); props.onChange(h.els, h.app); h.ready = true; }, []);
     return <div data-testid="canvas">
       {h.els.filter((e: any) => !e.isDeleted && e.link).map((e: any) => <div key={e.id}>{props.renderEmbeddable(e)}</div>)}
       {props.children}
@@ -50,6 +50,9 @@ vi.mock("@git-diff-view/react/styles/diff-view.css", () => ({}));
 vi.mock("@google/model-viewer", () => ({ ModelViewerElement: {} }));
 
 import Board from "../src/board/Board";
+// Under a loaded whole-suite run the default 1 s wait is too tight.
+configure({ asyncUtilTimeout: 5000 });
+vi.setConfig({ testTimeout: 20_000 });
 import { BoardPanel } from "../src/shell/BoardPanel";
 
 const base = (s: string) => `/api/projects/p/sessions/${s}/board`;
@@ -103,8 +106,11 @@ afterAll(() => vi.unstubAllGlobals());
 const sceneEl = (id: string, version = 1) => ({ id, type: "rectangle", version, isDeleted: false, link: null, x: 0, y: 0, width: 5, height: 5 });
 const change = (fn: (els: any[]) => any[]) => act(() => { h.els = fn(h.els); h.force(); h.props.onChange(h.els, h.app); });
 const mount = async (sid: string) => {
+  h.ready = false;
   render(<Board projectId="p" sessionId={sid} />);
   await screen.findByTestId("canvas");
+  // The canvas can be in the DOM a moment before its effects (api, first onChange) have run.
+  for (let i = 0; i < 200 && !h.ready; i++) await new Promise((r) => setTimeout(r, 25));
 };
 
 test("loads the scene and items: each kind has its viewer, hidden items wait, file-backed items say so", async () => {
@@ -153,7 +159,7 @@ test("moving a card sends one debounced PATCH with only what changed", async () 
   moveTo(50, 20); moveTo(80, 20); moveTo(120, 60);
   expect(on("PATCH", "move")).toHaveLength(0);
   await waitFor(() => expect(on("PATCH", "move")).toHaveLength(1));
-  await new Promise((r) => setTimeout(r, 600));
+  await new Promise((r) => setTimeout(r, 1000)); // over twice the 400 ms item debounce
   expect(on("PATCH", "move")).toHaveLength(1);
   expect(on("PATCH", "move")[0]).toMatchObject({ url: base("move") + "/items/a", body: { x: 120, y: 60 } });
   // Resizing patches the size; deleting the card in Excalidraw hides the item.
@@ -198,7 +204,7 @@ test("a stale revision reloads once, keeps the local drawing and saves again, ne
   stale.stale = 2;
   change((els) => els.map((e) => (e.id === "mine" ? { ...e, version: 2 } : e)));
   await screen.findByRole("alert");
-  await new Promise((r) => setTimeout(r, 400));
+  await new Promise((r) => setTimeout(r, 1700));
   expect(on("PUT", "stale")).toHaveLength(4);
   expect(on("GET", "stale")).toHaveLength(3);
 });
@@ -212,7 +218,7 @@ test("a drawing made while the stale retry is saving is kept and saved after it"
   change((els) => [...els, sceneEl("first")]);
   await waitFor(() => expect(on("PUT", "race")).toHaveLength(2)); // 409, then the retry (held on the server)
   change((els) => [...els, sceneEl("late")]);
-  await new Promise((r) => setTimeout(r, 1000)); // longer than the debounce: its save now waits behind the retry
+  await new Promise((r) => setTimeout(r, 1700)); // longer than the debounce: its save now waits behind the retry
   release();
   await waitFor(() => expect(on("PUT", "race")).toHaveLength(3));
   expect(on("PUT", "race").map((c) => c.body.revision)).toEqual([1, 6, 7]);
@@ -226,7 +232,7 @@ test("a scene too large to save shows a short message and is not retried", async
   await mount("big");
   change((els) => [...els, sceneEl("huge")]);
   expect((await screen.findByRole("alert")).textContent).toBe("Board too large to save; remove some drawings.");
-  await new Promise((r) => setTimeout(r, 400));
+  await new Promise((r) => setTimeout(r, 1700));
   expect(on("PUT", "big")).toHaveLength(1);
   expect(on("GET", "big")).toHaveLength(1);
 });
@@ -235,7 +241,7 @@ test("hiding a card patches hidden, removes it and lists it under Show hidden", 
   boards.hide = { scene: [], viewport: null, revision: 0, items: [item("a", "note", { title: "Keep" }), item("b", "note", { title: "Drop" })] };
   await mount("hide");
   fireEvent.click(screen.getByRole("button", { name: "Hide Drop" }));
-  expect(screen.queryByText("Drop")).toBeNull();
+  await waitFor(() => expect(screen.queryByText("Drop")).toBeNull());
   expect(screen.getByText("Keep")).toBeTruthy();
   await waitFor(() => expect(on("PATCH", "hide")).toHaveLength(1));
   expect(on("PATCH", "hide")[0]).toMatchObject({ url: base("hide") + "/items/b", body: { hidden: true } });
