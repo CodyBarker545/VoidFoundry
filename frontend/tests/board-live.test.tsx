@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 // Same fake canvas as board-persistence.test.tsx (jsdom cannot draw Excalidraw); one fake server for this file.
 const h = vi.hoisted(() => ({
-  props: null as any, els: [] as any[], force: () => {}, views: [] as any[],
+  ready: false, props: null as any, els: [] as any[], force: () => {}, views: [] as any[],
   app: { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 },
 }));
 vi.mock("@excalidraw/excalidraw", async () => {
@@ -23,7 +23,7 @@ vi.mock("@excalidraw/excalidraw", async () => {
     const [, set] = React.useState(0);
     h.props = props; h.force = () => set((n) => n + 1);
     React.useState(() => { h.els = props.initialData.elements; });
-    React.useEffect(() => { props.excalidrawAPI(api()); props.onChange(h.els, h.app); }, []);
+    React.useEffect(() => { props.excalidrawAPI(api()); props.onChange(h.els, h.app); h.ready = true; }, []);
     return <div data-testid="canvas">
       {h.els.filter((e: any) => !e.isDeleted && e.link).map((e: any) => <div key={e.id}>{props.renderEmbeddable(e)}</div>)}
       {props.children}
@@ -43,6 +43,9 @@ vi.mock("@git-diff-view/react/styles/diff-view.css", () => ({}));
 vi.mock("@google/model-viewer", () => ({ ModelViewerElement: {} }));
 
 import Board from "../src/board/Board";
+// Under a loaded whole-suite run the default 1 s wait is too tight.
+configure({ asyncUtilTimeout: 5000 });
+vi.setConfig({ testTimeout: 20_000 });
 
 const GUARD = { "X-Void-Foundry": "local" };
 const FILES = "/api/projects/p/sessions/s/files";
@@ -82,19 +85,33 @@ beforeEach(() => {
   calls.length = 0; created.length = 0; h.views.length = 0;
   Object.assign(h.app, { scrollX: 0, scrollY: 0, zoom: { value: 1 } });
   for (const k of Object.keys(files)) delete files[k];
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 });
+// Only the polling tests fake the interval; everything else (waitFor included) runs on real timers.
+const fakePoll = () => vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 afterAll(() => vi.unstubAllGlobals());
 
 const mount = async (live = true) => {
+  h.ready = false;
   const view = render(<Board projectId="p" sessionId="s" live={live} />);
   await screen.findByTestId("canvas");
+  // The canvas can be in the DOM a moment before its effects (api, first onChange) have run.
+  for (let i = 0; i < 200 && !h.ready; i++) await new Promise((r) => setTimeout(r, 25));
   return view;
 };
-const tickPoll = () => act(async () => { vi.advanceTimersByTime(4000); await Promise.resolve(); });
+// waitFor cannot be used while the interval is faked: wait on the real clock, up to 5 s, until the condition holds.
+const until = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 25)); };
+// One poll interval. By default it waits until the read (and merge) it caused has finished; pass false when no read is expected.
+const tickPoll = async (expectRead = true) => {
+  const before = boardGets();
+  await act(async () => { vi.advanceTimersByTime(4000); await Promise.resolve(); });
+  if (!expectRead) { await new Promise((r) => setTimeout(r, 50)); return; }
+  await until(() => boardGets() > before);
+  await new Promise((r) => setTimeout(r, 50));
+};
 
 test("polling adds a new automatic item and updates a changed one without moving any card", async () => {
+  fakePoll();
   board = { scene: [], viewport: null, revision: 1, items: [
     item("note", "note", { x: 50, y: 60 }), auto("a", "code", "src/a.ts", 1, { x: 500, y: 40 })] };
   files[`${FILES}?path=src%2Fa.ts&revision=t1`] = { status: 200, body: "old" };
@@ -122,15 +139,18 @@ test("polling adds a new automatic item and updates a changed one without moving
 });
 
 test("a card the user has moved keeps the user's position when a poll arrives", async () => {
+  fakePoll();
   board = { scene: [], viewport: null, revision: 1, items: [item("n", "note", { x: 10, y: 20 })] };
   await mount();
   act(() => { h.els = h.els.map((e: any) => (e.id === "item-n" ? { ...e, x: 321, y: 123 } : e)); h.force(); h.props.onChange(h.els, h.app); });
   await tickPoll(); // the server still has the old position (the PATCH has not been sent yet)
-  await waitFor(() => expect(boardGets()).toBe(2));
+  expect(boardGets()).toBe(2); // tickPoll awaits the read
+  await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
   expect(h.els.find((e: any) => e.id === "item-n")).toMatchObject({ x: 321, y: 123 });
 });
 
 test("polling stops when the session ends, after one final read; a session that is not live never polls", async () => {
+  fakePoll();
   board = { scene: [], viewport: null, revision: 1, items: [] };
   const view = await mount(true);
   await tickPoll(); await tickPoll();
@@ -140,20 +160,21 @@ test("polling stops when the session ends, after one final read; a session that 
   view.rerender(<Board projectId="p" sessionId="s" live={false} />);
   await screen.findByText("final turn"); // the final read picked up the last turn's file
   expect(boardGets()).toBe(4);
-  await tickPoll(); await tickPoll();
+  await tickPoll(false); await tickPoll(false);
   expect(boardGets()).toBe(4);
   cleanup();
   calls.length = 0;
   await mount(false);
-  await tickPoll(); await tickPoll();
+  await tickPoll(false); await tickPoll(false);
   expect(boardGets()).toBe(1);
 });
 
 test("a hidden page does not poll", async () => {
+  fakePoll();
   board = { scene: [], viewport: null, revision: 1, items: [] };
   await mount();
   const spy = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-  await tickPoll();
+  await tickPoll(false);
   expect(boardGets()).toBe(1);
   spy.mockReturnValue("visible");
   await tickPoll();
@@ -180,9 +201,11 @@ test("a model that fails to load says a glTF references other files", async () =
   board = { scene: [], viewport: null, revision: 1, items: [auto("g", "model", "m/scene.gltf", 1)] };
   files[`${FILES}?path=m%2Fscene.gltf&revision=t1`] = { status: 200, body: "{}" };
   await mount();
-  await waitFor(() => expect(document.querySelector("model-viewer")).toBeTruthy());
-  act(() => { document.querySelector("model-viewer")!.dispatchEvent(new Event("error")); });
-  await screen.findByText("This glTF references other files");
+  // The error listener is attached in an effect that can run a moment after the element appears: fire until it is heard.
+  await waitFor(() => {
+    act(() => { document.querySelector("model-viewer")?.dispatchEvent(new Event("error")); });
+    expect(screen.getByText("This glTF references other files")).toBeTruthy();
+  });
 });
 
 test("code shows File and Changes; Changes asks the diff route (added file: empty from)", async () => {
@@ -239,32 +262,35 @@ test("automatic cards carry the turn label and the path as a hover title; notes 
   board = { scene: [], viewport: null, revision: 1, items: [auto("a", "code", "src/deep/a.ts", 3), item("n", "note")] };
   files[`${FILES}?path=src%2Fdeep%2Fa.ts&revision=t3`] = { status: 200, body: "x" };
   await mount();
-  expect(screen.getByText("Turn 3")).toBeTruthy();
+  expect(await screen.findByText("Turn 3")).toBeTruthy();
   expect(screen.getAllByText(/^Turn /)).toHaveLength(1);
   expect(document.querySelector('[data-item-id="a"] .bd-titlebar')!.getAttribute("title")).toBe("src/deep/a.ts");
 });
 
 test("the filter hides cards locally and saves nothing", async () => {
-  board = { scene: [], viewport: null, revision: 1, items: [auto("a", "code", "a.ts", 1), item("n", "note", { x: 400 })] };
+  // A saved viewport: without one the first fit (200 ms in) moves the view, and a later scene change would then legitimately save it.
+  board = { scene: [], viewport: { x: 0, y: 0, zoom: 1 }, revision: 1, items: [auto("a", "code", "a.ts", 1), item("n", "note", { x: 400 })] };
   files[`${FILES}?path=a.ts&revision=t1`] = { status: 200, body: "x" };
   await mount();
   const shown = () => [...document.querySelectorAll("[data-item-id]")].map((e) => e.getAttribute("data-item-id"));
-  expect(shown().sort()).toEqual(["a", "n"]);
+  await waitFor(() => expect(shown().sort()).toEqual(["a", "n"]));
   fireEvent.click(screen.getByRole("button", { name: "Files" }));
   await waitFor(() => expect(shown()).toEqual(["a"]));
   fireEvent.click(screen.getByRole("button", { name: "Notes" }));
   await waitFor(() => expect(shown()).toEqual(["n"]));
   fireEvent.click(screen.getByRole("button", { name: "All" }));
   await waitFor(() => expect(shown().sort()).toEqual(["a", "n"]));
-  await new Promise((r) => setTimeout(r, 900));
-  expect(calls.every((c) => c.method === "GET")).toBe(true); // no PATCH or PUT
+  // Longer than twice the 800 ms scene-save debounce (the longest in Board.tsx): a save would have gone out by now.
+  await new Promise((r) => setTimeout(r, 1800));
+  expect(calls.filter((c) => c.method !== "GET")).toEqual([]); // no PATCH or PUT
   expect(screen.queryByRole("button", { name: /Show hidden/ })).toBeNull(); // filtering is not hiding
-});
+}, 20_000);
 
 const farItem = (x: number) => auto("far", "code", "far.ts", 2, { x, y: 0, width: 400, height: 300 });
 const filesFor = (path: string) => { files[`${FILES}?path=${path}&revision=t2`] = { status: 200, body: "far" }; };
 
 test("the first cards of a board that started empty get the first fit when they arrive by polling", async () => {
+  fakePoll();
   board = { scene: [], viewport: null, revision: 1, items: [] };
   await mount();
   await new Promise((r) => setTimeout(r, 300));
@@ -272,36 +298,42 @@ test("the first cards of a board that started empty get the first fit when they 
   board.items.push(auto("first", "code", "a.ts", 1, { x: 0, y: 0, width: 400, height: 300 }));
   files[`${FILES}?path=a.ts&revision=t1`] = { status: 200, body: "a" };
   await tickPoll();
-  await new Promise((r) => setTimeout(r, 200));
+  await until(() => h.views.length > 0);
+  await new Promise((r) => setTimeout(r, 100)); // and a moment for any second, unwanted, update
   expect(h.views).toHaveLength(1);
   expect(h.views[0]).toMatchObject({ zoom: { value: 1 } }); // fitted (centred), not left at the scene origin
   expect(h.views[0].scrollX).toBeGreaterThan(0);
 });
 
 test("new cards entirely off screen are scrolled into view, never zoomed", async () => {
+  fakePoll();
   board = { scene: [], viewport: { x: 0, y: 0, zoom: 1 }, revision: 1, items: [item("n", "note")] };
   await mount();
   board.items.push(farItem(2000)); filesFor("far.ts");
   await tickPoll();
-  await new Promise((r) => setTimeout(r, 200));
+  await until(() => h.views.length > 0);
+  await new Promise((r) => setTimeout(r, 100)); // and a moment for any second, unwanted, update
   expect(h.views).toHaveLength(1);
   expect(h.views[0]).toEqual({ scrollX: 1000 - 24 - 2400, scrollY: 0 });
   expect(h.views[0].zoom).toBeUndefined();
 });
 
 test("cards already on screen, or a view the user has moved, are left alone (only highlighted)", async () => {
+  fakePoll();
   board = { scene: [], viewport: { x: 0, y: 0, zoom: 1 }, revision: 1, items: [item("n", "note")] };
   await mount();
   board.items.push(auto("near", "code", "near.ts", 2, { x: 100, y: 50, width: 400, height: 300 }));
   files[`${FILES}?path=near.ts&revision=t2`] = { status: 200, body: "near" };
   await tickPoll();
   await screen.findByText("near");
+  await new Promise((r) => setTimeout(r, 100)); // settle: no late view change
   expect(h.views).toHaveLength(0);
   // The user pans; a card far away arrives: the view stays.
   h.app.scrollX = -300;
   board.items.push(farItem(5000)); filesFor("far.ts");
   await tickPoll();
   await screen.findByText("far");
+  await new Promise((r) => setTimeout(r, 100)); // settle: no late view change
   expect(h.views).toHaveLength(0);
   expect(document.querySelector('[data-item-id="far"]')!.className).toContain("bd-fresh");
 });
