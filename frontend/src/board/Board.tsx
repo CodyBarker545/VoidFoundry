@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { deliver, referenceText, useReferenceBridge, type BoardReference } from "../shell/reference";
 import { EnlargedItem, ItemCard } from "./viewers";
+import { HistoryLayout } from "./History";
 import "./board.css";
 
 export const SCHEME = "foundry://item/";
@@ -63,6 +64,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const placeRef = useRef<{ fit: () => void; reveal: (ids: string[]) => void }>({ fit: () => {}, reveal: () => {} });
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
   const [enlargedId, setEnlargedId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [humanCount, setHumanCount] = useState(() => data.scene.length);
   const [note, setNote] = useState<string | null>(null);
   const [hiddenOpen, setHiddenOpen] = useState(false);
@@ -415,7 +417,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const item = id ? items.current.get(id) : undefined;
     if (!item) return null;
     return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} compareUrls={compareUrls(item)} fresh={fresh.has(item.id)}
-      onEnlarge={() => setEnlargedId(item.id)} onHide={() => setHidden(item.id, true)} onSend={() => void sendToChat(item)} />;
+      onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} onHide={() => setHidden(item.id, true)} onSend={() => void sendToChat(item)} />;
   }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
@@ -428,7 +430,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const hit = [...board.getSceneElements()].reverse().find((el) =>
       isCard(el) && x >= el.x && x <= el.x + el.width && y >= el.y && y <= el.y + el.height);
     const id = hit && itemIdOf(hit.link);
-    if (id && items.current.has(id)) { e.stopPropagation(); setEnlargedId(id); }
+    if (id && items.current.has(id)) { e.stopPropagation(); setHistoryOpen(false); setEnlargedId(id); }
   }, []);
 
   async function addNote() {
@@ -512,7 +514,10 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         {uploading > 0 && <p className="bd-chip" role="status">Uploading {uploading} {uploading === 1 ? "file" : "files"}…</p>}
         {toasts.map((t) => <p key={t.id} className="bd-problem bd-toast" role="alert">{t.text}</p>)}
       </div>
-      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)} />}
+      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)}
+        onHistory={() => setHistoryOpen((o) => !o)}
+        wrap={historyOpen ? (body) => <HistoryLayout key={enlarged.id} item={enlarged} projectId={projectId} sessionId={sessionId}
+          onClose={() => setEnlargedId(null)}>{body}</HistoryLayout> : undefined} />}
     </div>
   );
 }

@@ -122,3 +122,31 @@ export async function uploadFile(projectId: string, sessionId: string, file: Fil
   if (!r.ok) throw new UploadRefused(r.status, `${file.name} ${UPLOAD_MESSAGES[r.status] ?? "could not be uploaded."}`);
   return (await r.json()) as BoardItem;
 }
+
+// Item history (T-DIR-6 contract): the versions of a file across this session's turns, and the same path in other sessions.
+export type HistoryStatus = "added" | "changed" | "deleted" | "start";
+export type HistoryVersion = {
+  revision: string; previous: string | null; status: HistoryStatus; turn: number | null; prompt: string | null; at: string | null; current: boolean;
+};
+export type HistoryOrigin = { by: "human" | "agent" | "auto"; turn: number | null; prompt: string | null; at: string | null };
+export type OtherSession = {
+  session_id: string; provider: string; model: string | null; started_at: string | null;
+  changes: { turn: number; prompt: string | null; status: "added" | "changed" | "deleted" }[];
+};
+export type ItemHistory = {
+  item_id: string; path: string | null; versions: HistoryVersion[]; origin: HistoryOrigin; other_sessions: OtherSession[]; truncated: boolean;
+};
+
+export const historyUrl = (projectId: string, sessionId: string, itemId: string) =>
+  `${boardUrl(projectId, sessionId)}/items/${encodeURIComponent(itemId)}/history`;
+/** The file at one revision the session recorded. */
+export const revisionUrl = (projectId: string, sessionId: string, path: string, revision: string) =>
+  `${sessionUrl(projectId, sessionId)}/files?path=${encodeURIComponent(path)}&revision=${encodeURIComponent(revision)}`;
+/** The diff between two revisions; an empty `from` means the file was added. */
+export const revisionDiffUrl = (projectId: string, sessionId: string, path: string, from: string | null, to: string) =>
+  `${sessionUrl(projectId, sessionId)}/files/diff?path=${encodeURIComponent(path)}&from=${encodeURIComponent(from ?? "")}&to=${encodeURIComponent(to)}`;
+
+export async function loadHistory(projectId: string, sessionId: string, itemId: string, signal?: AbortSignal): Promise<ItemHistory> {
+  const r = await ok(await fetch(historyUrl(projectId, sessionId, itemId), { headers: HEADERS, signal }));
+  return (await r.json()) as ItemHistory;
+}
