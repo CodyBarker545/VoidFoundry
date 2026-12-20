@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
 import { act, cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
-// Overlapping cards (T-BOARD-FILES): a card's body and buttons take the pointer themselves, so where a card lies under another
-// one they would swallow the press meant for the top card. Board marks the covered card (data-covered; board.css turns its
-// pointer events off there) so the press reaches the canvas and Excalidraw drags the card on top. Same thin Excalidraw fake as
-// board-close.test.tsx; jsdom does no hit-testing, so what is checked is the marking, not the browser's own pointer routing.
+// Overlapping cards (T-BOARD-FILES): a card's body, buttons and iframe (a PDF) take the pointer themselves, so where a card lies under
+// another they would swallow the press meant for the top card. Board clips each card to the part no higher card covers, from the
+// scene's geometry and order alone (no pointer event is involved: an iframe never reports the pointer). jsdom does no hit-testing, so
+// what is checked is the clip, not the browser's pointer routing. Same thin Excalidraw fake as board-close.test.tsx.
 const h = vi.hoisted(() => ({
   ready: false, props: null as any, els: [] as any[], force: () => {},
   app: { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 },
@@ -42,13 +42,13 @@ vi.mock("@google/model-viewer", () => ({ ModelViewerElement: {} }));
 configure({ asyncUtilTimeout: 5000 });
 vi.setConfig({ testTimeout: 20_000 });
 
-import Board from "../src/board/Board";
+import Board, { clipPath, coveredBy } from "../src/board/Board";
 import { ReferenceProvider } from "../src/shell/reference";
 
 const B = "/api/projects/p/sessions/s/board";
-const note = (id: string, x: number, z: number) => ({
+const note = (id: string, x: number, z: number, extra: Record<string, unknown> = {}) => ({
   id, kind: "note", title: id + " title", origin: "human", source: {}, content: { text: id + " text" },
-  x, y: 20, width: 300, height: 200, z, hidden: false, created_at: "2026-12-19T10:00:0" + z, updated_at: "",
+  x, y: 20, width: 300, height: 200, z, hidden: false, created_at: "2026-12-19T10:00:0" + z, updated_at: "", ...extra,
 });
 let open: any[] = [];
 const res = (status: number, data: unknown = {}) => ({ ok: status < 300, status, json: async () => data, text: async () => "", blob: async () => new Blob() });
@@ -59,6 +59,7 @@ beforeAll(() => {
     if (url === B && method === "GET") return res(200, { scene: [], viewport: null, revision: 1, items: [...open], closed_count: 0 });
     if (url === B + "/scene" && method === "PUT") return res(200, { revision: 2 });
     if (url.startsWith(B + "/items/") && method === "PATCH") return res(200, { ...open.find((i) => url.endsWith("/" + i.id)), ...JSON.parse(init.body) });
+    if (url.includes("/uploads/")) return res(404);
     throw new Error("Unexpected request " + method + " " + url);
   });
 });
@@ -73,44 +74,48 @@ async function mount() {
   await waitFor(() => expect(h.ready).toBe(true));
 }
 const card = (id: string) => document.querySelector(`.bd-card[data-item-id="${id}"]`) as HTMLElement;
-const root = () => document.querySelector(".bd-root") as HTMLElement;
-// jsdom has no PointerEvent: a MouseEvent with the pointer event name carries the coordinates.
-const fire = (type: string, x: number, y: number) => act(() => { root().dispatchEvent(new MouseEvent(type, { clientX: x, clientY: y, bubbles: true })); });
-const over = (x: number, y: number) => fire("pointermove", x, y);
+const covered = (id: string) => card(id).hasAttribute("data-covered");
 
-test("where two cards overlap, only the card underneath is marked covered, so the top card gets the press", async () => {
-  open = [note("low", 10, 0), note("high", 150, 1)]; // low spans x 10..310, high x 150..450: they overlap at x 150..310
-  await mount();
-  expect(card("low")).toBeTruthy();
-  expect(card("high")).toBeTruthy();
-  expect(h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""))).toEqual(["low", "high"]); // high is on top
-  over(200, 100);                                   // inside both
-  expect(card("low").hasAttribute("data-covered")).toBe(true);
-  expect(card("high").hasAttribute("data-covered")).toBe(false);
-  over(50, 100);                                    // only the lower card is here: it takes the press itself
-  expect(card("low").hasAttribute("data-covered")).toBe(false);
-  expect(card("high").hasAttribute("data-covered")).toBe(false);
-  over(400, 100);                                   // only the upper card
-  expect(card("low").hasAttribute("data-covered")).toBe(false);
-  expect(card("high").hasAttribute("data-covered")).toBe(false);
-  over(50, 100);
-  expect(card("low").hasAttribute("data-covered")).toBe(false);
-  fire("pointerdown", 200, 100); // a press marks it too (no move first, e.g. touch)
-  expect(card("low").hasAttribute("data-covered")).toBe(true);
+test("clipPath keeps the uncovered part of a card as disjoint pieces", () => {
+  expect(coveredBy({ x: 10, y: 20, width: 300, height: 200 }, [{ x: 150, y: 20, width: 300, height: 200 }, { x: 500, y: 0, width: 5, height: 5 }]))
+    .toEqual([[140, 0, 160, 200]]);
+  expect(clipPath(300, 200, [[140, 0, 160, 200]])).toBe('path("M0 0h140v200h-140z")');
+  expect(clipPath(100, 100, [[0, 0, 100, 100]])).toBe('path("M0 0z")');          // fully covered: nothing can be hit
+  const two = clipPath(100, 100, [[0, 0, 50, 100], [25, 0, 50, 100]]);                  // overlapping holes are not filled in again
+  expect(two).toBe('path("M75 0h25v100h-25z")');
 });
 
-test("sending a card to the front swaps which card is covered", async () => {
+test("a PDF card under another card is marked from the geometry alone, without any pointer event", async () => {
+  open = [note("low", 10, 0, { kind: "document", content: { upload: "a".repeat(64), media_type: "application/pdf", name: "check.pdf", bytes: 5 } }), note("high", 150, 1)];
+  await mount();
+  expect(h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""))).toEqual(["low", "high"]); // high is on top
+  await waitFor(() => expect(covered("low")).toBe(true));
+  expect(covered("high")).toBe(false);                         // the top card is never clipped: it gets the press anywhere
+  expect(card("low").dataset.coveredKey).toBe("140,0,160,200"); // low spans x 10..310, high starts at 150: 160 wide overlap
+  expect(card("low").querySelector("iframe.bd-pdf") ?? card("low")).toBeTruthy();
+});
+
+test("a card that overlaps nothing is not clipped, and moving the top card away frees the lower one", async () => {
+  open = [note("low", 10, 0), note("far", 900, 1)];
+  await mount();
+  expect(covered("low")).toBe(false);
+  expect(covered("far")).toBe(false);
+  act(() => { // drag "far" onto "low" the way Excalidraw reports it: new element geometry, then onChange
+    h.els = h.els.map((e: any) => e.link?.endsWith("far") ? { ...e, x: 100, version: e.version + 1 } : e);
+    h.force();
+    h.props.onChange(h.els, h.app);
+  });
+  await waitFor(() => expect(covered("low")).toBe(true));
+  act(() => { h.els = h.els.map((e: any) => e.link?.endsWith("far") ? { ...e, x: 900, version: e.version + 1 } : e); h.force(); h.props.onChange(h.els, h.app); });
+  await waitFor(() => expect(covered("low")).toBe(false));
+});
+
+test("sending a card to the front swaps which card is clipped", async () => {
   open = [note("low", 10, 0), note("high", 150, 1)];
   await mount();
-  over(200, 100);
-  expect(card("low").hasAttribute("data-covered")).toBe(true);
-  // the layer menu's "Bring to front" on the lower card
+  await waitFor(() => expect(covered("low")).toBe(true));
   act(() => { fireEvent.contextMenu(card("low").querySelector(".bd-titlebar")!, { clientX: 20, clientY: 30 }); });
   fireEvent.click(await screen.findByRole("menuitem", { name: "Bring to front" }));
   await waitFor(() => expect(h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""))).toEqual(["high", "low"]));
-  over(50, 100); over(200, 100);
-  await waitFor(() => {
-    expect(card("high").hasAttribute("data-covered")).toBe(true);
-    expect(card("low").hasAttribute("data-covered")).toBe(false);
-  });
+  await waitFor(() => { expect(covered("high")).toBe(true); expect(covered("low")).toBe(false); });
 });

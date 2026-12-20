@@ -63,8 +63,7 @@
 .bd-btn:hover { background: #2b2140; color: #fff; }
 .bd-first { margin-left: auto; }
 .bd-hint + .bd-btn { margin-left: 0; }
-/* Under another card at the pointer (data-covered, set by Board): let the press through to the card on top. */
-.bd-card[data-covered] .bd-body, .bd-card[data-covered] .bd-btn, .bd-card[data-covered] .bd-grip { pointer-events: none; }
+/* A card under another is clipped (inline clip-path, set by Board) to the part nothing covers: the clipped part cannot be hit, so a press there reaches the top card. */
 .bd-body { flex: 1 1 auto; min-height: 0; position: relative; pointer-events: auto; overflow: auto; overscroll-behavior: contain; }
 
 .bd-model { width: 100%; height: 100%; background: radial-gradient(#262433, #0b0b10); --poster-color: transparent; }
