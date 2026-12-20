@@ -40,3 +40,9 @@ class Adapter(Protocol):
     def start(self, ctx: SessionContext) -> Iterator[SessionEvent]: ...
     def turn(self, ctx: SessionContext, text: str) -> Iterator[SessionEvent]: ...
     def close(self, ctx: SessionContext) -> None: ...
+
+
+def standard_models(adapter) -> tuple[tuple[str, str], ...]:
+    """(id, label) pairs an adapter (class or instance) offers without a model call."""
+    ask = getattr(adapter, "list_models", None)
+    return tuple(ask()) if callable(ask) else tuple(getattr(adapter, "models", ()))

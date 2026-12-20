@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import audit, database as db
-from .adapters.base import EFFORTS
+from .adapters.base import EFFORTS, standard_models
 from .attachments import MAX_BASE64, AttachmentError
 from .chat import guard
 from .execution import OPERATOR
@@ -106,7 +106,7 @@ def choices(manager: SessionManager, spec):
             if name not in manager.adapters:
                 continue
             factory = manager.adapters[name]
-            labels = dict(getattr(factory, "models", ()))
+            labels = dict(standard_models(factory))
             # The project catalog's models for this provider win (unchanged policy); without any, the adapter's own.
             models = sorted({p.model for p in spec.preferences.values() if p.provider == name and p.model}) or list(labels)
             entry = manager.runtime_agents.get(name) if manager.runtime_agents else None
@@ -344,6 +344,8 @@ def router(engine):
             idle(sid)  # refused while a turn or another operation runs
             operations[sid] = Operation()
         try:
+            if not spec.permissions.agent_execution:
+                raise SessionError("disabled", "agent execution is disabled for this project")
             if not changes:
                 raise SessionError("settings", "send model, effort or mode")
             if "mode" in changes and changes["mode"] is None:
@@ -353,10 +355,13 @@ def router(engine):
                     option["id"] == row.provider and any(item["id"] == target for item in option["models"])
                     for option in choices(manager, spec)):
                 raise SessionError("provider", "model is not allowed for this project")
-            new = manager.change_settings(sid, changes)
+            new = manager.change_settings(sid, changes, spec)
             return {**new, **audited("workbench.settings", project_id, sid, dict(
                 model=new["model"], effort=new["effort"], mode=new["mode"], changed=sorted(changes)))}
         except SessionError as exc:
+            audited("workbench.settings_failed", project_id, sid,
+                    dict(attempted={k: v for k, v in changes.items() if k in ("model", "effort", "mode")},
+                         code=exc.code))
             fail(exc)
         finally:
             with lock:
