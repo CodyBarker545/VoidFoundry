@@ -218,8 +218,12 @@ def test_board_migration_round_trip_populated(engine):
         assert s.scalar(select(db.BoardItem)).hidden is False
 
 
-def test_board_auto_migration_round_trip_populated(engine):
-    """v680: automatic-item columns and the unique (session, auto_key) index; downgrade keeps the rows."""
+def test_board_auto_migration_round_trip_populated(engine, monkeypatch, tmp_path):
+    """Preserved automatic rows keep their identity when the checkpoint history is replayed."""
+    from types import SimpleNamespace
+    from backend.app import boards
+
+    before, after = "1" * 40, "2" * 40
     config = Config(str(db.ROOT / "alembic.ini"))
     config.attributes["engine"] = engine
     with Session(engine) as s, s.begin():
@@ -227,13 +231,21 @@ def test_board_auto_migration_round_trip_populated(engine):
         s.add(project)
         s.flush()
         row = db.AgentSession(project_id=project.id, driver="human", provider="mock", mode="edit", state="ended",
-                              base_revision="b", policy_hash="p")
+                              base_revision=before, start_tree=before, policy_hash="p")
         s.add(row)
         s.flush()
+        pid = project.id
+        s.add(db.SessionEvent(session_id=row.id, sequence=1, kind="turn.checkpoint",
+                              data=dict(checkpoint=4, turn=1, tree=after)))
         s.add(db.SessionBoard(session_id=row.id, scene=[], revision=2, auto_checkpoint=4))
         for key in ("a.py", None, None):
-            s.add(db.BoardItem(session_id=row.id, kind="code", title="n", origin="auto", source={}, content={},
-                               x=0, y=0, width=40, height=40, auto_key=key))
+            source = dict(path=key, revision=after) if key else {}
+            item = db.BoardItem(session_id=row.id, kind="code", title="n", origin="auto", source=source,
+                                content=source, x=0, y=0, width=40, height=40, auto_key=key)
+            s.add(item)
+            if key:
+                s.flush()
+                kept_id = item.id
         sid = row.id
     assert any(i["unique"] and i["column_names"] == ["session_id", "auto_key"]
                for i in inspect(engine).get_indexes("board_items"))
@@ -252,3 +264,14 @@ def test_board_auto_migration_round_trip_populated(engine):
     with Session(engine) as s:
         assert s.scalar(select(db.SessionBoard.auto_checkpoint)) == 0  # the default for rows that existed
         assert s.scalar(select(db.BoardItem.auto_key).where(db.BoardItem.title == "n").limit(1)) is None
+    monkeypatch.setattr(boards, "changed_paths", lambda *_: [("A", "a.py")])
+    with TestClient(create(engine, {"mock": Mock()}), base_url="http://localhost",
+                    headers={"X-Void-Foundry": "local", "origin": "http://localhost:5173"}) as client:
+        client.app.state.active[pid] = SimpleNamespace(root=tmp_path)
+        response = client.get(f"/api/projects/{pid}/sessions/{sid}/board")
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert len(items) == 3
+        assert [item["id"] for item in items if item["source"].get("path") == "a.py"] == [kept_id]
+    with Session(engine) as s, s.begin():
+        s.delete(s.scalar(select(db.SessionEvent).filter_by(session_id=sid)))

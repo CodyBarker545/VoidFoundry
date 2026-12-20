@@ -100,7 +100,7 @@ def test_valid_and_invalid_calls(server):
     bad = [
         dict(title="x", path="../secret.txt"), dict(title="x", path="/etc/passwd"), dict(title="x", path="\\a\\b"),
         dict(title="x", path="C:/a.png"), dict(title="x", path="a\x00b"), dict(title="x", path="a/../b"),
-        dict(title="x", path="a//b"), dict(title="x", path="a" * 1001),
+        dict(title="x", path="a//b"), dict(title="x", path="a" * 1001), dict(title="x", path="./README.md"),
         dict(title="x", path="a.png", text="both"), dict(title="x"), dict(title="x", text=""),
         dict(title="y" * 201, text="t"), dict(title="", text="t"), dict(text="no title"),
         dict(title="x", text="t" * 8001), dict(title="x", path="a.png", kind="video"),
@@ -113,8 +113,33 @@ def test_valid_and_invalid_calls(server):
         assert reply["isError"] is True and reply["content"][0]["text"], arguments
     for arguments in (dict(title="x", before="../a", after="b"), dict(title="x", before="a"),
                       dict(title="x", before="a", after="b", before_from="yesterday"),
+                      dict(title="x", before="./a", after="b"), dict(title="x", before="a", after="./b"),
                       dict(before="a", after="b")):
         assert server.tool("show_comparison", **arguments)["result"]["isError"] is True, arguments
+
+
+@pytest.mark.parametrize("payload, code, id_", [
+    ('{"jsonrpc":"2.0","id":[],"method":"ping"}', -32600, None),
+    ('{"jsonrpc":"2.0","id":1,"method":"ping","params":false}', -32602, 1),
+    ('9' * 5000, -32700, None),
+    ('"' + 'x' * 70000 + '"', -32700, None),
+])
+def test_malformed_rpc_recovers(payload, code, id_):
+    server = Server()
+    try:
+        server.process.stdin.write(payload + "\n")
+        server.process.stdin.flush()
+        reply = json.loads(server.process.stdout.readline())
+        assert reply["jsonrpc"] == "2.0" and reply["id"] == id_ and reply["error"]["code"] == code
+        assert server.call("ping")["result"] == {}
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("material", ["[" * 2000 + "]" * 2000, " " * (20 * 1024 * 1024 + 1)])
+def test_board_tool_is_off_for_unbounded_config(home, tmp_path, material):
+    (home / ".claude.json").write_text(material, encoding="utf-8")
+    assert not started(tmp_path)[0].board
 
 
 def test_server_has_no_file_or_network_imports():

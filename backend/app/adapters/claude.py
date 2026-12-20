@@ -3,6 +3,7 @@ import base64
 import json
 import logging
 import os
+import stat
 import sys
 import uuid
 from hashlib import sha256
@@ -37,35 +38,63 @@ def board_config() -> str:
     return json.dumps(dict(mcpServers={BOARD_SERVER: server}), separators=(",", ":"))
 
 
-def _servers(path: Path, *keys) -> dict:
-    """The `mcpServers` object found by walking `keys` in a JSON file; {} when the file is missing,
-    unreadable, not JSON or shaped otherwise. Read-only and tolerant: a bad config never fails a session."""
+MAX_CLAUDE_CONFIG = 20 * 1024 * 1024
+MAX_CONFIG_DEPTH = 64
+
+
+def _too_deep(raw: bytes) -> bool:
+    """True when JSON bracket nesting in `raw` passes MAX_CONFIG_DEPTH (strings skipped)."""
+    if raw.count(b"[") + raw.count(b"{") <= MAX_CONFIG_DEPTH:
+        return False
+    depth, quoted, escaped = 0, False, False
+    for byte in raw:
+        if quoted:
+            quoted, escaped = (byte != 0x22 or escaped) and True, (byte == 0x5C and not escaped)
+        elif byte == 0x22:
+            quoted = True
+        elif byte in (0x5B, 0x7B):
+            depth += 1
+            if depth > MAX_CONFIG_DEPTH:
+                return True
+        elif byte in (0x5D, 0x7D):
+            depth -= 1
+    return False
+
+
+def _board_scan(path: Path) -> dict | None:
+    """An absent or invalid JSON config has no active servers. An incomplete scan disables the tool."""
     try:
-        if path.stat().st_size > 20 * 1024 * 1024:
-            return {}
-        node = json.loads(path.read_text(encoding="utf-8"))
-        for key in keys:
-            node = node[key]
-        servers = node["mcpServers"] if isinstance(node, dict) and "mcpServers" in node else {}
-    except (OSError, ValueError, KeyError, TypeError):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CLAUDE_CONFIG
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return None
+        with path.open("rb") as file:
+            raw = file.read(MAX_CLAUDE_CONFIG + 1)
+        if len(raw) > MAX_CLAUDE_CONFIG:
+            return None
+        if _too_deep(raw):
+            return None
+        data = json.loads(raw)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeError):
         return {}
-    return servers if isinstance(servers, dict) else {}
+    except (OSError, RecursionError, ValueError):
+        return None
+    return data if isinstance(data, dict) else {}
 
 
-def board_name_taken(worktree: str) -> bool:
-    """True when the worktree's `.mcp.json`, or the operator's `~/.claude.json` (top level, or the project
-    entry of this worktree), already defines a server called BOARD_SERVER."""
-    same = lambda p: str(p).replace("\\", "/").rstrip("/").lower()  # noqa: E731
-    found = [_servers(Path(worktree) / ".mcp.json")] if worktree else []
-    home = Path(os.path.expanduser("~")) / ".claude.json"
-    found.append(_servers(home))
-    try:
-        projects = json.loads(home.read_text(encoding="utf-8")).get("projects", {})
-        found.extend(v.get("mcpServers") if isinstance(v, dict) and isinstance(v.get("mcpServers"), dict) else {}
-                     for k, v in projects.items() if worktree and same(k) == same(worktree))
-    except (OSError, ValueError, AttributeError, TypeError):
-        pass
-    return any(BOARD_SERVER in servers for servers in found)
+def board_name_taken(worktree: str | None = None) -> bool:
+    """Disable auto-allow when Claude may already own the board server name."""
+    same = lambda p: str(p).replace("\\", "/").rstrip("/").casefold()  # noqa: E731
+    project = _board_scan(Path(worktree) / ".mcp.json") if worktree else {}
+    user = _board_scan(Path(os.path.expanduser("~")) / ".claude.json")
+    if project is None or user is None:
+        return True
+    scopes = [project, user]
+    projects = user.get("projects")
+    if worktree and isinstance(projects, dict):
+        scopes.extend(value for key, value in projects.items() if same(key) == same(worktree))
+    return any(isinstance(scope, dict) and isinstance(scope.get("mcpServers"), dict)
+               and BOARD_SERVER in scope["mcpServers"] for scope in scopes)
 
 
 class ClaudeAdapter(Wire):

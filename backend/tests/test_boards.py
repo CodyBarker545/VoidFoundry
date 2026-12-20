@@ -172,7 +172,19 @@ def test_item_limit(rig):
     with Session(engine) as s, s.begin():
         s.add_all(db.BoardItem(session_id=sid, kind="note", title="n", origin="human", source={}, content={"text": ""},
                                x=0, y=0, width=40, height=40, z=i, hidden=bool(i % 2)) for i in range(499))
-    assert c.post(url(rig, "more", "/items"), json=note()).status_code == 201  # the 500th, hidden ones count
+    gate = threading.Barrier(2)
+    codes = []
+
+    def create_item():
+        gate.wait(timeout=10)
+        codes.append(c.post(url(rig, "more", "/items"), json=note()).status_code)
+
+    threads = [threading.Thread(target=create_item) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert sorted(codes) == [201, 409]  # the 500th, including hidden ones
     r = c.post(url(rig, "more", "/items"), json=note())
     assert r.status_code == 409 and r.json()["detail"]["code"] == "too_many"
     assert len(c.get(url(rig, "more")).json()["items"]) == 500
@@ -217,4 +229,25 @@ def test_non_finite_numbers_refused_everywhere(rig):
         assert c.post(url(rig, "ended", "/items"), content=raw, headers=json_type).status_code == 422
     assert c.patch(url(rig, "ended", f"/items/{made['id']}"), content=b'{"x":NaN}', headers=json_type).status_code == 422
     assert c.patch(url(rig, "ended", f"/items/{made['id']}"), content=b'{"x":', headers=json_type).status_code == 422
+    response = c.put(url(rig, "ended", "/scene"),
+                     content=b'{"scene":[],"revision":0,"viewport":{"x":1e309,"y":0,"zoom":1}}',
+                     headers=json_type)
+    assert response.status_code == 422
+    response = c.patch(url(rig, "ended", f"/items/{made['id']}"), json={"x": "fixture-input"})
+    assert response.status_code == 422 and "fixture-input" not in response.text
     assert c.get(url(rig, "ended")).status_code == 200
+
+
+@pytest.mark.parametrize("value", ["1", True])
+def test_strict_coordinates(rig, value):
+    assert rig["client"].post(url(rig, "ended", "/items"), json=note(x=value)).status_code == 422
+
+
+def test_z_boundaries(rig):
+    c = rig["client"]
+    item = c.post(url(rig, "ended", "/items"), json=note()).json()
+    path = url(rig, "ended", f"/items/{item['id']}")
+    for invalid in (2**63, -2**63 - 1):
+        assert c.patch(path, json={"z": invalid}).status_code == 422
+    assert c.patch(path, json={"z": 2**63 - 1}).status_code == 200
+    assert c.post(url(rig, "ended", "/items"), json=note()).status_code == 201

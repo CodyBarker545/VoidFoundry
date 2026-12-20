@@ -19,8 +19,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
-from PIL import Image, ImageOps, ImageSequence
+from PIL import Image, ImageOps
 from sqlalchemy import func, select, update
 from fastapi import Query, Response
 from fastapi.concurrency import run_in_threadpool
@@ -28,6 +30,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from . import attachments, board_mcp
+from .assets import glb_problem
 from . import database as db
 from .chat import guard
 from .gitsafe import GitError
@@ -39,6 +42,7 @@ log = logging.getLogger(__name__)
 
 MAX_SCENE_BYTES = 1024 * 1024
 MAX_ITEMS = 500
+MIN_SQLITE_INT, MAX_SQLITE_INT = -(2**63), 2**63 - 1
 MAX_CLOSED_LIST = 500
 MAX_TEXT = 200_000
 INLINE_KINDS = ("note", "code", "diff", "document")
@@ -172,6 +176,14 @@ def derive(engine, session_id: str, repo) -> None:
                 return
             items = list(s.scalars(select(db.BoardItem).filter_by(session_id=session_id)))
             by_key = {i.auto_key: i for i in items if i.auto_key}
+            unkeyed = [i for i in items if not i.auto_key and i.origin in ("auto", "agent")]
+            # Downgrading the automatic-item schema preserves cards but drops their keys.
+            for item in unkeyed:
+                path = item.source.get("path") if isinstance(item.source, dict) else None
+                if item.origin == "auto" and isinstance(path, str) and path not in by_key:
+                    item.auto_key = path
+                    by_key[path] = item
+            count = len(items)
             right = max((i.x + i.width for i in items), default=None)
             z = max((i.z for i in items), default=-1)
             columns, warned = {}, False
@@ -190,7 +202,7 @@ def derive(engine, session_id: str, repo) -> None:
                     if item is not None:  # keeps its place, size, hidden and closed state: only what it shows changes
                         item.content, item.source, item.title = content, source, PurePosixPath(path).name
                         continue
-                    if len(by_key) >= MAX_AUTO_ITEMS:
+                    if count >= MAX_ITEMS or len(by_key) >= MAX_AUTO_ITEMS:
                         if not warned:
                             log.warning("board: session %s has %d automatic items; more are skipped",
                                         session_id, MAX_AUTO_ITEMS)
@@ -200,13 +212,14 @@ def derive(engine, session_id: str, repo) -> None:
                         columns[turn] = [0.0 if right is None else right + GAP, 0.0]
                     column = columns[turn]
                     width = 360 if kind in ("model", "image") else 400
-                    z += 1
+                    z = min(z + 1, MAX_SQLITE_INT)
                     item = db.BoardItem(session_id=session_id, kind=kind, title=PurePosixPath(path).name,
                                         origin="auto", source=source, content=content, x=column[0], y=column[1],
                                         width=width, height=CARD_HEIGHT, z=z, hidden=False, auto_key=path)
                     column[1] += CARD_HEIGHT + GAP
                     right = column[0] + width if right is None else max(right, column[0] + width)
                     s.add(item)
+                    count += 1
                     by_key[path] = item
                 for event_id, _, data in made:  # the agent's posts go below this turn's automatic cards
                     key = f"post:{event_id}"
@@ -215,43 +228,50 @@ def derive(engine, session_id: str, repo) -> None:
                     shown = post_card(data, c, start)
                     if shown is None:
                         continue
-                    if len(by_key) >= MAX_AUTO_ITEMS:
+                    kind, title, content, source = shown
+                    preserved = next((item for item in unkeyed if item.auto_key is None and item.origin == "agent"
+                                      and (item.kind, item.content, item.source) == (kind, content, source)), None)
+                    if preserved is not None:
+                        preserved.auto_key = key
+                        by_key[key] = preserved
+                        continue
+                    if count >= MAX_ITEMS or len(by_key) >= MAX_AUTO_ITEMS:
                         if not warned:
                             log.warning("board: session %s has %d automatic items; more are skipped",
                                         session_id, MAX_AUTO_ITEMS)
                             warned = True
                         continue
-                    kind, title, content, source = shown
                     if turn not in columns:
                         columns[turn] = [0.0 if right is None else right + GAP, 0.0]
                     column = columns[turn]
                     width = 360 if kind in ("model", "image") else 400
-                    z += 1
+                    z = min(z + 1, MAX_SQLITE_INT)
                     item = db.BoardItem(session_id=session_id, kind=kind, title=title, origin="agent",
                                         source=source, content=content, x=column[0], y=column[1],
                                         width=width, height=CARD_HEIGHT, z=z, hidden=False, auto_key=key)
                     column[1] += CARD_HEIGHT + GAP
                     right = column[0] + width if right is None else max(right, column[0] + width)
                     s.add(item)
+                    count += 1
                     by_key[key] = item
             s.commit()
         except (IntegrityError, OperationalError):
             s.rollback()  # another reader got there first: the caller re-reads what it wrote
-Number = Field(allow_inf_nan=False)
+Number = Field(strict=True, allow_inf_nan=False)
 
 
 class Viewport(BaseModel):
     model_config = ConfigDict(extra="forbid")
     x: float = Number
     y: float = Number
-    zoom: float = Field(allow_inf_nan=False, gt=0)
+    zoom: float = Field(strict=True, allow_inf_nan=False, gt=0)
 
 
 class SceneSave(BaseModel):
     model_config = ConfigDict(extra="forbid")
     scene: list[dict[str, Any]]
     viewport: Viewport | None = None
-    revision: StrictInt = Field(ge=0)
+    revision: StrictInt = Field(ge=0, lt=MAX_SQLITE_INT)
 
 
 class Source(BaseModel):
@@ -277,17 +297,17 @@ class ItemCreate(BaseModel):
     source: Source = Field(default_factory=Source)
     x: float = Number
     y: float = Number
-    width: float = Field(allow_inf_nan=False, ge=40, le=4000)
-    height: float = Field(allow_inf_nan=False, ge=40, le=4000)
+    width: float = Field(strict=True, allow_inf_nan=False, ge=40, le=4000)
+    height: float = Field(strict=True, allow_inf_nan=False, ge=40, le=4000)
 
 
 class ItemPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    x: float | None = Field(default=None, allow_inf_nan=False)
-    y: float | None = Field(default=None, allow_inf_nan=False)
-    width: float | None = Field(default=None, allow_inf_nan=False, ge=40, le=4000)
-    height: float | None = Field(default=None, allow_inf_nan=False, ge=40, le=4000)
-    z: StrictInt | None = None
+    x: float | None = Field(default=None, strict=True, allow_inf_nan=False)
+    y: float | None = Field(default=None, strict=True, allow_inf_nan=False)
+    width: float | None = Field(default=None, strict=True, allow_inf_nan=False, ge=40, le=4000)
+    height: float | None = Field(default=None, strict=True, allow_inf_nan=False, ge=40, le=4000)
+    z: StrictInt | None = Field(default=None, ge=MIN_SQLITE_INT, le=MAX_SQLITE_INT)
     hidden: StrictBool | None = None
     closed: StrictBool | None = None
     title: str | None = Field(default=None, min_length=1, max_length=200)
@@ -297,6 +317,26 @@ def item_view(row):
     return dict(id=row.id, kind=row.kind, title=row.title, origin=row.origin, source=row.source,
                 content=row.content, x=row.x, y=row.y, width=row.width, height=row.height, z=row.z,
                 hidden=row.hidden, created_at=row.created_at, updated_at=row.updated_at)
+
+
+class BoardRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def redacted_validation(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                raise HTTPException(422, "invalid board data") from None
+
+        return redacted_validation
+
+
+def parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite number")
+    return number
 
 
 def reject_non_finite(value):
@@ -309,11 +349,9 @@ async def finite_json(request: Request):
     body = await request.body()
     if body:
         try:
-            json.loads(body, parse_constant=reject_non_finite)
-        except ValueError as exc:
-            if isinstance(exc, json.JSONDecodeError):
-                return  # malformed JSON: left to the normal 422
-            raise HTTPException(422, "numbers must be finite") from None
+            json.loads(body, parse_constant=reject_non_finite, parse_float=parse_finite_float)
+        except (ValueError, RecursionError):
+            raise HTTPException(422, "invalid board data") from None
 
 
 # ---- T-DIR-5: files the human drops onto the board. Stored by Foundry beside the database, never in the project.
@@ -348,7 +386,7 @@ def sniff(name: str, data: bytes) -> str:
     elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         found = "image/webp"
     elif data[:4] == b"glTF":
-        if len(data) < 12 or int.from_bytes(data[4:8], "little") != 2 or int.from_bytes(data[8:12], "little") > len(data):
+        if glb_problem(data) is not None:
             raise UploadError(415, "unsupported_type")
         found = "model/gltf-binary"
     else:
@@ -356,9 +394,12 @@ def sniff(name: str, data: bytes) -> str:
         if found not in ("text/markdown", "text/plain") or b"\x00" in data:
             raise UploadError(415, "unsupported_type")
         try:
-            data.decode("utf-8")
+            text = data.decode("utf-8-sig").lstrip()
         except UnicodeDecodeError:
             raise UploadError(415, "unsupported_type") from None
+        if re.match(r"(?is)(?:<\?xml[^>]*\?>\s*)?(?:<!--.*?-->\s*)*"
+                    r"<(?:!doctype\s+(?:html|svg)\b|/?(?:html|head|body|script|iframe|svg)\b)", text):
+            raise UploadError(415, "unsupported_type")
         return found
     named = NAME_EXT.get(PurePosixPath(name.lower()).suffix)
     if named is not None and named != found:  # a .png that is not a PNG, a .glb that is an image
@@ -381,28 +422,45 @@ def multipart(content_type: str, body: bytes) -> list[tuple[dict, bytes]]:
     if head.get_content_type() != "multipart/form-data" or not isinstance(boundary, str) \
             or not 1 <= len(boundary) <= 70:
         raise UploadError(422, "not_multipart")
-    marker = b"--" + boundary.encode("latin-1", "replace")
-    pieces = body.split(marker)
-    if len(pieces) < 3 or not pieces[-1].startswith(b"--") or len(pieces) - 2 > MAX_PARTS:
+    if not re.fullmatch(r"[A-Za-z0-9'()+_,./:=? -]{1,70}", boundary) or boundary.endswith(" "):
+        raise UploadError(422, "not_multipart")
+    marker = b"--" + boundary.encode("ascii")
+    opening = marker + b"\r\n"
+    if not body.startswith(opening):
         raise UploadError(422, "malformed")
-    parts = []
-    for piece in pieces[1:-1]:
-        if not piece.startswith(b"\r\n"):
+    delimiter = re.compile(b"\r\n" + re.escape(marker) + rb"(?=\r\n|--(?:\r\n|\Z))")
+    parts, cursor = [], len(opening)
+    for _ in range(MAX_PARTS):
+        header_end = body.find(b"\r\n\r\n", cursor, cursor + 8192)
+        if header_end == -1:
             raise UploadError(422, "malformed")
-        piece = piece[2:]
-        raw, gap, value = piece.partition(b"\r\n\r\n")
-        if not gap or not value.endswith(b"\r\n"):
-            raise UploadError(422, "malformed")
-        part = Message()
-        for line in raw.decode("utf-8", "replace").split("\r\n"):
+        part, seen = Message(), set()
+        for line in body[cursor:header_end].decode("utf-8", "replace").split("\r\n"):
             key, colon, text = line.partition(":")
-            if colon and key.strip().lower() == "content-disposition":
-                part["content-disposition"] = text.strip()
+            key = key.lower()
+            if not colon or not re.fullmatch(r"[a-z0-9-]+", key) or key in seen:
+                raise UploadError(422, "malformed")
+            seen.add(key)
+            if key == "content-disposition":
+                part[key] = text.strip()
+        params = part.get_params(header="content-disposition") or []
+        names = [key for key, _ in params[1:]]
         name = part.get_param("name", header="content-disposition")
-        if not isinstance(name, str):
+        if (part.get_content_disposition() != "form-data" or len(set(names)) != len(names)
+                or not isinstance(name, str) or not name):
             raise UploadError(422, "malformed")
-        parts.append((dict(name=name, filename=part.get_filename()), value[:-2]))
-    return parts
+        start = header_end + 4
+        match = delimiter.search(body, start)
+        if match is None:
+            raise UploadError(422, "malformed")
+        parts.append((dict(name=name, filename=part.get_filename()), body[start:match.start()]))
+        cursor = match.end()
+        if body.startswith(b"--", cursor):
+            if body[cursor + 2:] not in (b"", b"\r\n"):
+                raise UploadError(422, "malformed")
+            return parts
+        cursor += 2
+    raise UploadError(422, "malformed")
 
 
 class UploadStorage:
@@ -419,10 +477,10 @@ class UploadStorage:
             raise ValueError("bad upload key")
         return self.root / f"{sha256}.{UPLOAD_TYPES[media_type][0]}"
 
-    def save(self, sha256: str, media_type: str, data: bytes) -> None:
+    def save(self, sha256: str, media_type: str, data: bytes) -> bool:
         target = self.path(sha256, media_type)
         if self.load(sha256, media_type) is not None:
-            return
+            return False
         self.root.mkdir(parents=True, exist_ok=True)
         handle, temporary = tempfile.mkstemp(dir=self.root, prefix="save-", suffix=".tmp")
         try:
@@ -432,6 +490,7 @@ class UploadStorage:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+        return True
 
     def load(self, sha256: str, media_type: str) -> bytes | None:
         try:
@@ -460,17 +519,39 @@ def clean_image(media: str, raw: bytes) -> bytes:
             count = getattr(image, "n_frames", 1)
             out = io.BytesIO()
             if count > 1:
-                if image.size[0] * image.size[1] * count > MAX_FRAME_PIXELS:
-                    raise UploadError(413, "too_many_pixels")
-                durations = []  # a first pass reads timings only; the frames are copied one at a time below
+                durations, pixels = [], 0
+                loop = image.info.get("loop", 0)
+                default_image = kind == "PNG" and image.info.get("default_image", False)
                 for number in range(count):
                     image.seek(number)
-                    durations.append(image.info.get("duration", 100))
+                    width, height = image.size
+                    pixels += width * height
+                    if width * height > MAX_IMAGE_PIXELS or pixels > MAX_FRAME_PIXELS:
+                        raise UploadError(413, "too_many_pixels")
+                    if not default_image or number:
+                        durations.append(image.info.get("duration", 100))
+
+                class CleanFrames:
+                    """Frames after the first, converted one at a time. Re-iterable: Pillow's PNG writer
+                    walks the appended images twice, and a plain generator would be empty the second time."""
+                    def __iter__(self):
+                        for number in range(1, count):
+                            image.seek(number)
+                            yield flat()
+
+                def flat():
+                    # PNG frames are rebuilt in RGBA so no chunk survives; GIF and WebP frames stay as decoded
+                    frame = image.convert("RGBA") if kind == "PNG" else image.copy()
+                    for key in [k for k in frame.info if k not in ("transparency", "duration", "disposal")]:
+                        del frame.info[key]  # comments, ICC, text chunks; transparency and timing are not metadata
+                    return frame
+
                 image.seek(0)
-                each = (frame.copy() for frame in ImageSequence.Iterator(image))
-                first = next(each)
-                options = dict(save_all=True, append_images=each, loop=image.info.get("loop", 0),
-                               duration=durations)
+                first = flat()
+                each = CleanFrames()
+                options = dict(save_all=True, append_images=each, loop=loop, duration=durations)
+                if default_image:
+                    options["default_image"] = True
                 if kind == "WEBP":
                     options["lossless"] = True
                 first.save(out, kind, **options)
@@ -609,7 +690,7 @@ def item_history(engine, root: Path, session_id: str, project_id: str, row) -> d
 
 def router(engine):
     api = APIRouter(prefix="/api/projects/{project_id}/sessions/{session_id}/board",
-                    dependencies=[Depends(guard), Depends(finite_json)])
+                    dependencies=[Depends(guard), Depends(finite_json)], route_class=BoardRoute)
 
     def check(request: Request, s: Session, project_id: str, session_id: str):
         if project_id not in request.app.state.active:
@@ -683,20 +764,27 @@ def router(engine):
                 raise HTTPException(409, dict(code="stale", revision=current))
             return dict(revision=data.revision + 1)
 
+    def lock_item_writes(s: Session, session_id: str):
+        # SQLite serializes writers. Take the write lock before inspecting the quota,
+        # including when a separate process is deriving cards through the board CAS.
+        row = db.AgentSession
+        s.execute(update(row).where(row.id == session_id).values(updated_at=row.updated_at))
+
     @api.post("/items", status_code=201)
     def add_item(request: Request, project_id: str, session_id: str, data: ItemCreate):
         with Session(engine) as s:
             check(request, s, project_id, session_id)
             if data.content.language is not None and data.kind != "code":
                 raise HTTPException(422, "language applies to code items only")
-            count = len(s.scalars(select(db.BoardItem.id).filter_by(session_id=session_id)).all())
+            lock_item_writes(s, session_id)
+            count = s.scalar(select(func.count()).select_from(db.BoardItem).filter_by(session_id=session_id))
             if count >= MAX_ITEMS:
                 raise HTTPException(409, dict(code="too_many", limit=MAX_ITEMS))
-            top = s.scalars(select(db.BoardItem.z).filter_by(session_id=session_id)).all()
+            top = s.scalar(select(func.max(db.BoardItem.z)).filter_by(session_id=session_id))
             row = db.BoardItem(
                 session_id=session_id, kind=data.kind, title=data.title, origin="human",
                 source=data.source.model_dump(), content=data.content.model_dump(exclude_none=True),
-                x=data.x, y=data.y, width=data.width, height=data.height, z=max(top, default=-1) + 1,
+                x=data.x, y=data.y, width=data.width, height=data.height, z=min((-1 if top is None else top) + 1, MAX_SQLITE_INT),
                 hidden=False)
             s.add(row)
             s.commit()
@@ -759,7 +847,7 @@ def router(engine):
             raise HTTPException(413, dict(code="too_large", limit=MAX_FILE_BYTES))
         try:
             data = read_blob(root, oid, MAX_FILE_BYTES + 1)
-        except (GitError, OSError, ValueError):
+        except (GitError, OSError, ValueError, subprocess.SubprocessError):
             raise HTTPException(404) from None
         kind = SERVED_TYPES.get(PurePosixPath(path).suffix.lower(), "text/plain; charset=utf-8")
         return Response(data, headers={**FILE_HEADERS, "Content-Type": kind})
@@ -769,17 +857,21 @@ def router(engine):
                   to: str, source: str = Query(default="", alias="from")):
         root, known = session_revisions(request, project_id, session_id)
         old = None if source in ("", "empty") else source
-        found = [file_info(root, known, rev, path) for rev in (old, to) if rev is not None]
-        if to not in known or (old is not None and old not in known) or not any(found):
+        before, after = (file_info(root, known, rev, path) for rev in (old, to))
+        if to not in known or (old is not None and old not in known) or not (before or after):
             raise HTTPException(404)
-        if any(f[1] > MAX_FILE_BYTES for f in found if f):
+        if any(f[1] > MAX_FILE_BYTES for f in (before, after) if f):
             raise HTTPException(413, dict(code="too_large", limit=MAX_FILE_BYTES))
         try:
-            data, cut = path_diff(root, old, to, path, MAX_DIFF_BYTES)
-        except (GitError, OSError, ValueError):
+            data, cut = path_diff(root, old, to, path, MAX_DIFF_BYTES, before, after)
+        except (GitError, OSError, ValueError, subprocess.SubprocessError):
             raise HTTPException(404) from None
-        text = data.decode("utf-8", errors="replace") + ("\n[diff truncated]\n" if cut else "")
-        return Response(text, headers={**FILE_HEADERS, "Content-Type": "text/plain; charset=utf-8"})
+        encoded = data.decode("utf-8", errors="replace").encode("utf-8")
+        if cut or len(encoded) > MAX_DIFF_BYTES:
+            notice = b"\n[diff truncated]\n"[:MAX_DIFF_BYTES]
+            prefix = encoded[:MAX_DIFF_BYTES - len(notice)].decode("utf-8", errors="ignore").encode("utf-8")
+            encoded = prefix + notice
+        return Response(encoded, headers={**FILE_HEADERS, "Content-Type": "text/plain; charset=utf-8"})
 
     # No finite_json here: that dependency reads the whole body as JSON, and this body is a file.
     locks, locks_guard = {}, threading.Lock()
@@ -818,12 +910,12 @@ def router(engine):
         with session_lock(session_id):  # count, store and insert as one step: two uploads cannot both take the last slot
             with Session(engine) as s:
                 check(request, s, project_id, session_id)
+                lock_item_writes(s, session_id)
                 rows = list(s.scalars(select(db.BoardItem).filter_by(session_id=session_id)))
                 used = [i.content for i in rows if isinstance(i.content, dict) and "upload" in i.content]
                 total = sum(c.get("bytes", 0) for c in used if isinstance(c.get("bytes"), int))
                 if len(rows) >= MAX_ITEMS or len(used) >= MAX_UPLOADS or total + len(data) > MAX_UPLOAD_TOTAL:
                     raise UploadError(409, "too_many")
-                storage.save(sha, media, data)
                 right = max((i.x + i.width for i in rows), default=None)
                 kind = UPLOAD_TYPES[media][1]
                 width = 360 if kind in ("image", "model") else 400
@@ -832,9 +924,16 @@ def router(engine):
                     source=dict(turn=None, prompt=None, path=None, revision=None),
                     content=dict(upload=sha, media_type=media, name=name, bytes=len(data)),
                     x=fields.get("x", 0.0 if right is None else right + GAP), y=fields.get("y", 0.0),
-                    width=width, height=CARD_HEIGHT, z=max((i.z for i in rows), default=-1) + 1, hidden=False)
-                s.add(row)
-                s.commit()
+                    width=width, height=CARD_HEIGHT, hidden=False,
+                    z=min(max((i.z for i in rows), default=-1) + 1, MAX_SQLITE_INT))
+                created = storage.save(sha, media, data)
+                try:
+                    s.add(row)
+                    s.commit()
+                except Exception:
+                    if created and not any(c.get("upload") == sha and c.get("media_type") == media for c in used):
+                        storage.path(sha, media).unlink(missing_ok=True)
+                    raise
                 return item_view(row)
 
     @uploads.post("", status_code=201)

@@ -19,7 +19,7 @@ from backend.app.providers import Mock
 from backend.tests.conftest import schema_copy
 from backend.tests.test_orchestration import HEADERS
 
-GLB = b"glTF" + struct.pack("<II", 2, 24) + bytes(16)
+GLB = b"glTF" + struct.pack("<IIII", 2, 24, 4, 0x4E4F534A) + b"{}  "
 
 
 @pytest.fixture(scope="module")
@@ -150,12 +150,17 @@ def test_exif_orientation_is_applied_before_it_is_dropped(rig):
 
 def test_animations_keep_every_frame(rig):
     frames = [Image.new("RGB", (16, 16), color) for color in ((255, 0, 0), (0, 255, 0), (0, 0, 255))]
-    for kind, name in (("GIF", "a.gif"), ("WEBP", "a.webp")):
+    for kind, name in (("GIF", "a.gif"), ("PNG", "a.png"), ("WEBP", "a.webp")):
         out = io.BytesIO()
-        frames[0].save(out, kind, save_all=True, append_images=frames[1:], duration=[50, 60, 70], loop=0)
+        metadata = ({"comment": b"fixture-comment"} if kind == "GIF"
+                    else {"icc_profile": b"fixture-profile"} if kind == "PNG" else {"lossless": True})  # lossy WebP is not exact
+        frames[0].save(out, kind, save_all=True, append_images=frames[1:], duration=[50, 60, 70], loop=0, **metadata)
         item = send(rig, "image/x", name, out.getvalue()).json()
         image = Image.open(io.BytesIO(stored(rig, item)))
         assert image.format == kind and image.n_frames == 3 and image.size == (16, 16), kind
+        assert "comment" not in image.info and "icc_profile" not in image.info
+        image.seek(2)
+        assert image.convert("RGB").getpixel((0, 0)) == (0, 0, 255)
 
 
 def test_too_many_pixels_is_refused(rig):
@@ -221,6 +226,40 @@ def test_guard_ownership_and_isolation_between_sessions(rig):
         assert r.status_code == 422
 
 
+@pytest.mark.parametrize("name, data", [
+    ("header.glb", b"glTF" + struct.pack("<II", 2, 12)),
+    ("trailer.glb", GLB + b"junk"),
+    ("html.txt", b"<!doctype html><html><title>fixture</title></html>"),
+    ("svg.md", b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+])
+def test_misnamed_or_malformed_uploads_are_refused(rig, name, data):
+    assert send(rig, "application/octet-stream", name, data).status_code == 415
+
+
+def test_multipart_framing_preserves_embedded_boundary(rig):
+    c = rig["client"]
+    headers = {"content-type": "multipart/form-data; boundary=fixture"}
+    head = b'--fixture\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
+    body = head + b'\r\nhello--fixture world\r\n--fixture--\r\n'
+    response = c.post(url(rig), content=body, headers=headers)
+    assert response.status_code == 201
+    sha = response.json()["content"]["upload"]
+    assert c.get(url(rig, tail=f"/{sha}")).content == b"hello--fixture world"
+    for invalid in (
+        body + b"junk", b"prelude" + body,
+        head + b"Malformed line\r\n\r\nx\r\n--fixture--\r\n",
+        head + head.split(b"\r\n", 1)[1] + b"\r\nx\r\n--fixture--\r\n",
+    ):
+        assert c.post(url(rig), content=invalid, headers=headers).status_code == 422
+
+
+def test_multipart_part_limit_is_enforced_while_parsing(rig):
+    headers = {"content-type": "multipart/form-data; boundary=fixture"}
+    part = b'--fixture\r\nContent-Disposition: form-data; name="f%d"\r\n\r\nx\r\n'
+    body = b"".join(part % n for n in range(boards.MAX_PARTS + 1)) + b"--fixture--\r\n"
+    assert rig["client"].post(url(rig), content=body, headers=headers).status_code == 422
+
+
 def test_size_limit(rig):
     big = b"a" * (boards.MAX_UPLOAD + 1)
     r = send(rig, "text/plain", "big.txt", big)
@@ -256,6 +295,40 @@ def test_an_animation_counts_all_its_frames_against_the_pixel_cap(rig):
     assert len(out.getvalue()) < 1_000_000
     r = send(rig, "image/gif", "long.gif", out.getvalue())
     assert r.status_code == 413 and r.json()["detail"]["code"] == "too_many_pixels"
+
+
+def test_variable_gif_canvas_is_counted(rig, monkeypatch):
+    out = io.BytesIO()
+    a, b = Image.new("L", (25, 25), 10), Image.new("L", (25, 25), 200)
+    a.save(out, "GIF", save_all=True, append_images=[b], duration=50, loop=0)
+    data = bytearray(out.getvalue())
+    # Enlarge the second image's canvas via a left offset, with an unchanged first frame.
+    image_descriptor = data.rindex(b"\x2c\x00\x00\x00\x00\x19\x00\x19\x00")
+    data[image_descriptor + 1] = 25
+    with Image.open(io.BytesIO(data)) as image:
+        assert image.size == (25, 25)
+        image.seek(1)
+        assert image.size == (50, 25)
+    monkeypatch.setattr(boards, "MAX_FRAME_PIXELS", 1500)
+    assert send(rig, "image/gif", "variable.gif", bytes(data)).status_code == 413
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_upload_commit_failure_preserves_only_reused_bytes(rig, monkeypatch, reused):
+    data = b"fixture-existing" if reused else b"fixture-new"
+    if reused:
+        assert send(rig, "text/plain", "shared.txt", data).status_code == 201
+    sha = boards.attachments.digest(data)
+    target = boards.UploadStorage(rig["engine"], rig["sids"]["a"]).path(sha, "text/plain")
+
+    def fail_commit(self):
+        raise RuntimeError("synthetic commit failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", fail_commit)
+        with pytest.raises(RuntimeError, match="synthetic commit failure"):
+            send(rig, "text/plain", "try.txt", data)
+    assert target.exists() is reused
 
 
 def test_the_last_slot_goes_to_exactly_one_of_many_concurrent_uploads(rig, monkeypatch):
