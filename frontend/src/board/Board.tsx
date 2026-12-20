@@ -14,7 +14,7 @@ import {
   type BoardData, type BoardItem, type ClosedRow, type ItemPatch, type Viewport,
 } from "./api";
 import { deliver, referenceText, useReferenceBridge, type BoardReference } from "../shell/reference";
-import { EnlargedItem, ItemCard, KIND_ICON } from "./viewers";
+import { EnlargedItem, ItemCard, KIND_ICON, type LayerOp } from "./viewers";
 import { HistoryLayout } from "./History";
 import "./board.css";
 
@@ -48,6 +48,51 @@ function cardElement(item: BoardItem): ExcalidrawElement {
 }
 
 const byOrder = (a: BoardItem, b: BoardItem) => a.z - b.z || a.created_at.localeCompare(b.created_at);
+
+/** A minimized card is just its header bar: the smallest height the server accepts. */
+export const MIN_HEIGHT = 40;
+const RESTORE_HEIGHT = 240; // when the height from before minimizing is not known
+const restoreKey = (sessionId: string) => "vf.board.restore." + sessionId;
+function readRestore(sessionId: string): Record<string, number> {
+  try { return JSON.parse(localStorage.getItem(restoreKey(sessionId)) ?? "{}") as Record<string, number>; } catch { return {}; }
+}
+function writeRestore(sessionId: string, map: Record<string, number>) {
+  try { localStorage.setItem(restoreKey(sessionId), JSON.stringify(map)); } catch { /* a full or blocked store only loses the remembered height */ }
+}
+export const isMinimized = (item: Pick<BoardItem, "height">) => item.height <= MIN_HEIGHT;
+
+/**
+ * Card elements take the stack positions the cards already hold, in layer (z) order; drawings keep their own slots.
+ * Returns the same array when nothing moves. Excalidraw paints, and lays out its card overlays, in array order.
+ */
+function orderByZ(list: readonly ExcalidrawElement[], items: ReadonlyMap<string, BoardItem>): readonly ExcalidrawElement[] {
+  const slots: number[] = [];
+  const cards: ExcalidrawElement[] = [];
+  list.forEach((el, i) => { if (isCard(el)) { slots.push(i); cards.push(el); } });
+  const itemOf = (el: ExcalidrawElement) => items.get(itemIdOf(el.link) ?? "");
+  const sorted = [...cards].sort((a, b) => {
+    const ia = itemOf(a), ib = itemOf(b);
+    return ia && ib ? byOrder(ia, ib) : (ia ? 1 : 0) - (ib ? 1 : 0);
+  });
+  if (sorted.every((el, i) => el === cards[i])) return list;
+  const out = [...list];
+  slots.forEach((slot, i) => { out[slot] = sorted[i]; });
+  return out;
+}
+
+/** The grid behind the board follows the board's scroll and zoom: CSS variables on one element, no React render. */
+function paintGrid(el: HTMLElement | null, s: { scrollX: number; scrollY: number; zoom: { value: number } }, last: { current: string }) {
+  if (!el) return;
+  const z = s.zoom.value;
+  const key = s.scrollX + "|" + s.scrollY + "|" + z;
+  if (key === last.current) return;
+  last.current = key;
+  el.style.setProperty("--bd-z", String(z));
+  el.style.setProperty("--bd-sx", s.scrollX * z + "px");
+  el.style.setProperty("--bd-sy", s.scrollY * z + "px");
+  el.style.setProperty("--bd-minor", String(Math.min(1, Math.max(0, (z - 0.3) / 0.5)))); // fine lines fade out when zoomed far out
+}
+const prefersStill = () => typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 const viewportOf = (s: Pick<AppState, "scrollX" | "scrollY" | "zoom">): Viewport => ({ x: s.scrollX, y: s.scrollY, zoom: s.zoom.value });
 
 type Drawing = Pick<ExcalidrawElement, "id" | "version" | "versionNonce" | "index">;
@@ -227,9 +272,11 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         version: el.version + 1, versionNonce: Math.floor(Math.random() * 2 ** 31) } as ExcalidrawElement;
     });
     const fresh = [...items.current.values()].filter((i) => !i.hidden && passes(i, filterRef.current) && !known.has(i.id)).sort(byOrder).map(cardElement);
-    if (!changed && !fresh.length) return;
+    const merged = [...fresh, ...next];
+    const ordered = orderByZ(merged, items.current);
+    if (!changed && !fresh.length && ordered === merged) return;
     // A filter or a refresh is not the user's edit: keep it out of undo. Only the user's own hide/show stays undoable.
-    board.updateScene({ elements: [...fresh, ...next], captureUpdate: undoable ? CaptureUpdateAction.IMMEDIATELY : CaptureUpdateAction.NEVER });
+    board.updateScene({ elements: [...ordered], captureUpdate: undoable ? CaptureUpdateAction.IMMEDIATELY : CaptureUpdateAction.NEVER });
   }
 
   const mounted = useRef(true);
@@ -393,6 +440,66 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     }
   }
 
+  /** Move a card in the stack of cards. Forward and backward step past the next card you can see. */
+  function moveLayer(id: string, op: LayerOp) {
+    const list = [...items.current.values()].sort(byOrder);
+    const from = list.findIndex((i) => i.id === id);
+    if (from < 0) return;
+    const shown = list.filter((i) => !i.hidden && passes(i, filterRef.current));
+    const at = shown.findIndex((i) => i.id === id);
+    let to: number;
+    if (op === "front") to = list.length - 1;
+    else if (op === "back") to = 0;
+    else {
+      const next = shown[at + (op === "forward" ? 1 : -1)];
+      if (!next) return;
+      to = list.findIndex((i) => i.id === next.id);
+    }
+    if (to === from) return;
+    const [moving] = list.splice(from, 1);
+    list.splice(to, 0, moving);
+    list.forEach((i, z) => {
+      const cur = items.current.get(i.id)!;
+      if (cur.z === z) return;
+      items.current.set(i.id, { ...cur, z });
+      queuePatch(i.id, { z });
+    });
+    applyItems(false);
+    bump();
+  }
+
+  /** A press on a card (or its selection) brings it to the front; a press on the top card does nothing. Deferred so it never runs inside a pointer handler. */
+  const frontPending = useRef(false);
+  function bringToFront(id: string) {
+    if (frontPending.current) return;
+    const top = [...items.current.values()].filter((i) => !i.hidden && passes(i, filterRef.current)).sort(byOrder).pop();
+    if (!top || top.id === id) return;
+    frontPending.current = true;
+    setTimeout(() => { frontPending.current = false; if (mounted.current) moveLayer(id, "front"); }, 0);
+  }
+  const bringToFrontRef = useRef(bringToFront);
+  bringToFrontRef.current = bringToFront;
+
+  /** Collapse a card to its header bar, or give it back the height it had; saved as the card's height. */
+  function toggleMinimized(id: string) {
+    const item = items.current.get(id);
+    if (!item) return;
+    const restore = readRestore(sessionId);
+    let height: number;
+    if (isMinimized(item)) {
+      height = restore[id] && restore[id] > MIN_HEIGHT ? restore[id] : RESTORE_HEIGHT;
+      delete restore[id];
+    } else {
+      restore[id] = item.height;
+      height = MIN_HEIGHT;
+    }
+    writeRestore(sessionId, restore);
+    items.current.set(id, { ...item, height });
+    queuePatch(id, { height });
+    applyItems();
+    bump();
+  }
+
   function setHidden(id: string, hidden: boolean) {
     const item = items.current.get(id);
     if (!item || item.hidden === hidden) return;
@@ -401,6 +508,41 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     applyItems();
     bump();
   }
+
+  const fxRef = useRef<HTMLDivElement>(null);
+  const lastGrid = useRef("");
+  const [still, setStill] = useState(prefersStill);
+  useEffect(() => {
+    const query = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!query?.addEventListener) return;
+    const change = () => setStill(query.matches);
+    query.addEventListener("change", change);
+    return () => query.removeEventListener("change", change);
+  }, []);
+  // A soft spotlight follows the pointer over the board. One animation frame at most per move; nothing re-renders.
+  useEffect(() => {
+    const root = rootRef.current, fx = fxRef.current;
+    if (!root || !fx || still) return;
+    let frame = 0, px = 0, py = 0;
+    const paint = () => {
+      frame = 0;
+      fx.style.setProperty("--bd-mx", px + "px");
+      fx.style.setProperty("--bd-my", py + "px");
+      fx.style.setProperty("--bd-glow", "1");
+    };
+    const move = (e: PointerEvent) => {
+      const box = root.getBoundingClientRect();
+      px = e.clientX - box.left; py = e.clientY - box.top;
+      if (!frame) frame = requestAnimationFrame(paint);
+    };
+    const leave = () => { if (frame) cancelAnimationFrame(frame); frame = 0; fx.style.setProperty("--bd-glow", "0"); };
+    root.addEventListener("pointermove", move, { passive: true });
+    root.addEventListener("pointerleave", leave);
+    return () => {
+      root.removeEventListener("pointermove", move); root.removeEventListener("pointerleave", leave);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [still]);
 
   const onChange = useCallback((elements: readonly ExcalidrawElement[], appState: AppState) => {
     let membership = false;
@@ -426,6 +568,13 @@ function Scene({ projectId, sessionId, data, reload, live }: {
       }
     }
     if (membership) bump();
+    paintGrid(fxRef.current, appState, lastGrid);
+    const selected = appState.selectedElementIds ?? {};
+    const picked = elements.find((el) => selected[el.id] && !el.isDeleted && isCard(el));
+    if (picked) bringToFrontRef.current(itemIdOf(picked.link)!);
+    // Excalidraw's properties panel is for shapes: hide it while only Foundry cards are selected.
+    const chosen = elements.filter((el) => selected[el.id] && !el.isDeleted);
+    rootRef.current?.classList.toggle("bd-cards-only", chosen.length > 0 && chosen.every(isCard));
     const viewport = viewportOf(appState);
     const sig = own.join(",") + "|" + viewport.x + "," + viewport.y + "," + viewport.zoom;
     // Pasted images would carry base64 files past the size cap: images belong on the board as items, not in the scene.
@@ -451,6 +600,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
       elements: [...visible.map(cardElement), ...(data.scene as ExcalidrawElement[])],
       appState: {
         theme: "dark" as const, currentItemStrokeColor: "#c9adff",
+        viewBackgroundColor: "transparent", // the board's grid shows through
         ...(vp ? { scrollX: vp.x, scrollY: vp.y, zoom: { value: vp.zoom as never } } : {}),
       },
     };
@@ -589,7 +739,8 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const item = id ? items.current.get(id) : undefined;
     if (!item) return <div />;
     return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} compareUrls={compareUrls(item)} fresh={fresh.has(item.id)}
-      onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} onHide={() => setHidden(item.id, true)} onClose={() => closeItem(item.id)} onSend={() => void sendToChat(item)} />;
+      onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} minimized={isMinimized(item)} onMinimize={() => toggleMinimized(item.id)} onClose={() => closeItem(item.id)} onSend={() => void sendToChat(item)}
+      onLayer={(op) => moveLayer(item.id, op)} onFront={() => bringToFrontRef.current(item.id)} />;
   }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
@@ -602,7 +753,12 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const hit = [...board.getSceneElements()].reverse().find((el) =>
       isCard(el) && x >= el.x && x <= el.x + el.width && y >= el.y && y <= el.y + el.height);
     const id = hit && itemIdOf(hit.link);
-    if (id && items.current.has(id)) { e.stopPropagation(); setHistoryOpen(false); setEnlargedId(id); }
+    const found = id ? items.current.get(id) : undefined;
+    if (id && found) {
+      e.stopPropagation();
+      if (isMinimized(found)) { toggleMinimized(id); return; } // a collapsed card opens back up
+      setHistoryOpen(false); setEnlargedId(id);
+    }
   }, []);
 
   async function addNote() {
@@ -646,6 +802,9 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         e.preventDefault(); e.stopPropagation();
         void dropFiles(Array.from(e.dataTransfer.files), e.clientX, e.clientY);
       }}>
+      <div className={"bd-fx" + (still ? " bd-fx-static" : "")} ref={fxRef} aria-hidden="true" data-testid="board-fx" style={{ pointerEvents: "none" }}>
+        <div className="bd-fx-glow" style={{ pointerEvents: "none" }} />
+      </div>
       <Excalidraw
         excalidrawAPI={(a) => { apiRef.current = a; setApi(a); }}
         initialData={initialData}
