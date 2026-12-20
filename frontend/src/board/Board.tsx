@@ -56,14 +56,26 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const items = useRef(new Map<string, BoardItem>(data.items.filter((i) => !i.closed).map((i) => [i.id, i])));
-  // Closed cards: ids closed here (a poll must not bring them back while the server catches up), the count, and the list.
-  const closedLocal = useRef(new Set<string>());
-  const localAdded = useRef(new Map<string, number>()); // id -> when this window added or restored it (a poll that began earlier cannot know it)
-  const inflight = useRef(0); // close/reopen requests not yet answered
-  const [closedCount, setClosedCount] = useState(data.closed_count ?? 0);
-  const [closedOpen, setClosedOpen] = useState(false);
+  const localAdded = useRef(new Map<string, number>()); // protect cards created while a refresh was in flight
+  const mutations = useRef({ active: 0, generation: 0 });
+  const reopening = useRef(new Set<string>());
+  const boardReads = useRef({ next: 0, applied: 0, revision: data.revision });
+  const [{ count: closedCount, open: closedOpen }, setClosedView] = useState({ count: data.closed_count ?? 0, open: false });
+  const closedRequest = useRef(0);
+  const [closedRefresh, refreshClosed] = useReducer((n: number) => n + 1, 0);
   const [closedRows, setClosedRows] = useState<ClosedRow[] | null>(null);
   const [closedFailed, setClosedFailed] = useState(false);
+  useEffect(() => {
+    if (!closedOpen) return;
+    const request = ++closedRequest.current;
+    const current = () => closedRequest.current === request;
+    setClosedFailed(false);
+    void loadClosed(projectId, sessionId).then(
+      (rows) => { if (current()) setClosedRows(rows); },
+      () => { if (current()) setClosedFailed(true); },
+    );
+    return () => { if (current()) closedRequest.current++; };
+  }, [closedOpen, closedRefresh, projectId, sessionId]);
   const [tick, bump] = useReducer((n: number) => n + 1, 0);
   const [filter, setFilter] = useState<Filter>("all");
   const filterRef = useRef<Filter>("all");
@@ -85,6 +97,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 
   // Pending saves.
   const patches = useRef(new Map<string, { patch: ItemPatch; timer: ReturnType<typeof setTimeout> }>());
+  const itemWrites = useRef(new Map<string, Promise<BoardItem>>());
   const sceneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latest = useRef<{ scene: unknown[]; viewport: Viewport } | null>(null);
   const revision = useRef(data.revision);
@@ -94,13 +107,23 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 
   const fail = useCallback((what: string) => setProblem(`${what} could not be saved. Your latest change may be lost.`), []);
 
+  const writeItem = useCallback((id: string, patch: ItemPatch, keepalive = false) => {
+    const previous = itemWrites.current.get(id);
+    const send = () => patchItem(projectId, sessionId, id, patch, keepalive);
+    const write = previous ? previous.then(send, send) : send();
+    itemWrites.current.set(id, write);
+    const clear = () => { if (itemWrites.current.get(id) === write) itemWrites.current.delete(id); };
+    void write.then(clear, clear);
+    return write;
+  }, [projectId, sessionId]);
+
   const sendPatch = useCallback((id: string, keepalive = false) => {
     const pending = patches.current.get(id);
     if (!pending) return;
     clearTimeout(pending.timer);
     patches.current.delete(id);
-    patchItem(projectId, sessionId, id, pending.patch, keepalive).catch(() => fail("The item"));
-  }, [projectId, sessionId, fail]);
+    writeItem(id, pending.patch, keepalive).catch(() => fail("The item"));
+  }, [writeItem, fail]);
 
   const queuePatch = useCallback((id: string, patch: ItemPatch) => {
     const pending = patches.current.get(id);
@@ -122,15 +145,11 @@ function Scene({ projectId, sessionId, data, reload, live }: {
       if (error instanceof TooLarge) return setProblem("Board too large to save; remove some drawings.");
       if (!(error instanceof StaleBoard)) return fail("The drawing");
       try {
-        const fresh = await reload();
-        revision.current = fresh.revision;
-        // Items another window added appear here; items we already know keep our version.
-        const added = fresh.items.filter((i) => !i.closed && !closedLocal.current.has(i.id) && !items.current.has(i.id));
-        if (added.length) { added.forEach((i) => items.current.set(i.id, i)); applyItems(); bump(); }
+        revision.current = await readBoard();
         // Take what we send out of the queue before waiting, so a change made during the save is not discarded.
         const again = latest.current ?? mine;
         latest.current = null;
-        revision.current = await saveScene(projectId, sessionId, { ...again, revision: fresh.revision });
+        revision.current = await saveScene(projectId, sessionId, { ...again, revision: revision.current });
       } catch (again) {
         if (again instanceof TooLarge) setProblem("Board too large to save; remove some drawings.");
         else fail("The drawing");
@@ -185,47 +204,69 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     board.updateScene({ elements: [...fresh, ...next], captureUpdate: undoable ? CaptureUpdateAction.IMMEDIATELY : CaptureUpdateAction.NEVER });
   }
 
-  // Live refresh: read the board again, add what the server made, update what changed; geometry and hiding stay the user's.
   const mounted = useRef(true);
   const polling = useRef(false);
   const again = useRef(false);
+
+  function setClosedCount(update: (count: number) => number) {
+    setClosedView((view) => {
+      const count = update(view.count);
+      return { count, open: count > 0 && view.open };
+    });
+  }
+
+  // Polls and scene-conflict reads share ordering. A read overlapping a close or reopen may report its old state.
+  async function readBoard() {
+    const started = Date.now();
+    const reads = boardReads.current;
+    const request = ++reads.next;
+    const { active, generation } = mutations.current;
+    const snapshot = await reload();
+    const sceneRevision = Math.max(snapshot.revision, reads.revision);
+    if (!mounted.current || request < reads.applied || active || generation !== mutations.current.generation) return sceneRevision;
+    reads.applied = request;
+    reads.revision = snapshot.revision;
+
+    if (typeof snapshot.closed_count === "number") {
+      const count = snapshot.closed_count;
+      setClosedCount(() => count);
+    }
+    const added: string[] = [];
+    let changed = false;
+    const open = snapshot.items.filter((i) => !i.closed);
+    const listed = new Set(open.map((i) => i.id));
+    for (const id of items.current.keys()) {
+      if (listed.has(id) || (localAdded.current.get(id) ?? 0) >= started) continue;
+      items.current.delete(id);
+      changed = true;
+    }
+    for (const next of open) {
+      const have = items.current.get(next.id);
+      if (!have) { items.current.set(next.id, next); changed = true; if (next.origin !== "human") added.push(next.id); continue; }
+      if (have.title !== next.title || JSON.stringify(have.content) !== JSON.stringify(next.content)
+        || JSON.stringify(have.source) !== JSON.stringify(next.source)) {
+        items.current.set(next.id, { ...have, title: next.title, content: next.content, source: next.source });
+        changed = true;
+      }
+    }
+    if (!changed) return sceneRevision;
+    applyItems(false);
+    bump();
+    // The first cards of a board that started empty get the first fit; later ones are brought into view unless the user moved the view.
+    if (!fitted.current && [...items.current.values()].some((i) => !i.hidden)) setTimeout(() => placeRef.current.fit(), 50);
+    else if (added.length) placeRef.current.reveal(added);
+    if (added.length) {
+      setFresh((s) => new Set([...s, ...added]));
+      setTimeout(() => mounted.current && setFresh((s) => new Set([...s].filter((id) => !added.includes(id)))), FRESH_MS);
+    }
+    return sceneRevision;
+  }
+
   const pollOnce = useCallback(async () => {
     if (polling.current) { again.current = true; return; }
     polling.current = true;
     try {
-      const started = Date.now();
-      const latestBoard = await reload();
-      if (!mounted.current) return;
-      const added: string[] = [];
-      let changed = false;
-      if (typeof latestBoard.closed_count === "number" && inflight.current === 0) setClosedCount(latestBoard.closed_count);
-      // Closed cards never come back by themselves: skip them, and drop what the server no longer lists.
-      const open = latestBoard.items.filter((i) => !i.closed && !closedLocal.current.has(i.id));
-      const listed = new Set(open.map((i) => i.id));
-      for (const id of [...items.current.keys()]) {
-        if (listed.has(id) || (localAdded.current.get(id) ?? 0) >= started) continue;
-        items.current.delete(id);
-        changed = true;
-      }
-      for (const next of open) {
-        const have = items.current.get(next.id);
-        if (!have) { items.current.set(next.id, next); changed = true; if (next.origin !== "human") added.push(next.id); continue; }
-        if (have.title !== next.title || JSON.stringify(have.content) !== JSON.stringify(next.content)
-          || JSON.stringify(have.source) !== JSON.stringify(next.source)) {
-          items.current.set(next.id, { ...have, title: next.title, content: next.content, source: next.source });
-          changed = true;
-        }
-      }
-      if (!changed) return;
-      applyItems(false);
-      bump();
-      // The first cards of a board that started empty get the first fit; later ones are brought into view unless the user moved the view.
-      if (!fitted.current && [...items.current.values()].some((i) => !i.hidden)) setTimeout(() => placeRef.current.fit(), 50);
-      else if (added.length) placeRef.current.reveal(added);
-      if (added.length) {
-        setFresh((s) => new Set([...s, ...added]));
-        setTimeout(() => mounted.current && setFresh((s) => new Set([...s].filter((id) => !added.includes(id)))), FRESH_MS);
-      }
+      await readBoard();
     } catch { /* the next tick tries again */ } finally {
       polling.current = false;
       if (again.current && mounted.current) { again.current = false; void pollOnce(); }
@@ -257,66 +298,71 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const pending = patches.current.get(id);
     if (pending) { clearTimeout(pending.timer); patches.current.delete(id); } // its changes ride along with the close
     items.current.delete(id);
-    closedLocal.current.add(id);
     setClosedCount((n) => n + 1);
-    setClosedRows(null);
     setEnlargedId((cur) => (cur === id ? null : cur));
     applyItems(false);
     bump();
-    inflight.current++;
-    const done = patchItem(projectId, sessionId, id, { ...pending?.patch, closed: true }).then(() => true, () => false).finally(() => { inflight.current--; });
+    mutations.current.active++;
+    mutations.current.generation++;
+    const done = writeItem(id, { ...pending?.patch, closed: true }).then(() => true, () => false);
     const toastKey = ++toastId.current;
     const dismiss = () => setToasts((list) => list.filter((t) => t.id !== toastKey));
-    setToasts((list) => [...list, { id: toastKey, text: `Closed ${item.title}`, undo: () => { dismiss(); void undo(); } }]);
+    setToasts((list) => [...list, { id: toastKey, text: `Closed ${item.title}`, undo: () => {
+      dismiss();
+      void reopen(item, done);
+    } }]);
     setTimeout(() => mounted.current && dismiss(), UNDO_MS);
-    const bring = (back: BoardItem) => {
-      items.current.set(id, back);
-      closedLocal.current.delete(id);
-      localAdded.current.set(id, Date.now());
+    void done.then((ok) => {
+      mutations.current.active--;
+      if (!mounted.current) return;
+      reloadClosed();
+      if (ok) return;
+      dismiss();
+      items.current.set(id, item);
       setClosedCount((n) => Math.max(0, n - 1));
-      setClosedRows(null);
       applyItems(false);
       bump();
-    };
-    void done.then((ok) => {
-      if (ok || !mounted.current) return;
-      dismiss();
-      bring(item);
       if (pending) queuePatch(id, pending.patch);
       toast(`${item.title} could not be closed.`);
     });
-    const card = item;
-    async function undo() {
-      if (!(await done) || !mounted.current) return;
-      inflight.current++;
-      try {
-        const back = await patchItem(projectId, sessionId, id, { closed: false });
-        if (mounted.current) bring({ ...card, hidden: false, ...(back && typeof back.id === "string" ? { ...back, closed: false } : {}) });
-      } catch { if (mounted.current) toast(`${card.title} could not be reopened.`); }
-      finally { inflight.current--; }
+  }
+
+  function reloadClosed() {
+    closedRequest.current++;
+    refreshClosed();
+  }
+
+  function toggleClosed() {
+    closedRequest.current++;
+    if (!closedOpen) {
+      setClosedRows(null);
+      setClosedFailed(false);
     }
+    setClosedView((view) => ({ ...view, open: view.count > 0 && !view.open }));
   }
 
-  function openClosed() {
-    if (closedOpen) return setClosedOpen(false);
-    setClosedOpen(true); setClosedRows(null); setClosedFailed(false);
-    loadClosed(projectId, sessionId).then((rows) => mounted.current && setClosedRows(rows), () => mounted.current && setClosedFailed(true));
-  }
-
-  async function reopen(row: ClosedRow) {
-    inflight.current++;
+  async function reopen(row: Pick<ClosedRow, "id" | "title">, close?: Promise<boolean>) {
+    const { id, title } = row;
+    if (items.current.has(id) || reopening.current.has(id)) return;
+    reopening.current.add(id);
+    mutations.current.active++;
+    mutations.current.generation++;
+    bump();
     try {
-      const back = await patchItem(projectId, sessionId, row.id, { closed: false });
+      if (close && (!(await close) || !mounted.current)) return;
+      const back = await writeItem(id, { closed: false });
       if (!mounted.current) return;
-      items.current.set(row.id, { ...back, closed: false, hidden: false });
-      closedLocal.current.delete(row.id);
-      localAdded.current.set(row.id, Date.now());
-      setClosedRows((rows) => rows && rows.filter((r) => r.id !== row.id));
+      items.current.set(id, { ...back, closed: false, hidden: false });
+      setClosedRows((rows) => rows && rows.filter((r) => r.id !== id));
       setClosedCount((n) => Math.max(0, n - 1));
+      reloadClosed();
       applyItems(false);
-      bump();
-    } catch { if (mounted.current) toast(`${row.title} could not be reopened.`); }
-    finally { inflight.current--; }
+    } catch { if (mounted.current) toast(`${title} could not be reopened.`); }
+    finally {
+      mutations.current.active--;
+      reopening.current.delete(id);
+      if (mounted.current) bump();
+    }
   }
 
   function setHidden(id: string, hidden: boolean) {
@@ -599,7 +645,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
             Show {i.title}</button></li>)}
         </ul>}
         {closedCount > 0 && <button type="button" className="bd-control" aria-expanded={closedOpen}
-          onClick={openClosed}><Archive size={14} /> Closed ({closedCount})</button>}
+          onClick={toggleClosed}><Archive size={14} /> Closed ({closedCount})</button>}
         {closedOpen && <div className="bd-hidden-list bd-closed-list" role="region" aria-label="Closed items">
           {closedFailed ? <p className="muted">The closed cards could not be loaded.</p>
             : closedRows === null ? <p className="muted">Loading…</p>
@@ -609,7 +655,8 @@ function Scene({ projectId, sessionId, data, reload, live }: {
               <span className="bd-title" title={r.title}>{r.title}</span>
               {(r.origin === "auto" || r.origin === "agent") && r.source.turn != null && <span className="bd-turn">Turn {r.source.turn}</span>}
               <span className="bd-agent-by">{r.origin === "agent" ? "Posted by agent" : r.origin === "human" ? "You" : ""}</span>
-              <button type="button" className="bd-control" aria-label={`Reopen ${r.title}`} onClick={() => void reopen(r)}>Reopen</button>
+              <button type="button" className="bd-control" aria-label={`Reopen ${r.title}`}
+                disabled={reopening.current.has(r.id)} onClick={() => void reopen(r)}>Reopen</button>
             </li>)}</ul>}
         </div>}
         {note !== null && <form className="bd-note-form" onSubmit={(e) => { e.preventDefault(); void addNote(); }}>

@@ -59,6 +59,8 @@ let open: any[] = [];      // what the server lists on the board
 let closed: any[] = [];    // what it holds as closed
 let patchStatus = 200;
 let patchGate: Promise<void> | null = null;
+let closedGate: Promise<void> | null = null;
+let sceneConflict = false;
 let getGate: Promise<void> | null = null; // holds the answer to the next board read
 const res = (status: number, data: unknown = {}) => ({ ok: status < 300, status, json: async () => data, text: async () => "", blob: async () => new Blob() });
 
@@ -72,26 +74,40 @@ beforeAll(() => {
       return res(200, answer);
     }
     if (url === B + "/closed" && method === "GET") {
-      return res(200, { items: closed.map(({ content, x, y, width, height, ...row }) => ({ ...row, closed_at: null })) });
+      const items = closed.map(({ content, ...row }) => ({ ...row, closed_at: null }));
+      if (closedGate) { const gate = closedGate; closedGate = null; await gate; }
+      return res(200, { items });
     }
-    if (url === B + "/scene" && method === "PUT") return res(200, { revision: 2 });
+    if (url === B + "/scene" && method === "PUT") {
+      if (sceneConflict) { sceneConflict = false; return res(409); }
+      return res(200, { revision: 2 });
+    }
     if (url.startsWith(B + "/items/") && method === "PATCH") {
-      if (patchGate) await patchGate;
+      if (patchGate) { const gate = patchGate; patchGate = null; await gate; }
       if (patchStatus >= 300) return res(patchStatus, { detail: "no" });
       const id = decodeURIComponent(url.slice((B + "/items/").length));
       const patch = JSON.parse(init.body);
       const all = [...open, ...closed];
       const row = all.find((i) => i.id === id);
       if (!row) return res(404);
-      if (patch.closed === true) { open = open.filter((i) => i.id !== id); closed = [row, ...closed]; }
-      if (patch.closed === false) { closed = closed.filter((i) => i.id !== id); open = [...open, { ...row, hidden: false }]; }
-      return res(200, { ...row, ...patch, hidden: patch.closed === false ? false : row.hidden });
+      const updated = { ...row, ...patch, hidden: patch.closed === false ? false : (patch.hidden ?? row.hidden) };
+      if (patch.closed === true) {
+        open = open.filter((i) => i.id !== id);
+        closed = [updated, ...closed.filter((i) => i.id !== id)];
+      } else if (patch.closed === false) {
+        closed = closed.filter((i) => i.id !== id);
+        open = [...open.filter((i) => i.id !== id), updated];
+      } else {
+        open = open.map((i) => i.id === id ? updated : i);
+        closed = closed.map((i) => i.id === id ? updated : i);
+      }
+      return res(200, updated);
     }
     throw new Error("Unexpected request " + method + " " + url);
   });
 });
 afterAll(() => vi.unstubAllGlobals());
-beforeEach(() => { calls = []; open = []; closed = []; patchStatus = 200; patchGate = null; getGate = null; });
+beforeEach(() => { calls = []; open = []; closed = []; patchStatus = 200; patchGate = null; getGate = null; closedGate = null; sceneConflict = false; });
 afterEach(() => cleanup());
 
 const patches = () => calls.filter((c) => c.method === "PATCH");
@@ -106,6 +122,26 @@ async function mount() {
 const poll = async () => { await act(async () => { document.dispatchEvent(new Event("visibilitychange")); }); };
 const cardsShown = () => h.els.filter((e: any) => !e.isDeleted && e.link).map((e: any) => e.link.replace("foundry://item/", ""));
 const closeBtn = (title: string) => screen.getByRole("button", { name: `Close ${title}` });
+const reopenBtn = (id: string) => screen.getByRole("button", { name: `Reopen ${id} title` });
+const closedList = () => screen.queryByRole("region", { name: "Closed items" });
+const undoBtn = () => screen.getByRole("button", { name: "Undo" });
+const deferred = () => {
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  return { pending, release };
+};
+const click = async (button: HTMLElement) => { await act(async () => { fireEvent.click(button); }); };
+const move = (id: string, x: number) => {
+  act(() => {
+    h.els = h.els.map((el: any) => el.id === `item-${id}` ? { ...el, x } : el);
+    h.props.onChange(h.els, h.app);
+  });
+};
+const advance = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+const draw = () => {
+  const drawing = { id: "d1", type: "rectangle", version: 1, isDeleted: false, link: null, x: 0, y: 0, width: 5, height: 5 };
+  act(() => { h.props.onChange([...h.els, drawing], h.app); });
+};
 
 test("Close sends the guarded PATCH, removes the card at once, and Undo brings it back", async () => {
   open = [item("a"), item("b", { origin: "agent", source: { turn: 2 } })];
@@ -174,8 +210,14 @@ test("Closed (N) counts closed cards from the board response and the list reopen
   expect(rows[0].textContent).toContain("Posted by agent");
   expect(rows[1].textContent).toContain("You");
 
-  fireEvent.click(within(list).getByRole("button", { name: "Reopen z title" }));
+  const pending = deferred();
+  patchGate = pending.pending;
+  const reopenZ = reopenBtn("z");
+  fireEvent.click(reopenZ);
+  fireEvent.click(reopenZ);
+  await act(async () => { pending.release(); });
   await waitFor(() => expect(cardsShown().sort()).toEqual(["a", "z"]));
+  expect(patches()).toHaveLength(1);
   expect(JSON.parse(patches()[0].body)).toEqual({ closed: false });
   expect(patches()[0].url).toBe(B + "/items/z");
   expect(screen.getByRole("button", { name: "Closed (1)" })).toBeTruthy();
@@ -183,6 +225,7 @@ test("Closed (N) counts closed cards from the board response and the list reopen
   fireEvent.click(within(list).getByRole("button", { name: "Reopen y title" }));
   await waitFor(() => expect(cardsShown().sort()).toEqual(["a", "y", "z"]));
   expect(screen.queryByRole("button", { name: /^Closed \(/ })).toBeNull();
+  expect(closedList()).toBeNull();
 });
 
 test("closing from the enlarged view closes the card and the viewer", async () => {
@@ -200,15 +243,17 @@ test("closing from the enlarged view closes the card and the viewer", async () =
 test("a poll does not bring a closed card back, even while the server still lists it", async () => {
   open = [item("a"), item("b")];
   await mount();
-  let release!: () => void;
-  patchGate = new Promise<void>((r) => { release = r; });
+  const saving = deferred();
+  const stale = deferred();
+  getGate = stale.pending;
+  await poll(); // a read snapshots both open cards and a zero count
+  patchGate = saving.pending;
   fireEvent.click(closeBtn("a title"));
   await waitFor(() => expect(patches()).toHaveLength(1));
-  await poll(); // the close has not reached the server yet: its list still holds a
   expect(cardsShown()).toEqual(["b"]);
-  release();
-  await waitFor(() => expect(closed.map((i) => i.id)).toEqual(["a"]));
-  await poll();
+  await act(async () => { saving.release(); });
+  expect(closed.map((i) => i.id)).toEqual(["a"]);
+  await act(async () => { stale.release(); });
   expect(cardsShown()).toEqual(["b"]);
   expect(screen.getByRole("button", { name: "Closed (1)" })).toBeTruthy();
 });
@@ -241,12 +286,10 @@ test("a card restored while a poll was in flight survives that poll\u2019s older
   // A poll starts now (the server lists no cards) and is held; Undo completes meanwhile.
   let release!: () => void;
   getGate = new Promise<void>((r) => { release = r; });
-  const polling = poll();
-  fireEvent.click(screen.getByRole("button", { name: "Undo" }));
-  await waitFor(() => expect(cardsShown()).toEqual(["a"]));
-  release();
-  await polling;
-  await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+  await poll();
+  await click(undoBtn());
+  expect(cardsShown()).toEqual(["a"]);
+  await act(async () => { release(); });
   expect(cardsShown()).toEqual(["a"]);
 });
 
@@ -270,12 +313,118 @@ test("the scene save never includes cards, closed or open, and sends nothing for
   await mount();
   fireEvent.click(closeBtn("a title"));
   await waitFor(() => expect(cardsShown()).toEqual(["b"]));
-  const drawing = { id: "d1", type: "rectangle", version: 1, isDeleted: false, link: null, x: 0, y: 0, width: 5, height: 5 };
-  act(() => { h.props.onChange([...h.els, drawing], h.app); });
+  draw();
   await waitFor(() => expect(calls.some((c) => c.method === "PUT")).toBe(true));
   const saved = JSON.parse(calls.find((c) => c.method === "PUT")!.body);
   expect(saved.scene.map((e: any) => e.id)).toEqual(["d1"]);
   expect(JSON.stringify(saved)).not.toContain("foundry://item/");
   // The closed card's element is deleted in the scene and did not turn into a hide patch.
   expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ closed: true }]);
+});
+
+test("an open Closed list refreshes after Close and Undo and ignores superseded replies", async () => {
+  open = [item("a")];
+  closed = [item("z")];
+  await mount();
+  await click(screen.getByRole("button", { name: "Closed (1)" }));
+  expect(reopenBtn("z")).toBeTruthy();
+
+  const afterClose = deferred();
+  closedGate = afterClose.pending;
+  await click(closeBtn("a title"));
+  const requestedAfterClose = calls.filter((c) => c.url === B + "/closed").length;
+  await click(undoBtn());
+  const requestedAfterUndo = calls.filter((c) => c.url === B + "/closed").length;
+  await act(async () => { afterClose.release(); });
+
+  expect(requestedAfterClose).toBe(2);
+  expect(requestedAfterUndo).toBe(3);
+  expect(reopenBtn("z")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Reopen a title" })).toBeNull();
+
+  await click(closeBtn("a title"));
+  expect(reopenBtn("a")).toBeTruthy();
+  await click(reopenBtn("z"));
+  await click(undoBtn());
+  expect(closedList()).toBeNull();
+});
+
+test("Undo and Reopen for the same card send one write and decrement the count once", async () => {
+  open = [item("a")];
+  closed = [item("z")];
+  await mount();
+  await click(closeBtn("a title"));
+  await click(screen.getByRole("button", { name: "Closed (2)" }));
+
+  const pending = deferred();
+  patchGate = pending.pending;
+  const reopenA = reopenBtn("a");
+  fireEvent.click(reopenA);
+  await click(undoBtn());
+  await act(async () => { pending.release(); });
+
+  expect(cardsShown()).toEqual(["a"]);
+  expect(patches()).toHaveLength(2);
+  expect(screen.getByRole("button", { name: "Closed (1)" })).toBeTruthy();
+  expect(reopenBtn("z")).toBeTruthy();
+});
+
+test("a scene conflict reload cannot restore a card a newer poll removed", async () => {
+  open = [item("a"), item("b")];
+  await mount();
+  vi.useFakeTimers();
+  try {
+    const stale = deferred();
+    sceneConflict = true;
+    getGate = stale.pending;
+    draw();
+    await advance(800);
+    expect(getGate).toBeNull();
+    closed = [open[0]];
+    open = [open[1]];
+    await poll();
+    expect(cardsShown()).toEqual(["b"]);
+    await act(async () => { stale.release(); });
+    expect(cardsShown()).toEqual(["b"]);
+    expect(screen.getByRole("button", { name: "Closed (1)" })).toBeTruthy();
+    expect(calls.filter((c) => c.method === "PUT")).toHaveLength(2);
+  } finally { vi.useRealTimers(); }
+});
+
+test("a drag queued before Close rides with it and Undo restores the new position", async () => {
+  open = [item("a")];
+  await mount();
+  vi.useFakeTimers();
+  try {
+    move("a", 150);
+    await click(closeBtn("a title"));
+    await advance(400);
+    expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ x: 150, closed: true }]);
+    await click(undoBtn());
+    expect(h.els.find((el) => el.id === "item-a" && !el.isDeleted)?.x).toBe(150);
+  } finally { vi.useRealTimers(); }
+});
+
+test("Close waits for a sent edit and preserves geometry from the later queued drag", async () => {
+  open = [item("a")];
+  await mount();
+  vi.useFakeTimers();
+  try {
+    const sentEdit = deferred();
+    patchGate = sentEdit.pending;
+    move("a", 150);
+    await advance(400);
+    expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ x: 150 }]);
+
+    move("a", 250);
+    await click(closeBtn("a title"));
+    const beforeEditSettles = patches().length;
+    expect(cardsShown()).toEqual([]);
+    await act(async () => { sentEdit.release(); });
+    await advance(400);
+    expect(beforeEditSettles).toBe(1);
+    expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ x: 150 }, { x: 250, closed: true }]);
+    await click(undoBtn());
+    expect(h.els.find((el) => el.id === "item-a" && !el.isDeleted)?.x).toBe(250);
+  } finally { vi.useRealTimers(); }
 });
