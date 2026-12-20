@@ -163,7 +163,7 @@ test("layer menu: front, forward, backward and back reorder the cards and save e
   open = [item("a", { z: 0 }), item("b", { z: 1 }), item("c", { z: 2 }), item("n", { z: 3, kind: "note" })];
   await mount();
   const choose = async (card: string, name: string) => {
-    fireEvent.click(screen.getByRole("button", { name: `Layer order of ${card} title` }));
+    fireEvent.click(document.querySelector(`[data-item-id="${card}"] .bd-grip`) as HTMLElement);
     fireEvent.click(await screen.findByRole("menuitem", { name }));
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   };
@@ -263,6 +263,18 @@ test("the properties panel is hidden for a selection of only cards and shown for
   expect(root.classList.contains("bd-cards-only")).toBe(false);
   await chosen([]);
   expect(root.classList.contains("bd-cards-only")).toBe(false);
+});
+
+test("the title keeps room (ellipsis, full text in a tooltip) and the layer menu opens from the drag handle", async () => {
+  open = [item("a", { title: "A rather long note title that cannot fit" })];
+  await mount();
+  const title = document.querySelector(".bd-titlebar .bd-title") as HTMLElement;
+  expect(title.textContent).toBe("A rather long note title that cannot fit");
+  expect(title.getAttribute("title")).toBe("A rather long note title that cannot fit");
+  expect(screen.queryByRole("button", { name: /^Layer order of/ })).toBeNull(); // no extra header button
+  fireEvent.click(screen.getByRole("img", { name: /^Drag .* to the chat$/ }));
+  const menu = await screen.findByRole("menu");
+  expect(within(menu).getAllByRole("menuitem")).toHaveLength(4);
 });
 
 const noteBody = () => document.querySelector(".bd-note") as HTMLElement;
