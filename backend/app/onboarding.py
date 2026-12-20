@@ -224,7 +224,7 @@ class HashBudget:
     def __init__(self):
         self.left, self.deadline = HASH_TOTAL, time.monotonic() + HASH_SECONDS
 
-    def spend(self, size):
+    def spend(self, size: int) -> None:
         self.left -= size
         if self.left < 0 or time.monotonic() > self.deadline:
             raise Refusal("too_large", "The folder is too large to check for a first commit.")
@@ -239,11 +239,19 @@ def first_commit_file(root: Path, rel: str, bind: bool, budget: HashBudget | Non
             checked(path)
             if stat.S_ISREG(info.st_mode):
                 if budget is not None:
-                    budget.spend(info.st_size)
-                with path.open("rb") as source:
-                    raw = source.read(BIG_FILE + 1)
+                    budget.spend(0)
+                limit = BIG_FILE + 1 if budget is None else min(BIG_FILE + 1, budget.left)
+                with path.open("rb", buffering=0) as source:
+                    raw = source.read(limit)
+                    if budget is not None:
+                        budget.spend(len(raw))
+                        # At the byte ceiling, check for more data without reading a sentinel byte.
+                        if len(raw) == limit <= BIG_FILE and os.fstat(source.fileno()).st_size > len(raw):
+                            raise Refusal("too_large", "The folder is too large to check for a first commit.")
                 if len(raw) <= BIG_FILE:
                     blobs = blob_ids(raw)
+                    if budget is not None:
+                        budget.spend(0)
         return FirstCommitFile(rel, info.st_size, info.st_mtime_ns, blobs)
     except (OSError, ValueError):
         return FirstCommitFile(rel, None, None, ())
@@ -309,8 +317,10 @@ def common_dir(root):
     """Resolved `git rev-parse --git-common-dir` of a folder, read-only; None if it is no repository
     (or Git could not answer: see `is_foundry`, which tells the two apart)."""
     out = readiness.probe(root, ["rev-parse", "--git-common-dir"])
+    if not out or not out.strip():
+        return None
     try:
-        return None if out is None else os.path.normcase(str((Path(root) / out.strip()).resolve(strict=True)))
+        return os.path.normcase(str((Path(root) / out.strip()).resolve(strict=True)))
     except OSError:
         return None
 
@@ -323,23 +333,22 @@ def root_commits(root):
 
 def is_foundry(root):
     """A worktree of this checkout, or an independent clone of it (they share their first commits).
-    Fails closed: a probe that times out or errors on a real repository, and a shallow repository
-    (its boundary commits look like roots, so no shared root can be proven), count as Foundry."""
+    Fails closed when either repository's identity is unavailable, or history is shallow and
+    its boundary commits cannot establish whether both repositories share a root."""
     ours = common_dir(projects.ROOT)
-    if ours is None:
-        return False
-    if common_dir(root) == ours:
+    if ours is None or common_dir(root) == ours:
         return True
     code, _ = readiness.run(root, ["rev-parse", "--git-common-dir"])
     if code == -1:
         return True  # timeout or unreadable: identity unknown
     if code != 0:
         return False  # not a repository at all; git_invalid reports it
-    shallow = readiness.probe(root, ["rev-parse", "--is-shallow-repository"])
-    if shallow is None or shallow.strip() != "false":
-        return True
+    for checkout in (projects.ROOT, root):
+        shallow = readiness.probe(checkout, ["rev-parse", "--is-shallow-repository"])
+        if shallow is None or shallow.strip() != "false":
+            return True
     ours_roots, theirs = root_commits(projects.ROOT), root_commits(root)
-    if ours_roots is None or theirs is None:
+    if not ours_roots or theirs is None:
         return True
     return bool(ours_roots & theirs)
 
