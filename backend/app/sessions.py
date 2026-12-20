@@ -594,6 +594,63 @@ class SessionManager:
             return "ended"
         return outcome
 
+    def change_settings(self, sid: str, changes: dict) -> dict:
+        """Operator change of model, effort or mode on an idle human session (workbench PATCH). `changes`
+        holds only the keys the operator sent. Everything start() checks is checked again, nothing is
+        changed unless all of it passes, and the new values apply from the next turn."""
+        live = self.live.get(sid)
+        if live is None:
+            raise SessionError("state", "session is not active")
+        if live.driver != "human":
+            raise SessionError("state", "only workbench sessions can be changed")
+        row, ctx, spec = self.row(sid), live.ctx, live.spec
+        if row.state != "active":
+            raise SessionError("state", "session is not active")
+        if not changes or set(changes) - {"model", "effort", "mode"}:
+            raise SessionError("settings", "send model, effort or mode")
+        provider = row.provider
+        new = {key: changes.get(key, getattr(row, key)) for key in ("model", "effort", "mode")}
+        if any((b.agent, b.model) in ((provider, row.model), (provider, new["model"]))
+               for b in spec.execution.agent_bindings.values()):
+            raise SessionError("provider", "this session is bound to a role's model; its settings cannot change")
+        if new["mode"] == FULL or row.mode == FULL:
+            raise SessionError("mode", "full access sessions cannot change their mode")
+        if new["mode"] not in MODES or MODES.index(new["mode"]) > MODES.index(spec.execution.mode_ceiling):
+            raise SessionError("mode", f"mode {new['mode']!r} is above the operator ceiling "
+                                       f"{spec.execution.mode_ceiling!r}")
+        if new["effort"] is not None and (new["effort"] not in EFFORTS
+                                          or new["effort"] not in getattr(live.adapter, "efforts", ())):
+            raise SessionError("effort", f"{provider} does not support the effort {new['effort']!r}")
+        _, allowed = self._adapter_for(spec, provider, new["model"], new["mode"], None)
+        if new["model"] is not None and new["model"] != row.model and new["model"] not in (
+                allowed or tuple(m for m, _ in getattr(live.adapter, "models", ()))):
+            raise SessionError("provider", "model is not allowed for this project")
+        changed = {key for key in new if new[key] != getattr(row, key)}
+        if not changed:
+            return new
+        apply = getattr(live.adapter, "apply_settings", None)
+        if apply is None and live.adapter.real:
+            raise SessionError("settings", f"{provider} cannot change settings in a running session")
+        before = (ctx.model, ctx.effort, ctx.mode)
+        ctx.model, ctx.effort, ctx.mode = new["model"], new["effort"], new["mode"]
+        try:
+            for ev in apply(ctx, changed) if apply else ():
+                if ev.kind in ("session.started", "session.resumed"):
+                    self._update(sid, provider_session=ev.data.get("provider_session"))
+                elif ev.kind == "session.warning":
+                    self._record(sid, ev)
+        except Exception as exc:  # noqa: BLE001 - the provider process could not be replaced: fail closed
+            ctx.model, ctx.effort, ctx.mode = before
+            live.failed_turn = True
+            try:
+                live.adapter.abort()
+            except Exception:  # noqa: BLE001
+                pass
+            raise SessionError("adapter", "the provider could not apply the new settings; end this session") from exc
+        self._update(sid, **new)
+        self._record(sid, event("settings.changed", **new))
+        return new
+
     def snapshot(self, sid, live, reason: str) -> int | None:
         """Checkpoint a local workbench worktree (T-WB-1): pin its tree and record turn.checkpoint.
         Returns the checkpoint number, or None (with a visible warning) when Git could not do it;

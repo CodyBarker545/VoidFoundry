@@ -197,6 +197,9 @@ export function timeline(events: Entry[]): Turn[] {
       gather("other", key, kind, data);
     } else if (kind === "session.cli") {
       gather("collapsed", key, kind, data);
+    } else if (kind === "settings.changed") {
+      const name = (value: unknown) => typeof value === "string" && value ? value[0].toUpperCase() + value.slice(1) : "";
+      turn.items.push({ kind: "notice", key, text: ["Switched to " + (name(data.model) || "the default model"), typeof data.effort === "string" && data.effort ? data.effort + " effort" : "", name(data.mode) ? name(data.mode) + " mode" : ""].filter(Boolean).join(" · ") });
     } else if (kind === "session.warning") {
       turn.items.push({ kind: "notice", key, text: text(data.text) || "Session warning", tone: "warning" });
     } else {

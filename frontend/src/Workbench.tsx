@@ -19,7 +19,7 @@ type AgentSession = {
   running: boolean; interruptible: boolean; telemetry: Telemetry; error?: string | null; images?: boolean;
 };
 type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
-type Model = { id: string | null; modes: string[] };
+type Model = { id: string | null; label?: string; modes: string[] };
 type Provider = { id: string; name: string; efforts: string[]; models: Model[] };
 type Directory = { sessions: AgentSession[]; providers: Provider[]; enabled: boolean };
 type Decision = "allow" | "allow_session" | "deny";
@@ -467,15 +467,12 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
             setProvider(e.target.value); setModel(""); setEffort(""); setMode("plan");
           }}>{directory.providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
           <label>Model<select value={model?.id ?? ""} onChange={e => setModel(e.target.value)}>
-            {provider.models.map(m => <option key={m.id ?? ""} value={m.id ?? ""}>{m.id ?? "Provider default"}</option>)}
+            {provider.models.map(m => <option key={m.id ?? ""} value={m.id ?? ""}>{m.label ?? m.id ?? "Provider default"}</option>)}
           </select></label>
           <label>Effort<select disabled={!provider.efforts.length} value={provider.efforts.includes(effort) ? effort : ""}
             onChange={e => setEffort(e.target.value)}>
             <option value="">{provider.efforts.length ? "Provider default" : "Unavailable"}</option>
             {provider.efforts.map(level => <option key={level}>{level}</option>)}
-          </select></label>
-          <label>Mode<select value={selectedMode} onChange={e => setMode(e.target.value)}>
-            {model?.modes.map(value => <option key={value} value={value}>{MODE_NAMES[value]}</option>)}
           </select></label>
           <button className="primary" disabled={pending.has("create") || !selectedMode}>Start session</button>
         </form>}

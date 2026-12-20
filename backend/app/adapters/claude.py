@@ -107,6 +107,8 @@ def board_name_taken(worktree: str | None = None) -> bool:
 class ClaudeAdapter(Wire):
     name = "claude"
     efforts = EFFORTS
+    # Aliases the CLI resolves itself; no model call is needed to list them.
+    models = (("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"))
     version = "2.1.347"
 
     def __init__(self, *, resume=None, fork=False):
@@ -120,6 +122,7 @@ class ClaudeAdapter(Wire):
         self.cli_version = None
         self.board = True  # the platform board tool is ours (False once its name is found taken)
         self.notices = []
+        self.used = False  # True once a user message was written: only then can the CLI resume the session
 
     def control(self, subtype, **fields):
         self.sequence += 1
@@ -187,6 +190,15 @@ class ClaudeAdapter(Wire):
         except Exception:
             self.abort()
             raise
+
+    def apply_settings(self, ctx, changed):
+        """Operator changed model, effort or mode between turns: the CLI takes these as launch flags, so
+        the idle process is replaced by one that resumes the same conversation (a fresh start with the
+        same session id when no message was sent yet). Not a model call."""
+        self.close(ctx)
+        self.failed, self.process, self.fork, self.early = False, None, False, []
+        self.resume = self.session if self.used else None
+        yield from self.start(ctx)
 
     def set_mode(self, ctx, mode):
         require(mode in MODES and list(MODES).index(mode) <= list(MODES).index(self.ceiling))
@@ -375,6 +387,7 @@ class ClaudeAdapter(Wire):
                                                           data=base64.b64encode(data).decode("ascii"))))
             yield event("attachment.added", attachment_id=key, media_type=mime, sha256=sha256(data).hexdigest())
         self.images.clear()
+        self.used = True
         self.write(dict(type="user", uuid=turn, session_id=self.session, parent_tool_use_id=None,
                         message=dict(role="user", content=blocks)))
         calls, interrupted, requests = {}, None, 0
