@@ -31,7 +31,7 @@ from . import attachments, board_mcp
 from . import database as db
 from .chat import guard
 from .gitsafe import GitError
-from .local import blob_info, changed_paths, object_exists, path_diff, read_blob
+from .local import _safe_relative, blob_ids, blob_info, changed_paths, object_exists, path_diff, read_blob
 from .scope import protected
 from .worker import REV
 
@@ -87,7 +87,8 @@ def checkpoints(s: Session, session_id: str) -> list[dict]:
               and REV.fullmatch(data["tree"])):
             found.append(dict(number=data["checkpoint"], sequence=event.sequence,
                               turn=data.get("turn") if isinstance(data.get("turn"), int)
-                              else None, tree=data["tree"], prompt=prompt))
+                              else None, tree=data["tree"], prompt=prompt,
+                              at=event.created_at.isoformat() if event.created_at else None))
     return sorted(found, key=lambda c: c["number"])
 
 
@@ -503,6 +504,98 @@ def prepare_upload(name: str, raw: bytes) -> tuple[str, bytes]:
     return (media, clean_image(media, raw)) if media in IMAGE_FORMATS else (media, raw)
 
 
+HISTORY_CHECKPOINTS, HISTORY_SESSIONS, HISTORY_CHANGES = 200, 20, 20
+
+
+def path_changes(root: Path, start: str | None, cps: list[dict], path: str):
+    """(changes oldest first, truncated) for `path` across one session's checkpoints, comparing blob ids
+    from the start tree on; None when a tree object is missing or the path is unsafe. Each change is
+    (status, checkpoint or None for the session start, revision, previous revision)."""
+    cut = len(cps) > HISTORY_CHECKPOINTS
+    cps = cps[-HISTORY_CHECKPOINTS:]
+    trees = ([start] if start else []) + [c["tree"] for c in cps]
+    ids = blob_ids(root, trees, path)
+    if ids is None:
+        return None
+    previous_id, previous_tree, changes = None, None, []
+    if start:
+        previous_id, previous_tree = ids.pop(0), start
+        if previous_id:
+            changes.append(("start", None, start, None))
+    for c, oid in zip(cps, ids):
+        if oid != previous_id:
+            status = "added" if previous_id is None else "deleted" if oid is None else "changed"
+            changes.append((status, c, c["tree"], previous_tree if previous_id else None))
+            previous_id, previous_tree = oid, c["tree"]
+    return changes, cut
+
+
+def item_path(row) -> str | None:
+    content = row.content if isinstance(row.content, dict) else {}
+    holder = content.get("after") if isinstance(content.get("after"), dict) else content
+    path = holder.get("path")
+    return path if isinstance(path, str) else None
+
+
+def item_history(engine, root: Path, session_id: str, project_id: str, row) -> dict:
+    source = row.source if isinstance(row.source, dict) else {}
+    content = row.content if isinstance(row.content, dict) else {}
+    after = content.get("after") if isinstance(content.get("after"), dict) else content
+    turn, prompt = source.get("turn"), source.get("prompt")
+    out = dict(item_id=row.id, path=None, versions=[], other_sessions=[], truncated=False,
+               origin=dict(by="agent" if row.origin == "agent" else "auto" if row.auto_key else "human",
+                           turn=turn if isinstance(turn, int) else None,
+                           prompt=prompt if isinstance(prompt, str) else None,
+                           at=row.created_at.isoformat() if row.created_at else None))
+    path = item_path(row)
+    if path is None or len(path) > 1000 or "\x00" in path or "\r" in path or "\n" in path or protected(path) \
+            or not _safe_relative(path):
+        return out  # a protected or unsafe path reveals nothing, not even that it exists
+    out["path"] = path
+    with Session(engine) as s:
+        mine = s.get(db.AgentSession, session_id)
+        start = mine.start_tree if mine and mine.start_tree and REV.fullmatch(mine.start_tree) else None
+        cps = checkpoints(s, session_id)
+        others = []
+        have = select(db.SessionEvent.session_id).where(db.SessionEvent.kind == "turn.checkpoint").distinct()
+        rows = list(s.scalars(select(db.AgentSession).where(
+            db.AgentSession.project_id == project_id, db.AgentSession.id != session_id,
+            db.AgentSession.id.in_(have)).order_by(db.AgentSession.created_at.desc(), db.AgentSession.id)
+            .limit(HISTORY_SESSIONS + 1)))
+        if len(rows) > HISTORY_SESSIONS:
+            out["truncated"] = True
+        for other in rows[:HISTORY_SESSIONS]:
+            others.append((other, other.start_tree if other.start_tree and REV.fullmatch(other.start_tree) else None,
+                           checkpoints(s, other.id)))
+    wanted = after.get("revision") if isinstance(after.get("revision"), str) else None
+    found = path_changes(root, start, cps, path)
+    if found is not None:
+        changes, cut = found
+        out["truncated"] = out["truncated"] or cut
+        out["versions"] = [dict(revision=rev, previous=prev, status=status, turn=c["turn"] if c else None,
+                                prompt=c["prompt"] if c else None, at=c["at"] if c else None,
+                                current=rev == wanted) for status, c, rev, prev in reversed(changes)]
+    for other, other_start, other_cps in others:
+        try:
+            found = path_changes(root, other_start, other_cps, path)
+        except Exception:  # noqa: BLE001  one session's trouble never fails the route
+            found = None
+        if not found:
+            continue
+        changes, cut = found
+        turns = [c for c in reversed(changes) if c[1] is not None]
+        if not turns:
+            continue
+        if cut or len(turns) > HISTORY_CHANGES:
+            out["truncated"] = True
+        out["other_sessions"].append(dict(
+            session_id=other.id, provider=other.provider, model=other.model,
+            started_at=other.created_at.isoformat() if other.created_at else None,
+            changes=[dict(turn=c["turn"], prompt=c["prompt"], status=status)
+                     for status, c, _, _ in turns[:HISTORY_CHANGES]]))
+    return out
+
+
 def router(engine):
     api = APIRouter(prefix="/api/projects/{project_id}/sessions/{session_id}/board",
                     dependencies=[Depends(guard), Depends(finite_json)])
@@ -596,6 +689,18 @@ def router(engine):
                 setattr(row, name, value)
             s.commit()
             return item_view(row)
+
+    @api.get("/items/{item_id}/history")
+    def item_history_route(request: Request, project_id: str, session_id: str, item_id: str):
+        """T-DIR-6: where an item came from, its versions across this session's turns and the other
+        sessions of the project that changed the same path. Ids and prompts only, never file content."""
+        with Session(engine) as s:
+            check(request, s, project_id, session_id)
+            row = s.get(db.BoardItem, item_id)
+            if row is None or row.session_id != session_id:
+                raise HTTPException(404)
+            s.expunge(row)
+        return item_history(engine, Path(request.app.state.active[project_id].root), session_id, project_id, row)
 
     files = APIRouter(prefix="/api/projects/{project_id}/sessions/{session_id}/files", dependencies=[Depends(guard)])
 
