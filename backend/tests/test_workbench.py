@@ -1,5 +1,6 @@
 """Human workbench routes with disposable Git worktrees and deterministic mock turns."""
 import json
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -630,6 +631,37 @@ def test_rewind_over_a_protected_path_changes_nothing_and_is_audited(workbench, 
     assert (wt / "pyproject.toml").read_bytes() == b"[project]\nname='edited again'\n" and original
 
 
+@pytest.mark.parametrize("wrong_identity", ["branch", pytest.param(
+    "junction", marks=pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only"))])
+def test_rewind_refuses_wrong_identity_before_saving_a_checkpoint(workbench, lo, wrong_identity):
+    client, url, row, wt = two_turns(workbench, lo)
+    refs = f"refs/vf/checkpoints/{row['id']}/"
+    before = git(["for-each-ref", refs], cwd=lo.repo)
+    index = wt / git(["rev-parse", "--git-path", "index"], cwd=wt).strip()
+    original = index.read_bytes()
+    if wrong_identity == "branch":
+        git(["checkout", "-q", "-b", "other"], cwd=wt)
+        original = index.read_bytes()
+        r = client.post(url + "/rewind", json={"checkpoint": 1})
+    else:
+        import _winapi
+
+        moved = wt.with_name(wt.name + "-moved")
+        wt.rename(moved)
+        _winapi.CreateJunction(str(moved), str(wt))
+        try:
+            r = client.post(url + "/rewind", json={"checkpoint": 1})
+        finally:
+            wt.rmdir()
+            moved.rename(wt)
+    assert (r.status_code, r.json()["detail"]["code"]) == (409, "rewind_failed")
+    assert audit_rows(client, "workbench.rewind_failed")[-1]["data"]["files_changed"] == "no"
+    assert any(e["kind"] == "session.warning" and e["data"]["code"] == "rewind_failed"
+               for e in client.get(url + "/events").json()["events"])
+    assert index.read_bytes() == original
+    assert git(["for-each-ref", refs], cwd=lo.repo) == before
+
+
 def outstanding_provider(mode, release_after=None):
     """A provider whose write is still in flight when the tool-call limit stops the turn. It stops
     only when the manager lets its adapter see the cancellation (`mode == "stops"`), when it is
@@ -662,6 +694,8 @@ def outstanding_provider(mode, release_after=None):
                 while not self.stop.is_set():  # keeps talking and never finishes
                     yield event("message.delta", text=".")
                     time.sleep(0.02)
+            if mode == "exhausted":
+                return
             ctx.cancel.wait(5)
             if mode == "stops":
                 self.stop.set()
@@ -724,8 +758,9 @@ def test_a_provider_that_will_not_stop_is_aborted_before_any_checkpoint(limited,
     manager.end(sid, "discard")
 
 
-def test_without_a_way_to_stop_it_checkpoints_and_rewind_stay_blocked(limited, lo):
-    manager, sid, provider, seen = limited("stuck")
+@pytest.mark.parametrize("mode", ["stuck", "exhausted"])
+def test_without_a_way_to_stop_it_checkpoints_and_rewind_stay_blocked(limited, lo, mode):
+    manager, sid, provider, seen = limited(mode)
     provider.abort = None  # an adapter that cannot be stopped from outside
     assert manager.send(sid, "go") == "failed"
     assert seen == [] and provider.alive, "no snapshot while the provider may still be writing"

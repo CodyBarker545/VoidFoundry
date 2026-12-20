@@ -317,7 +317,10 @@ class LocalWorker:
 
     # ------------------------------------------------------------ checkpoints (T-WB-1)
     def checkpoint(self, ref, label) -> str:
-        return snapshot(Path(ref.path), ref.session_id, label)
+        path = Path(ref.path)
+        with self.lock:
+            verify_worktree(path, ref.project_id, ref.session_id, ref.branch, self._root(ref))
+            return snapshot(path, ref.session_id, label)
 
     def changed_files(self, ref, old_tree, new_tree) -> int:
         return changed_count(Path(ref.path), old_tree, new_tree)
@@ -604,7 +607,7 @@ def _info(path: Path):
 
 
 def verify_worktree(path: Path, project_id: str, session_id: str, branch: str | None, project_root: Path | None) -> None:
-    """The folder a rewind is about to change is this session's own worktree: at the registered
+    """The folder a checkpoint or rewind will use is this session's own worktree: at the registered
     place, itself and its parent real folders (not links), a linked worktree of the project's
     repository, on the session's branch. Raises RestoreRefused; runs no Git before the file checks."""
     try:

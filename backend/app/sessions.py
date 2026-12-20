@@ -661,7 +661,8 @@ class SessionManager:
     def _turn(self, sid, live, text, tool_calls, pol, scope):
         outcome = "failed"
         live.last_message = None
-        limited, drained, settle_by = False, True, 0.0
+        limited, settled, settle_by = False, False, 0.0
+        was_running = live.provider_running
         events = live.adapter.turn(live.ctx, text)
         try:
             for ev in events:
@@ -678,9 +679,9 @@ class SessionManager:
                     if ev.kind == "usage":
                         self._update(sid, usage=accumulate(self.row(sid).usage, ev.data))
                     if terminal:
+                        settled = True
                         break
                     if time.monotonic() > settle_by:
-                        drained = False
                         break
                     continue
                 if ev.kind == "file.changed":
@@ -695,6 +696,7 @@ class SessionManager:
                     tool_calls += 1
                     self._update(sid, tool_calls=tool_calls)
                     if tool_calls > pol.max_tool_calls:
+                        live.provider_running = True
                         live.ctx.cancel.set()
                         self._record(sid, event("turn.failed", error="tool_call_limit"))
                         outcome = "failed"
@@ -709,18 +711,17 @@ class SessionManager:
             close = getattr(events, "close", None)
             if callable(close):
                 close()
-        if limited and not drained:
+        if limited and not settled:
             # The provider did not stop when asked. Kill it if the adapter can; otherwise it may
             # still be writing, so checkpoints and rewind stay off for this session.
             stop = getattr(live.adapter, "abort", None)
             try:
                 if callable(stop):
-                    stop()
-                    drained = True
+                    settled = stop() is not False
             except Exception:  # noqa: BLE001 - the flag below keeps the worktree untouched
                 log.warning("could not stop the provider of session %s", sid)
-        if limited and not drained:
-            live.provider_running = True  # sticky: only ending the session clears it
+        if limited and settled:
+            live.provider_running = was_running  # a prior unconfirmed turn still blocks snapshots
         return outcome
 
     def interrupt(self, sid: str) -> bool:

@@ -5,6 +5,7 @@ protected locations are checked as strings and are never created.
 """
 import hashlib
 import json
+import os
 import subprocess
 
 import pytest
@@ -504,7 +505,7 @@ def test_git_failure_is_a_coded_refusal_after_undo(app, monkeypatch, failure):
     real = onboarding.git
 
     def flaky(args, **kwargs):
-        if "commit" in args:
+        if "commit-tree" in args:
             if failure == "timeout":
                 raise subprocess.TimeoutExpired("git", 1)
             raise onboarding.GitError("git commit failed")
@@ -586,7 +587,8 @@ def test_probes_on_an_existing_repository_run_no_filter_and_change_nothing(app):
     assert digest(repo / ".git") == before
 
 
-def test_register_needs_the_token_of_its_own_preview(app):
+@pytest.mark.parametrize("change_file", ["add", "rewrite"])
+def test_register_needs_the_token_of_its_own_preview(app, change_file):
     base, catalog, build, _ = app
     folder = plain(base / "plain", {"README.md": "x"})
     text = catalog.read_bytes()
@@ -599,7 +601,13 @@ def test_register_needs_the_token_of_its_own_preview(app):
         for change in (dict(execution=False), dict(providers=["codex"]), dict(name="Other"), dict(template="python-library")):
             r = c.post("/api/projects/register", json={**link(folder, init_git=True, preview_token=token), **change})
             assert (r.status_code, error(r)) == (409, "preview_changed"), change
-        (folder / "extra.txt").write_text("added after the preview")
+        if change_file == "add":
+            (folder / "extra.txt").write_text("added after the preview")
+        else:
+            readme = folder / "README.md"
+            info = readme.stat()
+            readme.write_bytes(b"y")
+            os.utime(readme, ns=(info.st_atime_ns, info.st_mtime_ns))
         r = c.post("/api/projects/register", json=link(folder, init_git=True, preview_token=token))
         assert (r.status_code, error(r)) == (409, "preview_changed")
         for bad in ("nothex", "A" * 64, "a" * 63):
@@ -647,22 +655,60 @@ def test_staged_blob_size_decides_not_the_working_tree(app, monkeypatch):
     assert catalog.read_bytes() == text
 
 
-def test_a_file_added_between_preview_and_staging_is_refused(app, monkeypatch):
+@pytest.mark.parametrize("change_file", ["add", "rewrite", "new"])
+def test_a_change_between_preview_and_staging_is_refused(app, monkeypatch, change_file):
     base, catalog, build, _ = app
-    folder = plain(base / "plain", {"README.md": "x"})
+    if change_file == "new":
+        base.mkdir(exist_ok=True)
+        data = fresh(base)
+        folder = base / data["folder"]
+    else:
+        folder = plain(base / "plain", {"README.md": "x"})
+        data = link(folder, init_git=True)
+    previous = catalog.read_bytes()
     real = onboarding.git
 
-    def add_file_first(args, **kwargs):
+    def change_before_add(args, **kwargs):
         if "add" in args:
-            (folder / "late.txt").write_text("late")
+            if change_file == "rewrite":
+                (folder / "README.md").write_bytes(b"y")
+            else:
+                (folder / "late.txt").write_bytes(b"late")
         return real(args, **kwargs)
 
     with build() as c:
-        token = c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()["token"]
-        monkeypatch.setattr(onboarding, "git", add_file_first)
-        r = c.post("/api/projects/register", json=link(folder, init_git=True, preview_token=token))
+        token = c.post("/api/projects/register/preview", json=data).json()["token"]
+        monkeypatch.setattr(onboarding, "git", change_before_add)
+        r = c.post("/api/projects/register", json={**data, "preview_token": token})
         assert (r.status_code, error(r)) == (409, "preview_changed")
     assert not (folder / ".git").exists() and not (folder / ".gitignore").exists()
+    assert catalog.read_bytes() == previous
+
+
+def test_first_commit_accepts_git_crlf_normalization(app):
+    base, _, build, _ = app
+    folder = plain(base / "plain", {".gitattributes": "*.md text\n"})
+    (folder / "README.md").write_bytes(b"# Test\r\n")
+    with build() as c:
+        ok(c, **link(folder, init_git=True))
+    assert git(["show", "HEAD:README.md"], cwd=folder) == "# Test\n"
+
+
+def test_first_commit_uses_the_validated_tree_when_the_index_changes(app, monkeypatch):
+    base, _, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    real = onboarding.git
+
+    def change_after_validation(args, **kwargs):
+        if "commit" in args or "commit-tree" in args:
+            (folder / "README.md").write_bytes(b"y")
+            real(["add", "-A"], cwd=folder)
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(onboarding, "git", change_after_validation)
+    with build() as c:
+        ok(c, **link(folder, init_git=True))
+    assert git(["show", "HEAD:README.md"], cwd=folder) == "x"
 
 
 def test_a_git_directory_that_appears_before_setup_is_left_untouched(app, monkeypatch):

@@ -1074,7 +1074,8 @@ def test_restore_refuses_protected_and_denied_paths_and_changes_nothing(lo):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
-def test_restore_refuses_a_junction_at_the_worktree_root_before_any_git_command(lo, monkeypatch):
+@pytest.mark.parametrize("operation", ["restore", "checkpoint"])
+def test_restore_refuses_a_junction_at_the_worktree_root_before_any_git_command(lo, monkeypatch, operation):
     import _winapi
     ref, wt = worktree(lo)
     tree = lo.local.checkpoint(ref, 1)
@@ -1086,14 +1087,16 @@ def test_restore_refuses_a_junction_at_the_worktree_root_before_any_git_command(
     def forbidden(*args, **kwargs):
         raise AssertionError("a Git command ran before the worktree was verified")
 
-    with monkeypatch.context() as scoped:
-        for name in ("git", "git_bytes", "_index_git"):
-            scoped.setattr(lm, name, forbidden)
-        with pytest.raises(lm.RestoreRefused):
-            lo.local.restore(ref, tree)
-    assert (real_dir / "notes.txt").read_bytes() == b"later\n"
-    wt.rmdir()  # drop the junction, not its target
-    real_dir.rename(wt)
+    try:
+        with monkeypatch.context() as scoped:
+            for name in ("git", "git_bytes", "_index_git"):
+                scoped.setattr(lm, name, forbidden)
+            with pytest.raises(lm.RestoreRefused):
+                getattr(lo.local, operation)(ref, tree if operation == "restore" else 2)
+        assert (real_dir / "notes.txt").read_bytes() == b"later\n"
+    finally:
+        wt.rmdir()  # drop the junction, not its target
+        real_dir.rename(wt)
 
 
 def test_restore_refuses_a_worktree_that_is_not_the_sessions_own(lo):
@@ -1110,6 +1113,8 @@ def test_restore_refuses_a_worktree_that_is_not_the_sessions_own(lo):
     git(["checkout", "-q", "-b", "other"], cwd=wt)
     with pytest.raises(lm.RestoreRefused, match="session branch"):
         lo.local.restore(ref, tree)
+    with pytest.raises(lm.RestoreRefused, match="session branch"):
+        lo.local.checkpoint(ref, 2)
 
 
 def test_restore_refuses_a_leaf_symlink_without_touching_its_target(lo):

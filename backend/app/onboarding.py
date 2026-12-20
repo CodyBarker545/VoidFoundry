@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from collections import Counter
 from pathlib import Path, PureWindowsPath
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import Field, StrictBool, model_validator
 from sqlalchemy import select
@@ -197,11 +197,49 @@ def shown(names):
     return [CREDENTIAL_NAME if find_secret(n) else n for n in names]
 
 
-def listing(root, apply_default):
+class FirstCommitFile(NamedTuple):
+    path: str
+    size: int | None
+    mtime_ns: int | None
+    blobs: tuple[str, ...]
+
+
+def blob_ids(raw: bytes) -> tuple[str, ...]:
+    """Git SHA-1 blob IDs for exact bytes and its possible CRLF-to-LF conversion."""
+    def oid(content):
+        obj = hashlib.sha1(f"blob {len(content)}\0".encode("ascii"))
+        obj.update(content)
+        return obj.hexdigest()
+
+    exact = oid(raw)
+    return (exact, oid(raw.replace(b"\r\n", b"\n"))) if b"\r\n" in raw else (exact,)
+
+
+def first_commit_file(root: Path, rel: str, bind: bool) -> FirstCommitFile:
+    path = root / rel
+    try:
+        info = path.lstat()
+        blobs = ()
+        if bind and not refusable(rel) and info.st_size <= BIG_FILE:
+            checked(path)
+            if stat.S_ISREG(info.st_mode):
+                with path.open("rb") as source:
+                    raw = source.read(BIG_FILE + 1)
+                if len(raw) <= BIG_FILE:
+                    blobs = blob_ids(raw)
+        return FirstCommitFile(rel, info.st_size, info.st_mtime_ns, blobs)
+    except (OSError, ValueError):
+        return FirstCommitFile(rel, None, None, ())
+
+
+def generated_blob_ids(text: str) -> tuple[str, ...]:
+    return blob_ids(text.replace("\n", os.linesep).encode("utf-8", errors="replace"))
+
+
+def listing(root, apply_default, bind):
     """The files `git add -A` would stage in a folder without Git, by Git's own ignore rules and
     without touching the folder: an empty scratch repository supplies the rules (plus the default
-    .gitignore Foundry would write when the folder has none). Returns (entries, truncated) where
-    each entry is [relative path, size or None, mtime_ns or None]."""
+    .gitignore Foundry would write when the folder has none). Returns (entries, truncated)."""
     with tempfile.TemporaryDirectory(prefix="vf-ls-") as scratch:
         scratch = Path(scratch)
         if readiness.run(scratch, ["init", "-q", "--template=", "scratch"])[0] != 0:
@@ -215,14 +253,7 @@ def listing(root, apply_default):
     if code != 0:
         raise Refusal("git_failed", "Git could not list the folder's files.")
     names = sorted({f.rstrip("/") for f in out.split("\0") if f})
-    entries = []
-    for rel in names[:FILE_CAP]:
-        try:
-            info = (Path(root) / rel).lstat()
-            entries.append([rel, info.st_size, info.st_mtime_ns])
-        except OSError:
-            entries.append([rel, None, None])
-    return entries, len(names) > FILE_CAP
+    return [first_commit_file(root, rel, bind) for rel in names[:FILE_CAP]], len(names) > FILE_CAP
 
 
 def flagged(entries):
@@ -284,7 +315,7 @@ def examine(session, state, data):
     """Everything link/new checks, shared by preview and register. Writes nothing."""
     facts = dict(path=None, exists=False, is_dir=False, git=None, files=0, refused_files=[], marker=None,
                  overlaps=[], protected=False, problems=[], root=None, create=False, template=None, has_git=False,
-                 entries=[], head=None)
+                 entries=[], generated={}, head=None)
     problems = facts["problems"]
     new = data.mode == "new"
     base = data.parent if new else data.path
@@ -330,7 +361,9 @@ def examine(session, state, data):
         if os.path.lexists(root):
             problems.append("exists")
             return facts
-        facts.update(create=True, files=1, marker="README.md")
+        facts.update(create=True, files=1, marker="README.md",
+                     generated={"README.md": generated_blob_ids(f"# {data.name}\n"),
+                                ".gitignore": generated_blob_ids(GITIGNORE)})
         return facts
     facts.update(exists=True, is_dir=True)
     facts["has_git"] = os.path.lexists(root / ".git")
@@ -343,14 +376,17 @@ def examine(session, state, data):
         facts["git"] = git_info
     else:
         # What the first commit would contain, by the folder's own ignore rules.
-        entries, truncated = listing(root, apply_default=not os.path.lexists(root / ".gitignore"))
-        facts["entries"], files = entries, [e[0] for e in entries]
+        write_ignore = not os.path.lexists(root / ".gitignore")
+        entries, truncated = listing(root, apply_default=write_ignore, bind=data.init_git)
+        facts["entries"], files = entries, [entry.path for entry in entries]
+        if data.init_git and write_ignore:
+            facts["generated"][".gitignore"] = generated_blob_ids(GITIGNORE)
         if not data.init_git:
             problems.append("no_git")
         else:
             if truncated:
                 problems.append("too_many_files")
-            bad = flagged((e[0], e[1]) for e in entries)
+            bad = flagged((entry.path, entry.size) for entry in entries)
             facts["refused_files"] = shown(bad[:LISTED])
             if bad:
                 problems.append("refused_files")
@@ -369,7 +405,7 @@ def fingerprint(data, facts):
     body = dict(mode=data.mode, name=data.name, root=os.path.normcase(str(facts["root"] or facts["path"])),
                 init_git=data.init_git, execution=data.execution, providers=list(data.providers),
                 template=[chosen[0].name, chosen[1]] if chosen else None, git=facts["git"], head=facts["head"],
-                has_git=facts["has_git"], files=facts["files"], entries=facts["entries"],
+                has_git=facts["has_git"], files=facts["files"], entries=facts["entries"], generated=facts["generated"],
                 problems=sorted(facts["problems"]), marker=facts["marker"], create=facts["create"])
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -377,7 +413,7 @@ def fingerprint(data, facts):
 def preview(session, state, data):
     facts = examine(session, state, data)
     facts["token"] = fingerprint(data, facts)
-    for key in ("root", "create", "has_git", "template", "entries", "head"):
+    for key in ("root", "create", "has_git", "template", "entries", "generated", "head"):
         facts.pop(key)
     return facts
 
@@ -389,23 +425,16 @@ def remove_tree(path):
     shutil.rmtree(path, onerror=writable)
 
 
-def staged_tree(root):
-    """The index after `git add -A`: {path: blob size}, from the blobs that will be committed."""
-    raw = git_bytes(["ls-files", "-s", "-z"], cwd=root, limit=64 << 20).decode("utf-8", errors="replace")
-    rows = []
-    for item in raw.split("\0"):
+def staged_files(root: Path, tree: str) -> dict[str, tuple[str, str, int]]:
+    """Read modes, IDs and sizes from the same immutable tree the commit will use."""
+    raw = git_bytes(["ls-tree", "-r", "-l", "-z", tree], cwd=root, limit=64 << 20, timeout=120)
+    files = {}
+    for item in raw.decode("utf-8", errors="replace").split("\0"):
         if item:
             meta, _, rel = item.partition("\t")
-            mode, sha = meta.split(" ")[:2]
-            rows.append((rel, mode, sha))
-    shas = sorted({sha for _, mode, sha in rows if mode != "160000"})
-    sizes = {}
-    if shas:
-        out = git(["cat-file", "--batch-check"], cwd=root, input="\n".join(shas).encode() + b"\n", timeout=120)
-        for line in out.splitlines():
-            sha, _, size = line.split(" ")[:3]
-            sizes[sha] = int(size) if size.isdigit() else 0
-    return {rel: sizes.get(sha, 0) for rel, _, sha in rows}
+            mode, _, sha, size = meta.split()
+            files[rel] = (mode, sha, int(size) if size.isdigit() else 0)
+    return files
 
 
 def create_file(path, text, made):
@@ -416,10 +445,8 @@ def create_file(path, text, made):
         handle.write(text)
 
 
-def initialize(root, name, new, expected=None):
-    """Create the repository and its first commit. Returns an undo function; on a refusal or any
-    failure everything this request created, and nothing else, is removed first. `expected` is the
-    set of files the preview showed: the staged tree must be exactly that (plus our .gitignore)."""
+def initialize(root: Path, name: str, new: bool, expected: dict[str, tuple[str, ...]]):
+    """Commit the previewed paths and contents. Remove this request's creations on failure."""
     made = []
 
     def undo():
@@ -449,22 +476,25 @@ def initialize(root, name, new, expected=None):
         except FileExistsError:
             raise Refusal("git_appeared", "a Git repository appeared in the folder; nothing was changed") from None
         made.append(root / ".git")
-        git(["init", "-q", "--template=", "-b", "main"], cwd=root)
-        wrote_ignore = False
+        git(["init", "-q", "--template=", "--object-format=sha1", "-b", "main"], cwd=root)
         try:
             create_file(root / ".gitignore", GITIGNORE, made)
-            wrote_ignore = True
         except FileExistsError:
             pass
         git(["add", "-A"], cwd=root, timeout=120)
-        staged = staged_tree(root)
-        if expected is not None and set(staged) != set(expected) | ({".gitignore"} if wrote_ignore else set()):
+        tree = git(["write-tree"], cwd=root, timeout=120).strip()
+        staged = staged_files(root, tree)
+        if staged.keys() != expected.keys():
             raise Refusal("preview_changed", "the folder changed after the preview; preview it again")
-        bad = flagged(staged.items())
+        bad = flagged((path, size) for path, (_, _, size) in staged.items())
         if bad:
             raise Refusal("refused_files", "files that must not be committed", shown(bad[:LISTED]))
-        git(["-c", "user.name=Void Foundry", "-c", "user.email=foundry@localhost",
-             "commit", "-q", "-m", "Initial commit (Void Foundry)"], cwd=root, timeout=120)
+        if any(mode not in ("100644", "100755") or sha not in expected[path]
+               for path, (mode, sha, _) in staged.items()):
+            raise Refusal("preview_changed", "the folder changed after the preview; preview it again")
+        commit = git(["-c", "user.name=Void Foundry", "-c", "user.email=foundry@localhost",
+                      "commit-tree", tree, "-m", "Initial commit (Void Foundry)"], cwd=root, timeout=120).strip()
+        git(["update-ref", "--no-deref", "refs/heads/main", commit, "0" * 40], cwd=root)
     except Refusal:
         undo()
         raise
@@ -527,7 +557,9 @@ def add(session, state, data):
     recheck(root, new)
     undo = None
     if not facts["has_git"]:
-        undo = initialize(root, data.name, new, None if new else {e[0] for e in facts["entries"]})
+        expected = {entry.path: entry.blobs for entry in facts["entries"]}
+        expected.update(facts["generated"])
+        undo = initialize(root, data.name, new, expected)
     registered = []
     try:
         projects.verify_root(spec)
