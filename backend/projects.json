@@ -5,10 +5,37 @@
     "default": true,
     "marker": "PawnsOfDivinity.sln",
     "description": "Tactical game built with Godot .NET",
-    "technologies": ["Godot", "C#", "GDScript", "Blender"],
-    "sections": ["Docs", "Scripts", "Scenes", "Assets", "SourceAssets", "Tests", "Tools", "AGENTS.md", "project.godot", "PawnsOfDivinity.sln"],
-    "specialties": ["Godot", "Animation", "VFX"],
-    "profiles": ["gameplay_engineer", "animation_engineer", "vfx_engineer", "art_director", "character_artist", "environment_artist"],
+    "technologies": [
+      "Godot",
+      "C#",
+      "GDScript",
+      "Blender"
+    ],
+    "sections": [
+      "Docs",
+      "Scripts",
+      "Scenes",
+      "Assets",
+      "SourceAssets",
+      "Tests",
+      "Tools",
+      "AGENTS.md",
+      "project.godot",
+      "PawnsOfDivinity.sln"
+    ],
+    "specialties": [
+      "Godot",
+      "Animation",
+      "VFX"
+    ],
+    "profiles": [
+      "gameplay_engineer",
+      "animation_engineer",
+      "vfx_engineer",
+      "art_director",
+      "character_artist",
+      "environment_artist"
+    ],
     "execution_enabled": false
   },
   {
@@ -16,9 +43,119 @@
     "root": "D:\\SoftwareEng\\ChampionsInsight",
     "marker": "start_champions_insight.ps1",
     "description": "Battle preparation and team analysis",
-    "technologies": ["React", "Python", "Flask"],
-    "sections": ["README.md", "docs", "backend/api", "backend/rag", "frontend/src", "tests"],
-    "specialties": ["Computer vision", "Retrieval-augmented generation"],
-    "execution_enabled": false
+    "technologies": [
+      "React",
+      "Python",
+      "Flask"
+    ],
+    "sections": [
+      "README.md",
+      "docs",
+      "backend/api",
+      "backend/rag",
+      "frontend/src",
+      "tests"
+    ],
+    "specialties": [
+      "Computer vision",
+      "Retrieval-augmented generation"
+    ],
+    "profiles": [
+      "engineering_lead"
+    ],
+    "permissions": {
+      "conversation": true,
+      "planning": true,
+      "agent_execution": true,
+      "apply_changes": false,
+      "providers": [
+        "claude",
+        "codex"
+      ]
+    },
+    "execution": {
+      "roles": [
+        "engineering_lead"
+      ],
+      "path_classes": {
+        "project": {
+          "globs": [
+            "**"
+          ],
+          "protection": "writable"
+        }
+      },
+      "role_write": {
+        "engineering_lead": [
+          "project"
+        ]
+      },
+      "agent_bindings": {},
+      "max_files": 20,
+      "max_file_bytes": 131072,
+      "max_prompt_chars": 60000,
+      "timeout": 180,
+      "concurrency": 1,
+      "max_attempts": 3,
+      "mode_ceiling": "auto",
+      "max_turns": 20,
+      "max_tool_calls": 400,
+      "session_timeout": 1800,
+      "mode": "local",
+      "allow_full_access": false,
+      "task_mode": "ask",
+      "best_of_two": false
+    }
+  },
+  {
+    "name": "Platformer",
+    "root": "D:\\SoftwareEng\\Platformer",
+    "marker": "README.md",
+    "profiles": [
+      "engineering_lead"
+    ],
+    "permissions": {
+      "conversation": true,
+      "planning": true,
+      "agent_execution": true,
+      "apply_changes": false,
+      "providers": [
+        "claude",
+        "codex"
+      ]
+    },
+    "execution": {
+      "roles": [
+        "engineering_lead"
+      ],
+      "path_classes": {
+        "project": {
+          "globs": [
+            "**"
+          ],
+          "protection": "writable"
+        }
+      },
+      "role_write": {
+        "engineering_lead": [
+          "project"
+        ]
+      },
+      "agent_bindings": {},
+      "max_files": 20,
+      "max_file_bytes": 131072,
+      "max_prompt_chars": 60000,
+      "timeout": 180,
+      "concurrency": 1,
+      "max_attempts": 3,
+      "mode_ceiling": "auto",
+      "max_turns": 20,
+      "max_tool_calls": 400,
+      "session_timeout": 1800,
+      "mode": "local",
+      "allow_full_access": false,
+      "task_mode": "ask",
+      "best_of_two": false
+    }
   }
 ]
