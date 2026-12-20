@@ -4,6 +4,7 @@ Loaded once and run in order (docs/TESTING.md rule 4): one app, one database and
 repository at module scope. Checkpoints are made with the real `snapshot` helper on the repository's
 own folder (the same tree-building a worktree uses) and recorded as `turn.checkpoint` events. No
 model, no worker, no session manager."""
+import subprocess
 import threading
 
 import pytest
@@ -11,7 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from backend.app import boards
+from backend.app import boards, local
 from backend.app import database as db
 from backend.app.gitsafe import git
 from backend.app.local import IDENTITY, snapshot
@@ -298,11 +299,63 @@ def test_diff_route(rig, story, monkeypatch):
     # long diffs are cut, with a last line that says so
     monkeypatch.setattr(boards, "MAX_DIFF_BYTES", 1000)
     other = rig.session(rig.start)
-    tree = rig.turn(other, 1, "again", {"long.txt": "".join(f"line {i}\n" for i in range(2000))})
+    tree = rig.turn(other, 1, "again", {"long.txt": b"\xff" * 1800 + b"\n"})
     r = rig.get(other, "/diff", path="long.txt", to=tree)
-    assert r.status_code == 200 and r.text.rstrip("\n").endswith("[diff truncated]") and len(r.content) < 1100
+    assert r.status_code == 200 and r.text.rstrip("\n").endswith("[diff truncated]") and len(r.content) <= 1000
     monkeypatch.setattr(boards, "MAX_FILE_BYTES", 10)
     assert rig.get(sid, "/diff", path="art/sword.png", to=t2, **{"from": t1}).status_code == 413
+
+
+def test_high_output_diff_is_cut_while_collecting(rig, monkeypatch):
+    monkeypatch.setattr(boards, "MAX_DIFF_BYTES", 1000)
+    sid = rig.session(rig.start)
+    tree = rig.turn(sid, 1, "big", {"big.txt": "".join(f"line {i}\n" for i in range(6000))})
+    r = rig.get(sid, "/diff", path="big.txt", to=tree)
+    assert r.status_code == 200 and r.text.rstrip("\n").endswith("[diff truncated]") and len(r.content) <= 1000
+
+
+def test_diff_reads_only_validated_blobs(rig):
+    sid = rig.session(rig.start)
+    child = git(["hash-object", "-w", "--stdin"], input=b"synthetic-marker\n", cwd=rig.repo).strip()
+    directory = git(["mktree"], input=f"100644 blob {child}\t.env\n".encode(), cwd=rig.repo).strip()
+    for entry in (f"040000 tree {directory}", f"120000 blob {child}"):
+        tree = git(["mktree"], cwd=rig.repo, input=f"{entry}\told.txt\n".encode()).strip()
+        rig.event(sid, "turn.checkpoint", checkpoint=1, turn=1, tree=tree)
+        response = rig.get(sid, "/diff", path="old.txt", to=tree, **{"from": rig.start})
+        assert response.status_code == 200
+        assert "-old text" in response.text and "synthetic-marker" not in response.text
+
+
+def test_file_routes_do_not_follow_replacements(rig, story):
+    sid, t1, t2 = story
+    git(["replace", t1, t2], cwd=rig.repo)
+    try:
+        assert rig.get(sid, "", path="src/main.py", revision=t1).content == b"print(1)\n"
+        response = rig.get(sid, "/diff", path="src/main.py", to=t2, **{"from": t1})
+        assert "-print(1)" in response.text
+    finally:
+        git(["replace", "-d", t1], cwd=rig.repo)
+
+
+def test_file_routes_refuse_line_breaks(rig):
+    sid = rig.session(rig.start)
+    oid = git(["hash-object", "-w", "--stdin"], input=b"fixture", cwd=rig.repo).strip()
+    path = "line\nbreak.txt"
+    entry = f"100644 blob {oid}\t{path}\0".encode()
+    tree = git(["mktree", "-z"], input=entry, cwd=rig.repo).strip()
+    rig.event(sid, "turn.checkpoint", checkpoint=1, turn=1, tree=tree)
+    assert rig.get(sid, "", path=path, revision=tree).status_code == 404
+    assert rig.get(sid, "/diff", path=path, to=tree).status_code == 404
+
+
+def test_file_timeout_is_handled(rig, story, monkeypatch):
+    sid, t1, _ = story
+
+    def timed_out(*args):
+        raise subprocess.TimeoutExpired("git", 30)
+
+    monkeypatch.setattr(boards, "read_blob", timed_out)
+    assert rig.get(sid, "", path="src/main.py", revision=t1).status_code == 404
 
 
 def test_transient_failure_is_retried_not_skipped(rig, monkeypatch):
@@ -318,6 +371,14 @@ def test_transient_failure_is_retried_not_skipped(rig, monkeypatch):
             raise boards.GitError("git diff-tree failed (128)")
         return real(root, old, new)
 
+    real_git_bytes = local.git_bytes
+
+    def probe_fault(args, **opts):
+        if "cat-file" in args and len(calls) == 2:
+            raise boards.GitError("synthetic transient fault")
+        return real_git_bytes(args, **opts)
+
+    monkeypatch.setattr(local, "git_bytes", probe_fault)
     monkeypatch.setattr(boards, "changed_paths", flaky)
     first = rig.board(sid)["items"]
     assert [i["source"]["path"] for i in first] == ["t/a.py"]  # checkpoint 1 done, 2 not skipped
@@ -346,6 +407,16 @@ def post_turn(rig, sid, number, prompt, files, posts):
     tree = snapshot(rig.repo, sid, number)
     rig.event(sid, "turn.checkpoint", checkpoint=number, turn=number, tree=tree, files=len(files), reason="turn_end")
     return tree
+
+
+def test_derived_and_posted_items_share_total_cap(rig, monkeypatch):
+    sid = rig.session(rig.start)
+    monkeypatch.setattr(boards, "MAX_ITEMS", 1)
+    prefix = f"/api/projects/{rig.pid}/sessions/{sid}/board"
+    assert rig.client.post(prefix + "/uploads", files={"file": ("manual.txt", b"manual")}).status_code == 201
+    post_turn(rig, sid, 1, "edit", {"new.py": "new\n"},
+              [dict(tool="show_on_board", title="Post", text="fixture")])
+    assert [i["title"] for i in rig.board(sid)["items"]] == ["manual.txt"]
 
 
 def test_agent_posts_become_cards_in_their_turn(rig):

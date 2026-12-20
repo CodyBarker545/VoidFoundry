@@ -13,8 +13,14 @@ KINDS = ("note", "code", "document", "image", "model")
 FROM = ("now", "session_start")
 MAX_TITLE, MAX_TEXT, MAX_PATH = 200, 8000, 1000  # text: what events.bounded keeps, so nothing is cut silently
 PROTOCOL = "2024-11-05"
+MAX_LINE = 64 * 1024
 WHERE = ("The item appears on the human's board after the current turn. Paths are relative to the working "
          "folder and use '/'. Files must not be git-ignored, or they cannot be shown.")
+
+
+def safe_relative(value: str) -> bool:
+    return (bool(value) and not value.startswith("/") and not any(c in value for c in "\x00\r\n:\\")
+            and all(part.lower() not in ("", ".", "..", ".git") for part in value.split("/")))
 
 
 def check_path(value, field):
@@ -22,10 +28,8 @@ def check_path(value, field):
         raise ValueError(f"{field} must be a non-empty string")
     if len(value) > MAX_PATH:
         raise ValueError(f"{field} is longer than {MAX_PATH} characters")
-    if "\x00" in value or ":" in value or "\\" in value or value.startswith("/"):
-        raise ValueError(f"{field} must be a relative path with '/' separators (no drive letter, no backslash)")
-    if any(part in ("", "..") for part in value.split("/")):
-        raise ValueError(f"{field} must not contain '..' or empty parts")
+    if not safe_relative(value):
+        raise ValueError(f"{field} must be a canonical repository-relative path")
     return value
 
 
@@ -108,13 +112,17 @@ def reply(id_, result=None, error=None):
 
 def handle(message):
     """One request or notification in, the response out (None for a notification)."""
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
-        return reply(message.get("id") if isinstance(message, dict) else None,
-                     error={"code": -32600, "message": "Invalid request"})
-    method, id_, params = message["method"], message.get("id"), message.get("params")
+    if not isinstance(message, dict):
+        return reply(None, error={"code": -32600, "message": "Invalid request"})
+    id_ = message.get("id")
+    if (type(id_) not in (str, int, type(None)) or message.get("jsonrpc") != "2.0"
+            or not isinstance(message.get("method"), str)):
+        return reply(None, error={"code": -32600, "message": "Invalid request"})
+    method, params = message["method"], message.get("params", {})
     if "id" not in message:
         return None  # notifications (notifications/initialized and any other) get no answer
-    params = params if isinstance(params, dict) else {}
+    if not isinstance(params, dict):
+        return reply(id_, error={"code": -32602, "message": "Invalid params"})
     if method == "initialize":
         version = params.get("protocolVersion")
         return reply(id_, {"protocolVersion": version if isinstance(version, str) else PROTOCOL,
@@ -126,7 +134,7 @@ def handle(message):
     if method == "tools/call":
         name = params.get("name")
         if name not in TOOLS:
-            return reply(id_, error={"code": -32602, "message": f"Unknown tool: {str(name)[:80]}"})
+            return reply(id_, error={"code": -32602, "message": "Unknown tool"})
         try:
             fields = validate_call(name, params.get("arguments", {}))
         except ValueError as exc:
@@ -135,13 +143,21 @@ def handle(message):
     return reply(id_, error={"code": -32601, "message": "Method not found"})
 
 
+def reject_constant(value):
+    raise ValueError("invalid JSON constant")
+
+
 def main():
-    for line in sys.stdin:
-        if not line.strip():
-            continue
+    while line := sys.stdin.buffer.readline(MAX_LINE + 1):
         try:
-            response = handle(json.loads(line))
-        except json.JSONDecodeError:
+            if len(line) > MAX_LINE:
+                while line and not line.endswith(b"\n"):
+                    line = sys.stdin.buffer.readline(MAX_LINE + 1)
+                raise ValueError("request too large")
+            if not line.strip():
+                continue
+            response = handle(json.loads(line, parse_constant=reject_constant))
+        except (ValueError, RecursionError):
             response = reply(None, error={"code": -32700, "message": "Parse error"})
         if response is not None:
             sys.stdout.write(json.dumps(response, separators=(",", ":")) + "\n")

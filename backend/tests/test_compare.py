@@ -342,7 +342,8 @@ def test_same_request_cap_on_both_sides(rig, monkeypatch):
     assert "agentic turns, not API requests" in report["notes"][0]
 
 
-def test_capped_adapter_argv_matches_the_plan_template(monkeypatch, tmp_path):
+@pytest.mark.parametrize("collision", [False, True])
+def test_capped_adapter_argv_matches_the_plan_template(monkeypatch, tmp_path, collision):
     """The real adapter plus the cap builds exactly the argv the plan shows (session id aside)."""
     from types import SimpleNamespace
     from backend.app.adapters.wire import Wire
@@ -355,14 +356,18 @@ def test_capped_adapter_argv_matches_the_plan_template(monkeypatch, tmp_path):
     monkeypatch.setattr(Wire, "launch", capture)
     monkeypatch.setenv("HOME", str(tmp_path))  # the adapter looks for a taken board-tool name in the home config
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    adapter = cmp.CappedClaudeAdapter(4)
+    if collision:
+        (tmp_path / ".claude.json").write_text('{"mcpServers":{"void_foundry_board":{}}}', encoding="utf-8")
+    template = cmp.foundry_command("claude-test-model", 4)
+    adapter = cmp.CappedClaudeAdapter(4, approved_argv=template)
     sid = "12345678-1234-5678-1234-567812345678"
     ctx = SimpleNamespace(mode="auto", mode_ceiling="auto", local=True, model="claude-test-model", effort=None,
                           ref=SimpleNamespace(session_id=sid))
     with pytest.raises(RuntimeError):
         list(adapter.start(ctx))
-    argv = [sid if a == "<session-uuid>" else a for a in cmp.foundry_command("claude-test-model", 4)]
-    assert seen[0][1:] == argv[1:]
+    argv = [sid if a == "<session-uuid>" else a for a in template]
+    assert seen[0] == argv
+    assert ("--mcp-config" in seen[0]) is not collision
     assert adapter.launch_tail == ["--max-turns", "4"]
 
 
