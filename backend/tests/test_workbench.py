@@ -1,5 +1,6 @@
 """Human workbench routes with disposable Git worktrees and deterministic mock turns."""
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -11,6 +12,8 @@ from backend.app import local as lm
 from backend.app import main
 from backend.app.adapters.mock import MockAdapter
 from backend.app.gitsafe import git
+from backend.app.events import event
+from backend.app.sessions import SessionError
 from backend.tests.test_local import edit, lo  # noqa: F401 - fixture
 from backend.tests.test_orchestration import HEADERS
 
@@ -535,3 +538,201 @@ def test_missing_agent_cli_is_named_not_generic(workbench, monkeypatch):
     monkeypatch.setattr(scripted, "start", other)
     r = client.post(base, json={"provider": "mock", "mode": "ask"})
     assert r.status_code == 409 and r.json()["detail"]["code"] == "start"
+
+
+# ================================================================ T-FIX-1: rewind review fixes
+
+def audit_rows(client, action):
+    return [row for row in reversed(client.get("/api/audit", params=dict(limit=500)).json()) if row["action"] == action]
+
+
+def two_turns(workbench, lo):
+    client, base, adapter = workbench
+    client.app.state.active[lo.pid] = lo.make(mode_ceiling="auto")
+    adapter.script = [[edit("src/a.py", "one\n")], [edit("src/a.py", "two\n")]]
+    url, row = create(client, base, mode="auto")
+    for text in ("first", "second"):
+        assert client.post(url + "/messages", json={"text": text}).json()["outcome"] == "completed"
+    return client, url, row, lo.worktrees / lo.pid / row["id"]
+
+
+def test_rewind_body_takes_only_a_plain_positive_integer(workbench, lo):
+    client, url, row, wt = two_turns(workbench, lo)
+    for bad in (True, "1", 1.0, 0, -1, None, [1], {"x": 1}):
+        r = client.post(url + "/rewind", json={"checkpoint": bad})
+        assert r.status_code == 422, bad
+    assert (wt / "src/a.py").read_text() == "two\n"
+    assert audit_rows(client, "workbench.rewind") == []
+
+
+def test_rewind_success_and_failure_each_write_an_operator_audit_entry(workbench, lo, monkeypatch):
+    client, url, row, wt = two_turns(workbench, lo)
+    done = client.post(url + "/rewind", json={"checkpoint": 1})
+    assert done.status_code == 200 and "audit_record_failed" not in done.json()
+    [entry] = audit_rows(client, "workbench.rewind")
+    assert (entry["actor"], entry["project_id"], entry["subject_type"], entry["subject_id"]) == (
+        "local-operator", lo.pid, "session", row["id"])
+    assert entry["data"] == dict(checkpoint=1, restored=1, removed=0, before=3, outcome="done")
+    # A rewind that is refused, undone or fails part way is recorded too, saying whether files may have changed.
+    worker = client.app.state.sessions.live[row["id"]].ctx.worker
+    real = worker.restore
+    for failure, changed in ((lm.RestoreRefused("nope"), "no"), (lm.RestoreUndone("x"), "no"), (lm.RestoreFailed("x"), "possibly")):
+        worker.restore = lambda *a, failure=failure: (_ for _ in ()).throw(failure)
+        failed = client.post(url + "/rewind", json={"checkpoint": 1})
+        worker.restore = real
+        assert failed.status_code == 409 and failed.json()["detail"]["code"] == "rewind_failed"
+        assert audit_rows(client, "workbench.rewind_failed")[-1]["data"] == dict(
+            checkpoint=1, code="rewind_failed", outcome="failed", files_changed=changed), failure
+    assert len(audit_rows(client, "workbench.rewind_failed")) == 3 and len(audit_rows(client, "workbench.rewind")) == 1
+    # The failures are also in the session's own timeline.
+    warnings = [e["data"]["code"] for e in client.get(url + "/events").json()["events"] if e["kind"] == "session.warning"]
+    assert warnings.count("rewind_failed") == 3
+    # An unknown checkpoint never reached the files: no audit row for it.
+    assert client.post(url + "/rewind", json={"checkpoint": 99}).status_code == 404
+    assert len(audit_rows(client, "workbench.rewind_failed")) == 3
+    # An audit failure is flagged, not raised: the rewind has happened.
+    from backend.app import audit as audit_module
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("synthetic storage failure")
+
+    monkeypatch.setattr(audit_module, "record", broken)
+    flagged = client.post(url + "/rewind", json={"checkpoint": 2})
+    assert flagged.status_code == 200 and flagged.json()["audit_record_failed"] is True
+
+
+def test_rewind_over_a_protected_path_changes_nothing_and_is_audited(workbench, lo):
+    client, base, adapter = workbench
+    client.app.state.active[lo.pid] = lo.make(mode_ceiling="auto")
+    adapter.script = [[edit("src/a.py", "one\n")], [edit("src/a.py", "two\n")]]
+    url, row = create(client, base, mode="auto")
+    wt = lo.worktrees / lo.pid / row["id"]
+    assert client.post(url + "/messages", json={"text": "first"}).json()["outcome"] == "completed"
+    (wt / "AGENTS.md").write_bytes(b"# changed by hand after the first checkpoint\n")
+    assert client.post(url + "/messages", json={"text": "second"}).json()["outcome"] == "completed"
+    state = (git(["ls-files", "-s"], cwd=wt), git(["rev-parse", "HEAD"], cwd=wt))
+    refused = client.post(url + "/rewind", json={"checkpoint": 1})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "rewind_failed"
+    assert "nothing was changed" in refused.json()["detail"]["detail"] and "AGENTS.md" in refused.json()["detail"]["detail"]
+    assert (wt / "AGENTS.md").read_bytes() == b"# changed by hand after the first checkpoint\n"
+    assert (wt / "src/a.py").read_text() == "two\n"
+    assert (git(["ls-files", "-s"], cwd=wt), git(["rev-parse", "HEAD"], cwd=wt)) == state
+    assert audit_rows(client, "workbench.rewind_failed")[-1]["data"]["files_changed"] == "no"
+    # A path the operator's policy denies (the read-only *.toml class) refuses the same way.
+    (wt / "AGENTS.md").write_bytes((lo.repo / "AGENTS.md").read_bytes())
+    original = (wt / "pyproject.toml").read_bytes()
+    (wt / "pyproject.toml").write_bytes(b"[project]\nname='edited by hand'\n")
+    adapter.script = [[edit("src/a.py", "three\n")]]
+    assert client.post(url + "/messages", json={"text": "third"}).json()["outcome"] == "completed"
+    (wt / "pyproject.toml").write_bytes(b"[project]\nname='edited again'\n")
+    denied = client.post(url + "/rewind", json={"checkpoint": 1})
+    assert denied.status_code == 409 and "denied by the project policy" in denied.json()["detail"]["detail"]
+    assert (wt / "pyproject.toml").read_bytes() == b"[project]\nname='edited again'\n" and original
+
+
+def outstanding_provider(mode, release_after=None):
+    """A provider whose write is still in flight when the tool-call limit stops the turn. It stops
+    only when the manager lets its adapter see the cancellation (`mode == "stops"`), when it is
+    aborted (`"abortable"`), or never (`"stuck"`)."""
+    class Provider(MockAdapter):
+        def __init__(self):
+            super().__init__(())
+            self.alive, self.stop, self.finished_write = False, threading.Event(), False
+
+        def _process(self):
+            self.alive = True
+            self.stop.wait(30)
+            time.sleep(0.3)  # the write it had started finishes before the process is gone
+            self.finished_write = True
+            self.alive = False
+
+        def abort(self):
+            self.stop.set()
+            while self.alive:
+                time.sleep(0.01)
+
+        def turn(self, ctx, text):
+            threading.Thread(target=self._process, daemon=True).start()
+            while not self.alive:
+                time.sleep(0.005)
+            yield event("turn.started", turn_id="t")
+            for n in range(3):  # the third call is over the limit of 2
+                yield event("tool.started", call_id=str(n), tool="shell", summary="work")
+            if mode == "stuck":
+                while not self.stop.is_set():  # keeps talking and never finishes
+                    yield event("message.delta", text=".")
+                    time.sleep(0.02)
+            ctx.cancel.wait(5)
+            if mode == "stops":
+                self.stop.set()
+                while self.alive:
+                    time.sleep(0.01)
+                ctx.worker.agent_write(ctx.ref, "src/late.py", "late write\n")
+                yield event("file.changed", path="src/late.py", change="written")
+            yield event("turn.interrupted", turn_id="t")
+
+    return Provider()
+
+
+@pytest.fixture
+def limited(lo, monkeypatch):
+    from backend.app import sessions
+
+    monkeypatch.setattr(sessions, "SETTLE_SECONDS", 0.5, raising=False)
+    created = []
+
+    def start(mode):
+        provider = outstanding_provider(mode)
+        created.append(provider)
+        manager = lo.manager(adapters={"mock": lambda: provider})
+        spec = lo.make(mode_ceiling="auto", max_tool_calls=2)
+        sid = lo.human(manager, "auto", spec=spec)
+        seen = []
+        real = lo.local.checkpoint
+
+        def spy(ref, label):
+            seen.append(provider.alive)  # is the provider still running when the files are snapshotted?
+            return real(ref, label)
+
+        monkeypatch.setattr(lo.local, "checkpoint", spy)
+        return manager, sid, provider, seen
+
+    yield start
+    for provider in created:
+        provider.stop.set()
+
+
+def test_checkpoint_waits_until_the_provider_has_stopped_at_the_tool_call_limit(limited, lo):
+    manager, sid, provider, seen = limited("stops")
+    assert manager.send(sid, "go") == "failed"
+    assert seen == [False], "the snapshot ran while the provider was still running"
+    assert provider.finished_write and not provider.alive
+    from backend.tests.test_runtime import events_of
+    assert events_of(lo.engine, sid, "turn.failed")[-1]["error"] == "tool_call_limit"
+    [late] = [e for e in events_of(lo.engine, sid, "file.changed") if e["path"] == "src/late.py"]
+    assert late["change"] == "written"
+    [checkpoint] = events_of(lo.engine, sid, "turn.checkpoint")
+    assert git(["show", f"{checkpoint['tree']}:src/late.py"], cwd=lo.repo) == "late write\n"
+    assert manager.rewind(sid, 1)["before"] == 2  # rewind works once the provider has stopped
+    manager.end(sid, "discard")
+
+
+def test_a_provider_that_will_not_stop_is_aborted_before_any_checkpoint(limited, lo):
+    manager, sid, provider, seen = limited("stuck")
+    assert manager.send(sid, "go") == "failed"
+    assert provider.alive is False and seen == [False]  # aborted, then checkpointed
+    manager.end(sid, "discard")
+
+
+def test_without_a_way_to_stop_it_checkpoints_and_rewind_stay_blocked(limited, lo):
+    manager, sid, provider, seen = limited("stuck")
+    provider.abort = None  # an adapter that cannot be stopped from outside
+    assert manager.send(sid, "go") == "failed"
+    assert seen == [] and provider.alive, "no snapshot while the provider may still be writing"
+    from backend.tests.test_runtime import events_of
+    assert events_of(lo.engine, sid, "turn.checkpoint") == []
+    assert [e["code"] for e in events_of(lo.engine, sid, "session.warning")].count("checkpoint_failed") == 1
+    with pytest.raises(SessionError) as info:
+        manager.rewind(sid, 1)
+    assert info.value.code == "provider_running"
+    manager.end(sid, "discard")

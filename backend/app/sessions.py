@@ -66,6 +66,9 @@ UNCHECKED = "keep_failed"
 ESCALATION_DECISIONS = ("accept_and_hold", "discard", "resume_with_note")
 CONTRACT = "task-contract"
 MAX_DENIALS = 10
+# After the tool-call limit the adapter is asked to stop and its remaining events are drained for
+# at most this long; a provider that still has not finished is aborted (T-WB-1 review).
+SETTLE_SECONDS = 15.0
 LIVE_STATES = ("starting", "active")
 # What a change approval binds. Integration checks the approval's own target and its tip too.
 APPROVAL_BINDING = ("branch", "revision", "patch_sha256", "base_revision", "target", "target_revision",
@@ -86,9 +89,10 @@ def keep_reason(exc: Exception) -> str:
 
 
 class SessionError(Exception):
-    def __init__(self, code, detail=""):
+    def __init__(self, code, detail="", changed=None):
         super().__init__(f"{code}: {detail}" if detail else code)
-        self.code, self.detail = code, detail
+        # changed: for a failed rewind, whether files may have changed (None: not applicable).
+        self.code, self.detail, self.changed = code, detail, changed
 
 
 def contract_decision(contract: TaskContract, kind: str, details: dict) -> tuple[str, str]:
@@ -131,6 +135,9 @@ class _Live:
         self.checkpoints = 0  # workbench checkpoints taken so far (T-WB-1)
         self.last_tree: str | None = None
         self.last_message: str | None = None  # the final assistant message of the latest turn
+        # True when a tool-call-limit stop could not be confirmed: the provider may still be writing,
+        # so no checkpoint is taken and no rewind runs (T-WB-1 review).
+        self.provider_running = False
         self.write_attempts = 0  # edit or write tool calls, file changes and file_change requests
         self.lock = threading.Lock()
 
@@ -592,6 +599,10 @@ class SessionManager:
         Returns the checkpoint number, or None (with a visible warning) when Git could not do it;
         a failed snapshot never fails the turn."""
         number, row = live.checkpoints + 1, self.row(sid)
+        if live.provider_running:
+            self._record(sid, event("session.warning", code="checkpoint_failed",
+                                    text="The agent did not stop after the tool-call limit, so its files were not checkpointed."))
+            return None
         try:
             worker, ref = live.ctx.worker, live.ctx.ref
             tree = worker.checkpoint(ref, number)
@@ -611,26 +622,37 @@ class SessionManager:
         live = self.live.get(sid)
         if live is None or live.driver != "human" or not live.ctx.local:
             raise SessionError("state", "session is not active")
+        if live.provider_running:
+            raise SessionError("provider_running", "The agent did not stop after the tool-call limit, so the files "
+                               "cannot be rewound. End the session.", changed=False)
         with Session(self.engine) as s:
             found = [e.data for e in s.scalars(select(db.SessionEvent).filter_by(session_id=sid, kind="turn.checkpoint"))
                      if e.data.get("checkpoint") == checkpoint]
         if not found:
             raise SessionError("checkpoint", "There is no such checkpoint")
         target = found[0]
+
+        def failed(detail, changed):
+            self._record(sid, event("session.warning", code="rewind_failed", text=detail[:300]))
+            return SessionError("rewind_failed", detail, changed=changed)
+
         before = self.snapshot(sid, live, "before_rewind")  # so this rewind can itself be undone
         if before is None:
-            raise SessionError("rewind_failed", "The current files could not be saved first, so nothing was changed.")
+            raise failed("The current files could not be saved first, so nothing was changed.", False)
+        deny = self._scope(live)[2]
         try:
-            restored, removed = live.ctx.worker.restore(live.ctx.ref, target["tree"])
-        except localmode.RestoreRefused:
+            restored, removed = live.ctx.worker.restore(live.ctx.ref, target["tree"], deny)
+        except localmode.RestoreRefused as exc:
             # Refused before any file was touched. The before-rewind checkpoint is kept: it is
             # only a saved copy of unchanged files, and dropping it would need a second ref step.
-            raise SessionError("rewind_failed", "The rewind was refused and nothing was changed: "
-                               "a folder in the workspace is a link or points outside it.") from None
+            reason = str(exc)
+            reason = "a guard refused it" if find_secret(reason) else reason
+            raise failed(f"The rewind was refused and nothing was changed: {reason}.", False) from None
+        except localmode.RestoreUndone:
+            raise failed("The rewind failed and the files were put back, so nothing was changed.", False) from None
         except (OSError, GitError, ValueError, subprocess.SubprocessError):
-            raise SessionError("rewind_failed", (
-                "The files could not be fully restored and may be partly changed. The state from just before "
-                f"this rewind is saved as checkpoint {before}; rewind to it to put the files back.")) from None
+            raise failed("The files could not be fully restored and may be partly changed. The state from just before "
+                         f"this rewind is saved as checkpoint {before}; rewind to it to put the files back.", True) from None
         live.last_tree = target["tree"]  # after a failed restore it stays at the before-rewind tree
         self._record(sid, event("workspace.rewound", checkpoint=checkpoint, turn=target.get("turn"),
                                 tree=target["tree"], restored=restored, removed=removed, before=before))
@@ -639,28 +661,66 @@ class SessionManager:
     def _turn(self, sid, live, text, tool_calls, pol, scope):
         outcome = "failed"
         live.last_message = None
-        for ev in live.adapter.turn(live.ctx, text):
-            if ev.kind == "file.changed":
-                ok, rule = writable(str(ev.data.get("path", "")), *scope)
-                ev = event("file.changed", **ev.data, in_scope=ok, rule=rule)
-            self._record(sid, ev)
-            if ev.kind == "message.completed":
-                live.last_message = ev.data.get("text") if isinstance(ev.data.get("text"), str) else None
-            if (ev.kind == "tool.started" and ev.data.get("tool") in ("edit", "write")) or ev.kind == "file.changed":
-                live.write_attempts += 1
-            if ev.kind == "tool.started":
-                tool_calls += 1
-                self._update(sid, tool_calls=tool_calls)
-                if tool_calls > pol.max_tool_calls:
-                    live.ctx.cancel.set()
-                    self._record(sid, event("turn.failed", error="tool_call_limit"))
-                    outcome = "failed"
-                    break
-            if ev.kind in ("turn.completed", "turn.interrupted", "turn.failed"):
-                outcome = ev.kind.split(".")[1]
-            if ev.kind == "usage":
-                # Sum over turns (previously the latest turn replaced earlier ones).
-                self._update(sid, usage=accumulate(self.row(sid).usage, ev.data))
+        limited, drained, settle_by = False, True, 0.0
+        events = live.adapter.turn(live.ctx, text)
+        try:
+            for ev in events:
+                terminal = ev.kind in ("turn.completed", "turn.interrupted", "turn.failed")
+                if limited:
+                    # Past the tool-call limit the adapter is only given time to stop (it sees the
+                    # cancellation, interrupts the provider and finishes). What it still reports is
+                    # recorded, but nothing more counts and its own ending is not the turn's outcome.
+                    if not terminal:
+                        if ev.kind == "file.changed":
+                            ok, rule = writable(str(ev.data.get("path", "")), *scope)
+                            ev = event("file.changed", **ev.data, in_scope=ok, rule=rule)
+                        self._record(sid, ev)
+                    if ev.kind == "usage":
+                        self._update(sid, usage=accumulate(self.row(sid).usage, ev.data))
+                    if terminal:
+                        break
+                    if time.monotonic() > settle_by:
+                        drained = False
+                        break
+                    continue
+                if ev.kind == "file.changed":
+                    ok, rule = writable(str(ev.data.get("path", "")), *scope)
+                    ev = event("file.changed", **ev.data, in_scope=ok, rule=rule)
+                self._record(sid, ev)
+                if ev.kind == "message.completed":
+                    live.last_message = ev.data.get("text") if isinstance(ev.data.get("text"), str) else None
+                if (ev.kind == "tool.started" and ev.data.get("tool") in ("edit", "write")) or ev.kind == "file.changed":
+                    live.write_attempts += 1
+                if ev.kind == "tool.started":
+                    tool_calls += 1
+                    self._update(sid, tool_calls=tool_calls)
+                    if tool_calls > pol.max_tool_calls:
+                        live.ctx.cancel.set()
+                        self._record(sid, event("turn.failed", error="tool_call_limit"))
+                        outcome = "failed"
+                        limited, settle_by = True, time.monotonic() + SETTLE_SECONDS
+                        continue
+                if terminal:
+                    outcome = ev.kind.split(".")[1]
+                if ev.kind == "usage":
+                    # Sum over turns (previously the latest turn replaced earlier ones).
+                    self._update(sid, usage=accumulate(self.row(sid).usage, ev.data))
+        finally:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+        if limited and not drained:
+            # The provider did not stop when asked. Kill it if the adapter can; otherwise it may
+            # still be writing, so checkpoints and rewind stay off for this session.
+            stop = getattr(live.adapter, "abort", None)
+            try:
+                if callable(stop):
+                    stop()
+                    drained = True
+            except Exception:  # noqa: BLE001 - the flag below keeps the worktree untouched
+                log.warning("could not stop the provider of session %s", sid)
+        if limited and not drained:
+            live.provider_running = True  # sticky: only ending the session clears it
         return outcome
 
     def interrupt(self, sid: str) -> bool:
