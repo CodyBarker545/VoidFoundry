@@ -10,6 +10,16 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+/** The session actions live behind the "⋯" button: open it and return the menu items. */
+async function openMenu() {
+  fireEvent.click(await screen.findByRole("button", { name: "Session actions" }));
+  return screen.getByRole("menu");
+}
+async function chooseAction(name: string) {
+  await openMenu();
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
 const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 const REV = "a".repeat(40);
@@ -130,7 +140,8 @@ test("an active session whose review read has no approval shows the no-diff guid
   await command("/review codex");
   expect((await screen.findByRole("alert")).textContent).toBe("No committed diff yet. Keep the branch first, then run /review.");
   expect(posts(calls)).toHaveLength(0);
-  expect((screen.getByRole("button", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
+  await openMenu();
+  expect((screen.getByRole("menuitem", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 test("polling stops on a terminal state", async () => {
