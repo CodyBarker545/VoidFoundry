@@ -1,4 +1,8 @@
-# Operator checklist for Milestone G: activating a real project
+# Activation rehearsal (historical)
+
+> Use [Project setup and activation](MULTI_PROJECT.md) for current operator steps and [Security](SECURITY.md) for current authority rules. The rehearsal below records earlier behavior.
+
+## Operator checklist for Milestone G: activating a real project
 
 Derived from the rehearsal in `backend/tests/test_g_rehearsal.py` (T-BE-26, 2026-12-17). Human decision: real projects stay execution-disabled for now; supervised review, merge and rollback are proven on a disposable repository first; the first real project uses a separate clone and merging stays manual. Every claim cites code (file:line, as of this commit) or a test. Nothing here was run against a real project, a real provider or a real remote.
 

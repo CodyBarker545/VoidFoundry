@@ -65,7 +65,7 @@ If you need a branch that has already been proposed, and the test doesn't change
 
 ## What the suites cover
 
-Orchestration tests (`backend/tests/test_orchestration.py`, `frontend/tests/chat.test.tsx`) use scripted providers and the labelled mock. They make no model calls. `test_acceptance_workflow` covers the full select, ask, plan, revise and restart workflow, with byte-identical project files at the end. `alembic check` compares against `var/foundry.db`. Upgrade that file with both servers stopped and backed up, or point `VF_DATABASE` at a disposable file after `alembic upgrade head`.
+Session transcript, timeline and shell checks live under `frontend/tests`, alongside `board-live.test.tsx`, `board-history.test.tsx`, `board-files.test.tsx`, `board-close.test.tsx` and `board-overlap.test.tsx`. Backend orchestration tests (`backend/tests/test_orchestration.py`) use scripted providers and the labelled mock. They make no model calls. `test_acceptance_workflow` covers the full select, ask, plan, revise and restart workflow, with byte-identical project files at the end. `alembic check` compares against `var/foundry.db`. Upgrade that file with both servers stopped and backed up, or point `VF_DATABASE` at a disposable file after `alembic upgrade head`.
 
 Execution tests (`backend/tests/test_execution.py`, `frontend/tests/execution.test.tsx`) build real disposable Git repositories under the test temp folder and use scripted specialists or the labelled mock. They cover:
 
@@ -151,7 +151,7 @@ The `review_rig` fixture (`backend/tests/test_review.py`) returns a prepared pas
 
 Exit codes and logs are kept apart. Each step's pass or fail comes only from the tool's own exit code (`alembic heads` also needs exactly one head). Reading or parsing a step's log happens afterwards and cannot change the verdict: if the log is missing, unreadable or fails to parse, the step keeps its tool-decided status and gains a `collection_error` field (and a `warnings` entry) with the message; its counts and failure list are then empty. The overall result and exit code are failed (non-zero) only when a tool failed. A `collection_error` means the summary's detail for that step is incomplete, not that the step failed; read the log path if it exists.
 
-`-Trace` is off by default and leaves the command line and environment untouched. When set, the backend step runs pytest with `-p vf_trace -p vf_diag`, `PYTHONPATH` prefixed with `D:\SoftwareEng\VoidFoundryWorkspaces\diag` (override with `-TraceDir`), `VF_TRACE_OUT` and `VF_DIAG_OUT` set to `<run base>-trace.jsonl` and `<run base>-diag.jsonl` beside the summary, and `VF_TRACE_OBSERVE=120`; the summary's `trace` object records `enabled` and both paths. The plugins are observe-only. Use it on the next normal validation run of a merge candidate, to capture "worker did not finish" timings past the 20 s cutoff for T-TOOL-2. Do not use it for routine runs.
+`-Trace` is off by default and leaves the command line and environment untouched. When set, the backend step runs pytest with `-p vf_trace -p vf_diag`, `PYTHONPATH` prefixed with `D:\SoftwareEng\VoidFoundryWorkspaces\diag` (override with `-TraceDir`), `VF_TRACE_OUT` and `VF_DIAG_OUT` set to `<run base>-trace.jsonl` and `<run base>-diag.jsonl` beside the summary, and `VF_TRACE_OBSERVE=120`; the summary's `trace` object records `enabled` and both paths. The plugins are observe-only. Gate selection, including when the push gate requires trace, lives in [Orchestrator](ORCHESTRATOR.md).
 
 Helpers for checking the script itself: `-PytestTarget`/`-PytestArgs` narrow the backend run, `-DryRun` prints each command line and the trace environment without running anything or writing a summary, and `-SimulateLogLoss` deletes each log before it is parsed (to exercise `collection_error`).
 
@@ -176,5 +176,3 @@ Only after the operator reviews credentials, permissions and possible charges, c
 ~~~
 
 Each uses a single fixed prompt, no retries, a 30-second execution deadline, and a disposable Git repository inside D:/SoftwareEng/VoidFoundryWorkspaces/scratch. The expected answer is OK. The smoke tool checks task and execution status, approval, event order, session UUID, final answer and text redaction against a fresh SQLite database inside the disposable Git metadata. It prints event kinds, status, fixed error codes, session verification, event count and available token counts. It deletes the database with the repository. Codex smoke mode uses --ephemeral. CLI-owned histories can persist. A successful run would verify one interaction, not continuation, project permissions or implementation quality.
-
-

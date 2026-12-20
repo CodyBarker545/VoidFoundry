@@ -1,4 +1,6 @@
 # Sprint 1 backend API contract additions
+
+> Historical record. See [the documentation index](README.md) for current guidance.
 The original feature 1 section remains in VoidFoundryWorkspaces/sprint1-contract.md. Windows denied appends to that file and the escalation request failed.
 
 ## 2. Default cross-provider review (Milestone D)

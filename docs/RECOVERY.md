@@ -83,18 +83,22 @@ Known gap: if the server dies between the Git ref move and the integration recor
 
 ## 4. Database: backup, restore and migration failure
 
-Where: `var/foundry.db` (or `VF_DATABASE`). The database runs in SQLite WAL mode with a 10 s busy timeout (`database.py`, T-BE-37), so while the server runs there are also `foundry.db-wal` and `foundry.db-shm` beside it, and a copy of `foundry.db` alone can miss committed data. A cleanly stopped server checkpoints and removes them; if they are still present the server did not stop cleanly: copy all three together, or start and stop the server once to let SQLite settle it. `test_recovery.py` proves no side file remains after a clean close.
+The default database is `var/foundry.db` (override with `VF_DATABASE`). SQLite WAL can contain committed writes absent from the main file.
 
-Backup, with the server stopped (also before every upgrade, `docs/ARCHITECTURE.md:13`):
-1. Stop both servers.
-2. Copy `var\foundry.db` together with any `var\foundry.db-wal` and `var\foundry.db-shm` (for example `Copy-Item var\foundry.db* var\backup\`), name the main copy `foundry-<date>-<revision>.db`, and record the revision: `.\.venv\Scripts\python.exe -m alembic current`.
+Backup before an upgrade or recovery:
 
-Restore, with the server stopped:
-1. Move the damaged file aside (do not delete it): `Move-Item var\foundry.db var\foundry.db.bad`, and move any `-journal`, `-wal`, `-shm` file with it.
-2. Remove any stale `var\foundry.db-wal` and `var\foundry.db-shm` left beside the target (they belong to the damaged file and would corrupt the restored one), then `Copy-Item <backup> var\foundry.db`.
-3. `.\.venv\Scripts\python.exe -m alembic upgrade head` (a backup from an older build is migrated; one already at head is a no-op).
-4. Start the server, then check `GET /api/health` and `GET /api/audit/verify`.
-Test: `test_recovery.py::test_file_copy_backup_restores_migrates_to_head_and_audit_verifies` (copy while stopped, restore, upgrade from an older revision to head, data kept, audit chain verifies, the application starts on the restored file).
+1. Stop both servers and any other processes using the database.
+2. Copy the database and any matching `-wal` and `-shm` files into a dedicated backup folder. Keep their original filenames together. Record the application revision.
+3. If a rollback journal exists or the copy cannot be made while the database is idle, resolve the database state before treating the copy as a backup.
+
+Restore while both servers are stopped:
+
+1. Move the current database and any matching `-wal`, `-shm` and `-journal` files into a separate recovery folder.
+2. Restore the backed-up main file and its matching WAL if present. Give both the configured base filename, with `-wal` appended to the WAL. SQLite rebuilds the shared-memory file. Preserve the backup set untouched.
+3. Run `.\.venv\Scripts\python.exe -m alembic upgrade head`. If migration fails, preserve the files and follow the migration failure steps below.
+4. Start the server and check `GET /api/health` and `GET /api/audit/verify`.
+
+`test_recovery.py::test_file_copy_backup_restores_migrates_to_head_and_audit_verifies` covers a clean stopped backup and migration. The WAL-set recovery procedure has no application regression test.
 
 What a restore loses: everything written after the backup, including audit rows, chat, plans and integration records. The audit chain stays valid and does not show that rows are missing, because dropping the tail cannot be detected without an external copy of the chain head (`audit.py:110-116`). Test: same test (the chain verifies with 3 rows after 5 were written). The files on disk are not rolled back: worktrees, branches and merges made after the backup stay, and they will look orphaned or unrecorded. Run section 2 and section 3 checks after a restore.
 

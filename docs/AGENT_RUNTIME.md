@@ -10,14 +10,14 @@ Adopted 2026-12-15 and revised the same day. The operator's projects are persona
 2. **Every agent gets its own branch.** Each session or task works in its own Git worktree on its own branch (`vf/<session-or-task-id>`), created from a committed base. Parallel agents never share a checkout, and every change is visible, reviewable and disposable as a branch.
 3. **Nothing reaches your main branch without you.** Void Foundry shows the diff, runs checks and reviews, and you merge. No automatic merge, push or force-push.
 4. **One runtime, two drivers.** The workbench (a person drives the session) and the task runner (an approved plan drives many sessions in parallel) share adapters, events, approvals and the review gate.
-5. **Model output never grants authority.** Permission modes, tool grants and approvals come from operator settings and the human in the UI. An agent can *ask*; Void Foundry shows the request and never auto-accepts it.
+5. **Model output never grants authority.** Permission modes, tool grants and approvals come from operator settings and the human in the UI. Interactive approvals use the session policy. The built-in board tool has a narrow local Codex exception described in [Provider integration](PROVIDER_INTEGRATION.md#codex-board-tool-and-image-input).
 6. **Isolation is a dial, not a wall.** Trusted local mode protects against mistakes on your main branch and agents clobbering each other. The isolated mode (§3) adds protection against damage outside the repository and data leaving the machine, for code or content you don't trust. Projects choose per catalog entry.
 
 ## 2. Architecture and execution modes
 
 ```mermaid
 flowchart LR
-  UI[React workbench<br/>and Main Chat] <-->|HTTP + NDJSON/WebSocket| API[FastAPI]
+  UI[Sessions UI] <-->|HTTP + NDJSON/WebSocket| API[FastAPI]
   API --> SM[Session manager]
   SM --> AD1[Claude adapter<br/>stream-json control protocol]
   SM --> AD2[Codex adapter<br/>app-server JSON-RPC]
@@ -60,7 +60,7 @@ These are cheap and checked by the platform; they turn most accidents into "dele
 
 1. **Committed base.** A session starts from a commit. If your main checkout has uncommitted changes, Void Foundry warns that the agent will not see them.
 2. **Own worktree per agent.** Never the main checkout. Worktrees live outside the repository folder and are removed when the session is discarded or merged.
-3. **No pushing.** Agents may commit to their own branch but not push: `git push` is denied in Claude Code permission rules and needs approval in Codex. Branches stay local until you push.
+3. **No pushing.** See [Security](SECURITY.md#trusted-local-execution) for push policy, checks and their limits.
 4. **Backups for things Git does not cover.** For projects whose assets are git-ignored, the Projects page asks you to confirm an asset backup (for example a scheduled copy to another drive) before link mode is allowed (§13). A configured remote is recommended and shown as a warning if missing.
 5. **No full-access modes by default.** Claude `bypassPermissions` and Codex `danger-full-access` are available only if the project catalog sets `allow_full_access: true`, and the UI marks such sessions.
 
@@ -198,7 +198,7 @@ The workbench is a general UI for any project (games and ordinary software). Tar
 
 ## 8. Budgets and token efficiency
 
-Agent loops use more tokens than single calls. Controls: per-session and per-task turn caps, wall-clock limits, tool-call caps (default 400, from GP-TOOL-2), repeated-denial stop (10 denials ends a task run), the context meter, compaction, and `usage` recorded per turn. Plan mode is the cheap default for questions. The tool-less planning chat (Main Chat orchestrator) stays the cheapest way to plan, and F measures what the loop costs per verified task.
+Agent loops use more tokens than single calls. Controls: per-session and per-task turn caps, wall-clock limits, tool-call caps (default 400, from GP-TOOL-2), repeated-denial stop (10 denials ends a task run), the context meter, compaction, and `usage` recorded per turn. Plan mode is the cheap default for questions. See [Benchmarks](BENCHMARKS.md) for dated cost measurements.
 
 ## 9. Attachments
 
@@ -210,7 +210,7 @@ Agent loops use more tokens than single calls. Controls: per-session and per-tas
 
 ## 10. Exit and hand-off
 
-Code and text come back as the session's branch (local mode) or a patch (isolated mode); binary assets (models, textures, audio) leave through the asset exit (§13). A session or task ends with one of: **Discard** (worktree and branch deleted), **Keep working** (worktree kept, lease held) or **Propose changes**. Propose commits any remaining changes to the session branch, runs the review gate and shows the result on the Changes page; from Milestone D it also gets independent validation and review. You then **merge** (Void Foundry runs `git merge --no-ff` into the target branch on your click, or you merge yourself) or discard. In isolated mode Propose produces a patch through the exit gate instead, applied the same way. Agents never push.
+Code and text come back as the session's branch (local mode) or a patch (isolated mode); binary assets (models, textures, audio) leave through the asset exit (§13). A session or task ends with one of: **Discard** (worktree and branch deleted), **Keep working** (worktree kept, lease held) or **Propose changes**. Propose commits any remaining changes to the session branch, runs the review gate and shows the result on the Changes page; from Milestone D it also gets independent validation and review. You then **merge** (Void Foundry runs `git merge --no-ff` into the target branch on your click, or you merge yourself) or discard. In isolated mode Propose produces a patch through the exit gate instead, applied the same way.
 
 ## 11. Verification
 
@@ -298,7 +298,7 @@ Interim rule for local branches (T-BE-36, 2026-12-18): until the asset exit exis
 1. Agents write new or changed assets only under a declared output folder in the workspace (default `vf-out/assets/`, configurable per project), with the intended project destination in a small manifest (`vf-out/assets.json`: path, destination, source, tool used, prompt or script).
 2. Changed files inside the read-only overlay are rejected. Assets written anywhere else are reported and ignored.
 3. The platform copies the output folder out of the worker, checks each file (type by content against an allowlist such as `.glb`, `.gltf`, `.fbx`, `.obj`, `.blend`, `.png`, `.jpg`, `.ktx2`, `.wav`, `.ogg`; size caps; no executables or scripts disguised as assets), records SHA-256, size and provenance (session, agent, tool, Meshy job ID or Blender script hash), and stores it in platform storage.
-4. The Assets page and the session show each asset with a preview (Three.js for models, animation playback, image and audio previews) next to the source that produced it (Blender script, Meshy prompt).
+4. The session board shows supported assets with a preview (Three.js for models, animation playback, image and audio previews) next to the source that produced it (Blender script, Meshy prompt).
 5. The human approves or rejects each asset. Approval binds to the hash.
 6. Approved assets are written into the project by the platform in the project's storage mode: committed files, Git LFS, or the git-ignored asset folder. The project's asset registry (for example the Pawns registry) is updated by its adapter. The human commits as usual. This uses the same apply, backup and rollback rules as patches (D), and the same activation rules for managed projects (G).
 

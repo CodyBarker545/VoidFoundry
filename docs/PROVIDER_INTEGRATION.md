@@ -10,7 +10,7 @@ From the VoidFoundry root run the following yourself and complete the browser fl
 .\tools\node_modules\.bin\claude.cmd auth login
 ~~~
 
-Use Refresh on Overview to recheck. If Codex later reports signed out, run codex login manually. Account access, API entitlements, limits and charges are independent questions. No API key configuration is required by this application.
+Return to Foundry and refresh provider status after signing in. If Codex later reports signed out, run codex login manually. Account access, API entitlements, limits and charges are independent questions. No API key configuration is required by this application.
 
 ## Evidence and protocol
 - Codex CLI 0.130.0 returned a valid version and positive login status. Inspected exec and exec resume help, including parent flags with resume. Use stdin, JSONL, read-only sandbox and ignore-user-config. Normalize thread.started, agent_message item completion, turn completion and errors. The last message supplies the final text. Explicit UUID continuation only.
@@ -34,7 +34,7 @@ Codex startup was denied by the enclosing Windows sandbox three times before a s
 Automated verification passed 33 backend and 2 frontend tests. Migration check and production build passed. Controlled local child processes covered timeout, cancellation and descendant cleanup. No game task, model-driven tool grant or session continuation was requested.
 
 
-## Planned protocols for agent sessions (Milestone C)
+## Session protocols
 
 Adopted 2026-12-15 ([AGENT_RUNTIME.md §4](AGENT_RUNTIME.md#4-provider-adapters)). In trusted local mode (default) the adapters drive your installed Windows CLIs with your own sign-ins, settings and MCP servers, one process per session with the session's worktree as working directory. In the optional isolated mode, pinned copies inside `vf-worker` are used, signed in there by the operator.
 
@@ -42,7 +42,7 @@ Adopted 2026-12-15 ([AGENT_RUNTIME.md §4](AGENT_RUNTIME.md#4-provider-adapters)
 - **Codex**: `codex app-server` over stdio JSONL (JSON-RPC 2.0 without the header), with server-to-client approval requests for commands and file changes. Generate the schema for the pinned version with `codex app-server generate-json-schema` and keep it with the adapter fixtures. Sandbox `workspace-write`.
 - The current flags above (tool-less `-p` and `exec --json`) remain for the planning chat and diagnostics.
 
-## Codex board tool and image input (T-CODEX-BOARD, T-CODEX-IMAGES; schema read from CLI 0.178.0, adapter fixtures 0.130.0)
+## Codex board tool and image input
 
 Evidence (no model call): `codex --version` -> `codex-cli 0.178.0`; `codex app-server generate-json-schema --out <dir under VoidFoundryWorkspaces>`.
 
@@ -50,4 +50,4 @@ Evidence (no model call): `codex --version` -> `codex-cli 0.178.0`; `codex app-s
 - **Approval.** An MCP call that needs approval arrives as `ServerRequest` `mcpServer/elicitation/request`; `McpServerElicitationRequestParams` has `serverName`, `threadId`, `turnId` and a message/form, and **no tool name**. The adapter takes the tool from the in-flight `mcpToolCall` thread items (`ThreadItem` has `server`, `tool`, `arguments`, `status`) and answers `{"action":"accept"}` only when this thread and turn are ours, `serverName` is exactly `void_foundry_board`, and every in-flight MCP call is one of `board_mcp.TOOLS` on that server (every mode, local sessions only); `{"action":"decline"}` while cancelling. Any other elicitation still gets the unchanged unsupported-request error (so other MCP tools that ask for approval are refused today, as before). The `_meta` of the real request is not in the schema and was not relied on.
 - **Recording.** A completed `mcpToolCall` item for our server and a `board_mcp.TOOLS` name emits `board.posted` from `board_mcp.validate_call(tool, arguments)`; refused or failed calls emit nothing.
 - **Images.** `UserInput` offers `image` (`url` or `fileId`) and `localImage` (`path`). `CodexAdapter.attach` has Claude's limits (png/jpeg/webp/gif, 4 images, 512 KiB total) and each image goes in `turn/start` `input` as `{"type":"image","url":"data:<type>;base64,..."}`. No file is written, so there is no temp directory to clean up and no path is passed. Images are cleared when the turn ends, fails or is closed.
-- **Unverified.** No live Codex turn was run: that `mcp_servers` in thread config starts the server, that Codex accepts the data URL, and the exact shape of the real approval request are for the human's first supervised session.
+- **Live evidence.** A supervised sandbox run on ce37514 observed `show_on_board` auto-acceptance, a recorded board item and a successful attached-image turn. This covers those two calls. The adapter replay fixtures target CLI 0.130.0. CLI 0.178.0 supplied the schema for the board and image work. See [open review findings](TICKETS.md).

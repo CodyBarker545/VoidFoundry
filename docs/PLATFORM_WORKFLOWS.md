@@ -1,5 +1,7 @@
 # Platform workflows and agent model
 
+> Historical record. See [the documentation index](README.md) for current guidance.
+
 Target architecture for Void Foundry as a general, local-first development studio. This is reusable architecture, not a progress report. Status lives in [IMPLEMENTATION.md](IMPLEMENTATION.md) and the [master roadmap](MILESTONE.md). Security rules in [SECURITY.md](SECURITY.md) and [AGENT_STANDARDS.md](AGENT_STANDARDS.md) take precedence over anything here.
 
 Read only the section you need. Each section names the milestone that builds it.

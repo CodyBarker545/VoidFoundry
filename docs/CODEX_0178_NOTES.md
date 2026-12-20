@@ -1,5 +1,7 @@
 # Codex CLI 0.178 groundwork
 
+> Historical record. See [the documentation index](README.md) for current guidance.
+
 Written 2026-12-17 (T-BE-31). Nothing here called a model. The only Codex commands run were `codex --version`, `codex --help`, `codex app-server --help`, `codex features --help` and `codex exec --help`. The adapter (`backend/app/adapters/codex.py`) is unchanged and still verified only against 0.130.0 (`version = "0.130.0"`, `codex.py:72`).
 
 ## Which Codex the application resolves

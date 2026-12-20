@@ -23,9 +23,9 @@ Void Foundry is a viewer and control surface around real Claude Code and Codex s
 Revised 2026-12-19 on the human's Meshy screenshot: "the board is like underneath the chat so we can move the board around and the chat stays in the same place so we do not need to worry about board space".
 
 - **The board fills the whole work area**, edge to edge, underneath everything else: an infinite whiteboard of the session's items that can be panned, zoomed, moved, resized, grouped, enlarged and annotated. It has no width of its own to manage: no splitter, no collapse.
-- **On top of it, docked on the left, two fixed panels:**
+- **On top of it, docked on the left, two docked panels:**
   - **Sessions:** projects and each project's sessions (newest first), search, New session. It can be hidden with one button, leaving more board.
-  - **Chat:** the session's chat, a straight mirror of the Claude Code or Codex session (messages, tool calls, outputs, approvals), with the composer at the bottom. Fixed width; it stays put while the board moves behind it.
+  - **Chat:** the session's chat, a straight mirror of the Claude Code or Codex session (messages, tool calls, outputs, approvals), with the composer at the bottom. The chat panel can be resized and stays in place while the board moves behind it.
 - **The app menu** becomes a narrow icon rail on this screen so the board gets the space.
 - Board controls (zoom, fit, full screen) sit in the board's bottom-right corner, never under the panels.
 
@@ -107,13 +107,15 @@ The human's rule (2026-12-19): unit tests and integration tests load everything 
 | Board | **Excalidraw** (the most widely used free and open-source whiteboard; `renderEmbeddable` lets our own React viewers render inside board items, as the Obsidian Excalidraw plugin does) | MIT | npm package. Fallback if embedding rich viewers proves awkward: React Flow (MIT). tldraw was rejected: source-available, not open source, licence key in production. |
 | 3D viewer | Google `<model-viewer>` | Apache-2.0 | npm package |
 | Diffs | `@git-diff-view/react` with Shiki | MIT | npm package |
-| Code files | Monaco (read-only) | MIT | npm package |
+| Code files | Read-only highlighted source | | Shipped viewer |
 | Chat rendering | own components; borrow small pieces from **Threadlines** / T3 Code if useful | MIT (to confirm from their LICENSE files) | copy individual components with their copyright notice |
 | Ideas only | CloudCLI (claudecodeui), opcode | GPL-3.0 / AGPL | look, never copy |
 
 Not forking Threadlines or T3 Code: Foundry's backend already provides sessions, worktrees, approvals and storage; forking would mean rebuilding those in another app.
 
-## Tickets (direction approved; each ticket needs its own brief and the human's yes to start)
+## Original direction tickets (2026-12-19)
+
+This table records the initial work breakdown. See [TICKETS](TICKETS.md) for current status and [IMPLEMENTATION](IMPLEMENTATION.md) for verified results.
 
 Order and dependencies. Two builders can run in parallel from step 2.
 
