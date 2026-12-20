@@ -8,7 +8,7 @@ Use typed contracts, small reviewable modules and migration revisions. Keep CLI 
 
 Write and run tests as docs/TESTING.md says. Use synthetic fixtures and disposable repositories. Never invoke a model, upload files, add API billing, publish, commit or merge without explicit authorization. Never print credentials, raw CLI streams or environments. Document decisions, behavior changes and verification gaps.
 
-**Product direction (2026-12-19):** Void Foundry is a viewer and control surface around real Claude Code and Codex sessions: one screen with projects and sessions, the session chat mirrored exactly, and a whiteboard of what the session produced. Read docs/DIRECTION.md before any product work. Old features and their tests are archived, never deleted (docs/DIRECTION.md, "Archiving").
+**Product direction (2026-12-19):** Void Foundry is a viewer and control surface around real Claude Code and Codex sessions: one screen with projects and sessions, the session chat mirrored exactly, and a whiteboard of what the session produced. Read docs/DIRECTION.md before any product work. Old features and their tests are archived, never deleted (docs/DIRECTION.md, "Archiving"). Anything under an `archive/` folder (`frontend/src/archive`, `frontend/tests/archive`, `backend/app/archive`, `backend/tests/archive`) is retired: do not edit it, import from it, copy it into live code, run its tests or restore it, unless the human asks for that in their own words.
 
 For milestone work read docs/MILESTONE.md, then only the relevant docs/milestones/MILESTONE_*.md and the documents it lists as prerequisites. Record verification in docs/IMPLEMENTATION.md.
 
