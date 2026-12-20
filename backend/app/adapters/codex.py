@@ -69,6 +69,8 @@ def changes(ctx, data):
 class CodexAdapter(Wire):
     name = "codex"
     efforts = EFFORTS
+    # Static: the app-server `model/list` request is not made at listing time (it must work offline).
+    models = (("gpt-5-codex", "GPT-5 Codex"), ("gpt-5", "GPT-5"))
     version = "0.130.0"
 
     def __init__(self, *, resume=None, fork=False):
@@ -78,6 +80,7 @@ class CodexAdapter(Wire):
         self.sequence = 0
         self.seen = set()
         self.turn_ids = set()
+        self.used = False  # True once turn/start was sent: only then can the thread be resumed
         self.totals = {}  # cumulative thread usage at the end of the previous turn
 
     def request(self, method, params):
@@ -145,6 +148,17 @@ class CodexAdapter(Wire):
             self.abort()
             raise
 
+    def apply_settings(self, ctx, changed):
+        """Model and effort ride on every turn/start. A mode change needs new sandbox and approval
+        settings, which Codex only takes when a thread starts: the idle process is replaced by one
+        that resumes the same thread (or starts one when no turn was sent yet). Not a model call."""
+        if "mode" not in changed:
+            return
+        self.close(ctx)
+        self.failed, self.process, self.fork = False, None, False
+        self.resume = self.thread if self.used else None
+        yield from self.start(ctx)
+
     def approval(self, ctx, request, method, params):
         require(type(request) in (str, int) and request not in self.seen)
         self.seen.add(request)
@@ -210,6 +224,8 @@ class CodexAdapter(Wire):
     def exchange(self, ctx, text):
         pending = []
         params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}
+        if ctx.model:
+            params["model"] = model_name(ctx.model)
         if ctx.effort:
             require(ctx.effort in EFFORTS)
             params["effort"] = ctx.effort
@@ -217,6 +233,7 @@ class CodexAdapter(Wire):
         turn = identifier(result["turn"]["id"])
         require(turn not in self.turn_ids and result["turn"]["status"] == "inProgress")
         self.turn_ids.add(turn)
+        self.used = True
         self.files = {}
         usage, interrupt_id, updates = None, None, 0
 
