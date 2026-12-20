@@ -500,6 +500,15 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     bump();
   }
 
+  /** Save a note's new text; throws when the server refuses, so the editor keeps the text. */
+  async function saveNote(id: string, text: string) {
+    const back = await writeItem(id, { text });
+    if (!mounted.current) return;
+    const have = items.current.get(id);
+    if (have) items.current.set(id, { ...have, title: back.title, content: back.content, updated_at: back.updated_at });
+    bump();
+  }
+
   function setHidden(id: string, hidden: boolean) {
     const item = items.current.get(id);
     if (!item || item.hidden === hidden) return;
@@ -739,7 +748,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const item = id ? items.current.get(id) : undefined;
     if (!item) return <div />;
     return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} compareUrls={compareUrls(item)} fresh={fresh.has(item.id)}
-      onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} minimized={isMinimized(item)} onMinimize={() => toggleMinimized(item.id)} onClose={() => closeItem(item.id)} onSend={() => void sendToChat(item)}
+      onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} minimized={isMinimized(item)} onEditNote={(text) => saveNote(item.id, text)} onMinimize={() => toggleMinimized(item.id)} onClose={() => closeItem(item.id)} onSend={() => void sendToChat(item)}
       onLayer={(op) => moveLayer(item.id, op)} onFront={() => bringToFrontRef.current(item.id)} />;
   }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 

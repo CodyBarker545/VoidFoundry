@@ -14,6 +14,7 @@ import logging
 import subprocess
 import tempfile
 import threading
+from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -45,6 +46,7 @@ MAX_ITEMS = 500
 MIN_SQLITE_INT, MAX_SQLITE_INT = -(2**63), 2**63 - 1
 MAX_CLOSED_LIST = 500
 MAX_TEXT = 200_000
+MAX_NOTE_TEXT = 20_000  # what the board's note form allows, and what an edit may hold
 INLINE_KINDS = ("note", "code", "diff", "document")
 KINDS = INLINE_KINDS + ("model", "image", "compare")  # every kind a card can have (compare: T-DIR-5 before and after)
 
@@ -311,6 +313,7 @@ class ItemPatch(BaseModel):
     hidden: StrictBool | None = None
     closed: StrictBool | None = None
     title: str | None = Field(default=None, min_length=1, max_length=200)
+    text: str | None = Field(default=None, max_length=MAX_NOTE_TEXT)  # a note's text; refused for any other kind
 
 
 def item_view(row):
@@ -637,6 +640,10 @@ def item_history(engine, root: Path, session_id: str, project_id: str, row) -> d
                            turn=turn if isinstance(turn, int) else None,
                            prompt=prompt if isinstance(prompt, str) else None,
                            at=row.created_at.isoformat() if row.created_at else None))
+    edited = content.get("edited")
+    if isinstance(edited, dict) and edited.get("by") == "human":  # a person changed this item's text after it was made
+        out["edited"] = dict(by="human", at=edited.get("at") if isinstance(edited.get("at"), str) else None,
+                             count=edited.get("count") if isinstance(edited.get("count"), int) else 1)
     path = item_path(row)
     if path is None or len(path) > 1000 or "\x00" in path or "\r" in path or "\n" in path or protected(path) \
             or not _safe_relative(path):
@@ -797,9 +804,22 @@ def router(engine):
             row = s.get(db.BoardItem, item_id)
             if row is None or row.session_id != session_id:
                 raise HTTPException(404)
-            for name, value in data.model_dump(exclude_unset=True).items():
+            changes = data.model_dump(exclude_unset=True)
+            for name, value in changes.items():
                 if value is None:
                     raise HTTPException(422, f"{name} cannot be null")
+            text = changes.pop("text", None)
+            if text is not None:
+                if row.kind != "note":
+                    raise HTTPException(422, "text can be edited on notes only")
+                old = row.content.get("text") if isinstance(row.content, dict) else None
+                derived = isinstance(old, str) and row.title == (old.split("\n")[0][:60] or "Note")
+                if derived and "title" not in changes:
+                    row.title = text.split("\n")[0][:60] or "Note"  # the title was the first line: it follows the text
+                edited = row.content.get("edited") if isinstance(row.content.get("edited"), dict) else {}
+                row.content = {**row.content, "text": text, "edited": dict(
+                    by="human", at=datetime.now(timezone.utc).isoformat(), count=min(int(edited.get("count", 0)) + 1, 1_000_000))}
+            for name, value in changes.items():
                 setattr(row, name, value)
             if data.closed is False and data.hidden is None:
                 row.hidden = False  # a reopened card is visible
