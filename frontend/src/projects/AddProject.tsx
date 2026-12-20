@@ -8,13 +8,14 @@ type Preview = {
   path: string;
   exists: boolean;
   is_dir: boolean;
-  git: { present: boolean; branch: string | null; clean: boolean } | null;
+  git: { present: boolean; branch: string | null; clean: boolean | null } | null;
   files: number;
   refused_files: string[];
   marker: string | null;
   overlaps: string[];
   protected: boolean;
   problems: string[];
+  token: string;
 };
 
 const headers = { "Content-Type": "application/json", "X-Void-Foundry": "local" };
@@ -39,6 +40,10 @@ export const PROBLEMS: Record<string, string> = {
   foundry_checkout: "This folder is a copy of Void Foundry's own code and cannot be added as a project.",
   git_failed: "Git could not save the first commit.",
   catalog_changed: "The project list changed on disk. Run the preview again.",
+  preview_changed: "The folder or the settings changed after the preview. Run the preview again.",
+  preview_required: "Run the preview first.",
+  git_appeared: "A Git repository appeared in the folder while it was being added. Nothing was changed. Run the preview again.",
+  too_many_files: "The folder has too many files for a first commit.",
   not_confirmed: "Tick the confirmation box.",
   invalid_project: "The project settings were refused. Check the fields.",
 };
@@ -91,6 +96,9 @@ export function AddProject({ initialMode, onClose, onAdded }: {
   const [refused, setRefused] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  // Which preview request is current. Anything that changes an input moves it on, so a slow answer
+  // for an earlier folder or setting is dropped instead of being shown as the current one.
+  const latest = useRef(0);
   const templates = useQuery<Template[]>({
     queryKey: ["project-templates"], retry: false,
     queryFn: async () => (await fetch("/api/projects/templates", { headers })).json(),
@@ -105,21 +113,22 @@ export function AddProject({ initialMode, onClose, onAdded }: {
   const needsGit = mode === "new" || noGit;
 
   // Any change to the inputs makes an earlier preview stale.
-  const reset = () => { setPreview(null); setConfirm(false); setGitSetup(false); setError(""); setRefused([]); };
-  const body = (confirmed: boolean, git = gitSetup) => ({
+  const reset = () => { latest.current += 1; setBusy(false); setPreview(null); setConfirm(false); setGitSetup(false); setError(""); setRefused([]); };
+  const body = (confirmed: boolean, git = gitSetup, token?: string) => ({
     mode, name: name.trim(),
     ...(mode === "link" ? { path: path.trim() } : { parent: parent.trim(), folder: folder.trim() }),
     init_git: mode === "new" ? true : git,
     execution, providers: chosen,
     ...(template ? { template } : {}),
     confirmed,
+    ...(token ? { preview_token: token } : {}),
   });
   const ready = name.trim() && chosen.length > 0 && (mode === "link" ? path.trim() : parent.trim() && folder.trim());
 
   useEffect(() => {
     const first = box.current?.querySelector<HTMLElement>("input");
+    const previous = document.activeElement;
     first?.focus();
-    const previous = document.activeElement === first ? null : document.activeElement;
     return () => { if (previous instanceof HTMLElement) previous.focus(); };
   }, []);
   const onKey = (e: React.KeyboardEvent) => {
@@ -133,14 +142,18 @@ export function AddProject({ initialMode, onClose, onAdded }: {
   };
 
   const run = async (git = gitSetup) => {
+    const mine = ++latest.current;
     setBusy(true); setError(""); setRefused([]);
     try {
-      setPreview(await post("register/preview", body(false, git)));
+      const result = await post("register/preview", body(false, git));
+      if (mine !== latest.current) return;
+      setPreview(result);
       setConfirm(false);
     } catch (e) {
+      if (mine !== latest.current) return;
       setPreview(null);
       setError(e instanceof Error ? e.message : "Preview failed");
-    } finally { setBusy(false); }
+    } finally { if (mine === latest.current) setBusy(false); }
   };
   const blocking = preview ? preview.problems.filter(c => c !== "no_git") : [];
   const blocked = !!preview && (blocking.length > 0 || preview.refused_files.length > 0 || preview.protected
@@ -149,7 +162,7 @@ export function AddProject({ initialMode, onClose, onAdded }: {
   const add = async () => {
     setBusy(true); setError(""); setRefused([]);
     try {
-      const result = await post("register", body(true));
+      const result = await post("register", body(true, gitSetup, preview?.token));
       await onAdded(result.id);
       onClose();
     } catch (e) {
@@ -207,14 +220,14 @@ export function AddProject({ initialMode, onClose, onAdded }: {
           <p><code>{preview.path}</code></p>
           <ul>
             <li>{preview.git?.present
-              ? `Git repository on branch ${preview.git.branch ?? "unknown"}, ${preview.git.clean ? "clean" : "with uncommitted changes"}`
+              ? `Git repository on branch ${preview.git.branch ?? "unknown"}, ${preview.git.clean === null ? "status unknown" : preview.git.clean ? "clean" : "with uncommitted changes"}`
               : mode === "new" ? "A new folder with its own Git history will be created" : "No Git yet"}</li>
             <li>{preview.files} {preview.files === 1 ? "file" : "files"}</li>
             {preview.marker && <li>Identified by {preview.marker}</li>}
           </ul>
-          {preview.overlaps.length > 0 && <div><p>Overlaps:</p><ul aria-label="Overlapping folders">{preview.overlaps.map(o => <li key={o}><code>{o}</code></li>)}</ul></div>}
+          {preview.overlaps.length > 0 && <div><p>Overlaps:</p><ul aria-label="Overlapping projects">{preview.overlaps.map((o, i) => <li key={i}><code>{o}</code></li>)}</ul></div>}
           {preview.refused_files.length > 0 && <div><p>These files cannot go into a first commit:</p>
-            <ul aria-label="Refused files">{preview.refused_files.map(f => <li key={f}><code>{f}</code></li>)}</ul></div>}
+            <ul aria-label="Refused files">{preview.refused_files.map((f, i) => <li key={i}><code>{f}</code></li>)}</ul></div>}
           {preview.problems.filter(c => c !== "no_git" && c !== "refused_files").map(c => <p key={c} role="alert" className="error">{problemText(c)}</p>)}
           {noGit && mode === "link" && <label className="ap-check"><input type="checkbox" checked={gitSetup}
             onChange={e => { setGitSetup(e.target.checked); void run(e.target.checked); }} /> Set up Git and save the current files as a first commit</label>}
@@ -227,7 +240,7 @@ export function AddProject({ initialMode, onClose, onAdded }: {
         </section>}
 
         {error && <p role="alert" className="error">{error}</p>}
-        {refused.length > 0 && <ul aria-label="Refused files">{refused.map(f => <li key={f}><code>{f}</code></li>)}</ul>}
+        {refused.length > 0 && <ul aria-label="Refused files">{refused.map((f, i) => <li key={i}><code>{f}</code></li>)}</ul>}
       </form>
       <div className="ap-actions"><button type="button" onClick={onClose}>Cancel</button></div>
     </div>

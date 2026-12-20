@@ -963,14 +963,14 @@ def test_checkpoint_snapshot_restore_and_cleanup(lo, monkeypatch):
     (wt / "src/new.py").unlink()
     put(wt / "src/later.py", "later\n")
     put(wt / "debug.log", "ignored two\n")
-    (wt / "AGENTS.md").unlink()  # a tracked file deleted after the checkpoint comes back
+    (wt / "pyproject.toml").unlink()  # a tracked file deleted after the checkpoint comes back
     tree_two = lo.local.checkpoint(ref, 2)
     assert lo.local.changed_files(ref, tree_one, tree_two) == 4 and lo.local.changed_files(ref, tree_one, tree_one) == 0
 
     before = state()
-    assert lo.local.restore(ref, tree_one) == (3, 1)  # taunt, new, AGENTS.md written; later.py removed
+    assert lo.local.restore(ref, tree_one) == (3, 1)  # taunt, new, pyproject.toml written; later.py removed
     assert (wt / "src/taunt.py").read_bytes().decode().endswith("'one'\n") and (wt / "src/new.py").read_bytes().decode() == "one\n"
-    assert (wt / "AGENTS.md").read_bytes().decode().strip() == "# Rules" and not (wt / "src/later.py").exists()
+    assert (wt / "pyproject.toml").read_bytes().decode().startswith("[project]") and not (wt / "src/later.py").exists()
     assert (wt / "debug.log").read_bytes().decode() == "ignored two\n"  # ignored files are never deleted or restored
     assert state() == before
     assert lo.local.restore(ref, tree_one) == (0, 0)  # already there: nothing to do
@@ -1028,3 +1028,268 @@ def test_safe_relative_refuses_unsafe_paths():
     assert lm._safe_relative("src/a.py")
     for bad in ("", "a/../b", ".git/x", "a/.GIT/x", "C:x", "a\\b", "/abs", "a//b", "./a"):
         assert not lm._safe_relative(bad), bad
+
+
+# ================================================================ T-FIX-1: rewind guards (review of T-WB-1)
+
+def worktree(lo, **extra):
+    sid = str(uuid.uuid4())
+    ref = lo.local.create_workspace(lo.repo, lo.pid, sid, head(lo.repo))
+    return ref, Path(ref.path)
+
+
+def wt_state(wt):
+    return (head(wt), git(["symbolic-ref", "HEAD"], cwd=wt), git(["ls-files", "-s"], cwd=wt))
+
+
+def put(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode())
+
+
+def files_of(wt):
+    return {str(p.relative_to(wt)): p.read_bytes() for p in sorted(wt.rglob("*"))
+            if p.is_file() and ".git" not in p.relative_to(wt).parts[:1]}
+
+
+def test_restore_refuses_protected_and_denied_paths_and_changes_nothing(lo):
+    ref, wt = worktree(lo)
+    put(wt / "src/free.py", "one\n")
+    tree = lo.local.checkpoint(ref, 1)
+    original = (wt / "AGENTS.md").read_bytes()
+    put(wt / "AGENTS.md", "# Rules changed after the checkpoint\n")
+    put(wt / "src/free.py", "two\n")
+    before, state = files_of(wt), wt_state(wt)
+    with pytest.raises(lm.RestoreRefused, match="protected path: AGENTS.md"):
+        lo.local.restore(ref, tree)
+    assert files_of(wt) == before and wt_state(wt) == state
+    # An operator-denied glob is refused the same way, even for an ordinary file.
+    (wt / "AGENTS.md").write_bytes(original)
+    before = files_of(wt)
+    with pytest.raises(lm.RestoreRefused, match="denied by the project policy"):
+        lo.local.restore(ref, tree, deny=("src/**",))
+    assert files_of(wt) == before and wt_state(wt) == state
+    assert lo.local.restore(ref, tree) == (1, 0)  # nothing protected or denied: it restores
+    assert (wt / "src/free.py").read_bytes() == b"one\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows only")
+@pytest.mark.parametrize("operation", ["restore", "checkpoint"])
+def test_restore_refuses_a_junction_at_the_worktree_root_before_any_git_command(lo, monkeypatch, operation):
+    import _winapi
+    ref, wt = worktree(lo)
+    tree = lo.local.checkpoint(ref, 1)
+    real_dir = wt.with_name(wt.name + "-moved")
+    wt.rename(real_dir)
+    _winapi.CreateJunction(str(real_dir), str(wt))
+    put(real_dir / "notes.txt", "later\n")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a Git command ran before the worktree was verified")
+
+    try:
+        with monkeypatch.context() as scoped:
+            for name in ("git", "git_bytes", "_index_git"):
+                scoped.setattr(lm, name, forbidden)
+            with pytest.raises(lm.RestoreRefused):
+                getattr(lo.local, operation)(ref, tree if operation == "restore" else 2)
+        assert (real_dir / "notes.txt").read_bytes() == b"later\n"
+    finally:
+        wt.rmdir()  # drop the junction, not its target
+        real_dir.rename(wt)
+
+
+def test_restore_refuses_a_worktree_that_is_not_the_sessions_own(lo):
+    ref, wt = worktree(lo)
+    tree = lo.local.checkpoint(ref, 1)
+    other = SimpleNamespace(project_id=ref.project_id, session_id=str(uuid.uuid4()), path=ref.path, branch=ref.branch)
+    with pytest.raises(lm.RestoreRefused, match="not a session worktree"):
+        lo.local.restore(other, tree)
+    elsewhere = SimpleNamespace(project_id=ref.project_id, session_id=ref.session_id, path=str(lo.repo),
+                                branch=ref.branch)
+    with pytest.raises(lm.RestoreRefused, match="not a session worktree"):
+        lo.local.restore(elsewhere, tree)
+    # a worktree whose branch is no longer the session's own is not trusted either
+    git(["checkout", "-q", "-b", "other"], cwd=wt)
+    with pytest.raises(lm.RestoreRefused, match="session branch"):
+        lo.local.restore(ref, tree)
+    with pytest.raises(lm.RestoreRefused, match="session branch"):
+        lo.local.checkpoint(ref, 2)
+
+
+def test_restore_refuses_a_leaf_symlink_without_touching_its_target(lo):
+    ref, wt = worktree(lo)
+    tree = lo.local.checkpoint(ref, 1)
+    outside = lo.tmp / "outside.txt"
+    outside.write_bytes(b"outside\n")
+    os.chmod(outside, 0o444)  # read-only: the old code cleared this on the target before unlinking
+    try:
+        os.symlink(outside, wt / "link.txt")
+    except OSError:
+        pytest.skip("symbolic links need a privilege this account does not have")
+    attrs = os.stat(outside).st_file_attributes
+    with pytest.raises(lm.RestoreRefused, match="link inside the worktree"):
+        lo.local.restore(ref, tree)
+    assert os.stat(outside).st_file_attributes == attrs and outside.read_bytes() == b"outside\n"
+    assert (wt / "link.txt").is_symlink()
+
+
+def test_any_reparse_point_is_a_link():
+    plain = SimpleNamespace(st_mode=0o100644, st_file_attributes=0x20)
+    mount = SimpleNamespace(st_mode=0o100644, st_file_attributes=0x400)  # FILE_ATTRIBUTE_REPARSE_POINT: any tag
+    assert not lm._reparse(plain) and lm._reparse(mount)
+    assert lm._reparse(SimpleNamespace(st_mode=0o120000, st_file_attributes=0))
+
+
+def test_restore_never_overwrites_a_file_that_became_ignored(lo):
+    ref, wt = worktree(lo)
+    put(wt / "notes.txt", "older bytes\n")
+    tree = lo.local.checkpoint(ref, 1)
+    put(lo.repo / ".git/info/exclude", "notes.txt\n")  # now ignored (and still untracked)
+    put(wt / "notes.txt", "newer bytes, now ignored\n")
+    before, state = files_of(wt), wt_state(wt)
+    with pytest.raises(lm.RestoreRefused, match="ignores is in the way: notes.txt"):
+        lo.local.restore(ref, tree)
+    assert files_of(wt) == before and wt_state(wt) == state
+    assert (wt / "notes.txt").read_bytes() == b"newer bytes, now ignored\n"
+
+
+def test_a_failed_checkout_puts_every_file_back(lo, monkeypatch):
+    ref, wt = worktree(lo)
+    put(wt / "src/keep.py", "keep\n")
+    put(wt / "src/gone.py", "gone\n")
+    put(wt / "src/edit.py", "old\n")
+    tree = lo.local.checkpoint(ref, 1)
+    (wt / "src/gone.py").unlink()  # a deletion the restore would undo (written)...
+    put(wt / "src/edit.py", "new\n")
+    put(wt / "src/extra.py", "extra\n")  # ...and an added file it would remove
+    put(wt / "pyproject.toml", "[project]\nname='changed'\n")
+    os.chmod(wt / "src/extra.py", 0o444)  # read-only files come back read-only
+    before, state = files_of(wt), wt_state(wt)
+    real = lm._index_git
+
+    def writes_then_fails(args, **kwargs):
+        out = real(args, **kwargs)
+        if args[0] == "checkout-index":
+            raise GitError("disk full")  # after the files were written
+        return out
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(lm, "_index_git", writes_then_fails)
+        with pytest.raises(lm.RestoreUndone):
+            lo.local.restore(ref, tree)
+    assert files_of(wt) == before and wt_state(wt) == state
+    assert not os.access(wt / "src/extra.py", os.W_OK)
+    # the same restore then works
+    assert lo.local.restore(ref, tree) == (3, 1)
+    assert (wt / "src/gone.py").read_bytes() == b"gone\n" and not (wt / "src/extra.py").exists()
+
+
+def test_a_failed_checkout_that_cannot_be_undone_says_so(lo, monkeypatch):
+    ref, wt = worktree(lo)
+    put(wt / "src/edit.py", "old\n")
+    tree = lo.local.checkpoint(ref, 1)
+    put(wt / "src/edit.py", "new\n")
+    real = lm._index_git
+
+    def fails(args, **kwargs):
+        if args[0] == "checkout-index":
+            raise GitError("x")
+        return real(args, **kwargs)
+
+    real_copy = lm.shutil.copy2
+
+    def copy_back_fails(source, target, **kwargs):
+        if "vf-undo" in str(source):  # the undo copy, not the save
+            raise OSError("locked")
+        return real_copy(source, target, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(lm, "_index_git", fails)
+        scoped.setattr(lm.shutil, "copy2", copy_back_fails)
+        with pytest.raises(lm.RestoreFailed) as caught:
+            lo.local.restore(ref, tree)
+    assert not isinstance(caught.value, (lm.RestoreUndone, lm.RestoreRefused))
+
+
+@pytest.mark.parametrize("label", [0, -1, True, "1", "../x", 1.0, None])
+def test_snapshot_label_must_be_a_positive_integer(lo, label):
+    ref, wt = worktree(lo)
+    with pytest.raises(ValueError):
+        lm.snapshot(wt, ref.session_id, label)
+    assert git(["for-each-ref", "refs/vf/"], cwd=lo.repo).strip() == ""
+
+
+def test_snapshot_updates_exactly_the_named_ref_and_a_failure_keeps_the_others(lo, monkeypatch):
+    ref, wt = worktree(lo)
+    first = lo.local.checkpoint(ref, 1)
+    refs = git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/vf/"], cwd=lo.repo)
+    # a symbolic ref at the named place is replaced, never followed to the branch it names
+    main = git(["rev-parse", "refs/heads/main"], cwd=lo.repo).strip()
+    git(["symbolic-ref", f"refs/vf/checkpoints/{ref.session_id}/5", "refs/heads/main"], cwd=lo.repo)
+    put(wt / "src/n.py", "n\n")
+    tree = lo.local.checkpoint(ref, 5)
+    assert git(["rev-parse", "refs/heads/main"], cwd=lo.repo).strip() == main
+    assert git(["rev-parse", f"refs/vf/checkpoints/{ref.session_id}/5"], cwd=lo.repo).strip() == tree
+    # a failed ref update leaves the existing refs as they were and no lock file behind
+    refs = git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/vf/"], cwd=lo.repo)
+    real = lm.git
+
+    def failing(args, **kwargs):
+        if args[0] == "update-ref":
+            raise GitError("git update-ref failed (128)")
+        return real(args, **kwargs)
+
+    put(wt / "src/m.py", "m\n")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(lm, "git", failing)
+        with pytest.raises(GitError):
+            lo.local.checkpoint(ref, 6)
+    assert git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/vf/"], cwd=lo.repo) == refs
+    assert git(["rev-parse", f"refs/vf/checkpoints/{ref.session_id}/1"], cwd=lo.repo).strip() == first
+    assert not list((lo.repo / ".git").rglob("*.lock"))
+
+
+def test_a_failed_snapshot_removes_its_temporary_index_and_leaves_the_real_one(lo, monkeypatch):
+    ref, wt = worktree(lo)
+    folders = []
+    real_dir = lm.tempfile.TemporaryDirectory
+
+    def tracked(*args, **kwargs):
+        made = real_dir(*args, **kwargs)
+        folders.append(made.name)
+        return made
+
+    real = lm._index_git
+    state = wt_state(wt)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(lm.tempfile, "TemporaryDirectory", tracked)
+        scoped.setattr(lm, "_index_git", lambda args, **kw: (_ for _ in ()).throw(GitError("x"))
+                       if args[0] == "write-tree" else real(args, **kw))
+        with pytest.raises(GitError):
+            lo.local.checkpoint(ref, 1)
+    assert folders and not any(Path(f).exists() for f in folders)
+    assert wt_state(wt) == state and git(["for-each-ref", "refs/vf/"], cwd=lo.repo).strip() == ""
+
+
+def test_safe_relative_refuses_windows_aliases():
+    for bad in ("aux", "src/CON.txt", "nul.md", "src/com1", "a/trail. ", "a/dot.", "a/space ", ".git.", "x/.git /y",
+                "GIT~1/config", "src/lpt3.log"):
+        assert not lm._safe_relative(bad), bad
+    for good in ("src/a.py", "docs/aux_notes.md", ".github/x.yml", "src/console.py", "a b/c d.txt"):
+        assert lm._safe_relative(good), good
+
+
+def test_a_leaf_reported_as_a_reparse_point_is_refused_before_anything_changes(lo, monkeypatch):
+    """The same guard as the symlink test, without needing the privilege to create a symlink."""
+    ref, wt = worktree(lo)
+    tree = lo.local.checkpoint(ref, 1)
+    put(wt / "leaf.txt", "later\n")  # not in the checkpoint: the restore would remove it
+    real = lm._info
+    link = SimpleNamespace(st_mode=0o100644, st_file_attributes=0x400)
+    before, state = files_of(wt), wt_state(wt)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(lm, "_info", lambda p: link if p.name == "leaf.txt" else real(p))
+        with pytest.raises(lm.RestoreRefused, match="link inside the worktree"):
+            lo.local.restore(ref, tree)
+    assert files_of(wt) == before and wt_state(wt) == state

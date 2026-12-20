@@ -1,6 +1,7 @@
 """Interactive human sessions over the existing supervised session runtime."""
 import asyncio
 import json
+import logging
 import threading
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -8,14 +9,15 @@ from subprocess import TimeoutExpired
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import Field, ValidationError
+from pydantic import Field, StrictInt, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import database as db
+from . import audit, database as db
 from .adapters.base import EFFORTS
 from .attachments import MAX_BASE64, AttachmentError
 from .chat import guard
+from .execution import OPERATOR
 from .gitsafe import GitError, git_bytes
 from .scope import matches, normalize as normalize_path, protected
 from .secretscan import find_secret
@@ -23,6 +25,9 @@ from .worker import REV, UUID
 from .planning import Key, Strict
 from .sessions import KEPT, MODES, UNCHECKED, SessionError, SessionManager
 from .telemetry import accumulate, normalize
+
+
+log = logging.getLogger(__name__)
 
 
 class Start(Strict):
@@ -52,7 +57,7 @@ class End(Strict):
 
 
 class Rewind(Strict):
-    checkpoint: int = Field(ge=1, le=100_000)
+    checkpoint: StrictInt = Field(ge=1, le=100_000)  # no booleans, numeric strings or floats
 
 
 @dataclass
@@ -138,6 +143,17 @@ def router(engine):
     api = APIRouter(prefix="/api/projects/{project_id}/sessions", dependencies=[Depends(guard)])
     operations: dict[str, Operation] = {}
     lock = threading.Lock()
+
+    def audited(action, project_id, sid, data):
+        """Operator audit entry for a committed action; a failed append is flagged, not raised."""
+        try:
+            audit.record(engine, action=action, actor=OPERATOR, project_id=project_id,
+                         subject_type="session", subject_id=sid, data=data)
+        except Exception as exc:  # noqa: BLE001 - the rewind itself has already happened
+            log.error("audit record failed after commit: action=%s project_id=%s subject_id=%s (%s)",
+                      action, project_id, sid, type(exc).__name__)
+            return {"audit_record_failed": True}
+        return {}
 
     def project(request: Request, project_id: str):
         spec = request.app.state.active.get(project_id)
@@ -293,10 +309,17 @@ def router(engine):
             idle(sid)  # refused while a turn or another operation runs
             operations[sid] = Operation()
         try:
-            return manager.rewind(sid, data.checkpoint)
+            result = manager.rewind(sid, data.checkpoint)
+            return {**result, **audited("workbench.rewind", project_id, sid,
+                                        dict(checkpoint=data.checkpoint, restored=result["restored"],
+                                             removed=result["removed"], before=result["before"], outcome="done"))}
         except SessionError as exc:
             if exc.code == "checkpoint":
                 raise HTTPException(404, dict(code=exc.code, detail=exc.detail)) from None
+            # Every rewind that got as far as trying is recorded, with whether files may have changed.
+            audited("workbench.rewind_failed", project_id, sid,
+                    dict(checkpoint=data.checkpoint, code=exc.code, outcome="failed",
+                         files_changed={True: "possibly", False: "no"}.get(exc.changed, "unknown")))
             fail(exc)
         finally:
             with lock:
