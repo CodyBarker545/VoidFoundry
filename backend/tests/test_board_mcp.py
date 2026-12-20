@@ -17,6 +17,15 @@ from backend.tests.test_local import Sent, local_ctx
 SERVER = Path(board_mcp.__file__).resolve()
 
 
+@pytest.fixture(autouse=True)
+def home(monkeypatch, tmp_path):
+    """Never the real home: the adapter reads the operator's Claude config to see if the board name is taken."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    return tmp_path / "home"
+
+
 class Server:
     def __init__(self):
         self.process = subprocess.Popen([sys.executable, "-I", "-S", str(SERVER)], stdin=subprocess.PIPE,
@@ -130,7 +139,7 @@ def start_argv(local):
 def test_argv_has_the_foundry_server_in_local_mode_only():
     argv = start_argv(local=True)
     config = json.loads(argv[argv.index("--mcp-config") + 1])
-    assert config == dict(mcpServers=dict(foundry=dict(command=sys.executable, args=["-I", "-S", str(SERVER)])))
+    assert config == dict(mcpServers={"void_foundry_board": dict(command=sys.executable, args=["-I", "-S", str(SERVER)])})
     assert config == json.loads(board_config()) and "--strict-mcp-config" not in argv  # operator servers still load
     assert "--mcp-config" not in start_argv(local=False)
 
@@ -148,16 +157,16 @@ def permission(tool, data, mode="ask", local=True, answer="deny"):
 
 
 def test_board_tools_are_allowed_without_asking_in_every_mode():
-    assert BOARD_TOOLS == {"mcp__foundry__show_on_board", "mcp__foundry__show_comparison"}
+    assert BOARD_TOOLS == {"mcp__void_foundry_board__show_on_board", "mcp__void_foundry_board__show_comparison"}
     for mode in ("plan", "ask", "auto"):
         for tool in BOARD_TOOLS:
             seen, behavior = permission(tool, dict(title="x", text="t"), mode=mode)
             assert (seen, behavior) == ([], "allow"), (mode, tool)
     seen, behavior = permission("mcp__blender__render", dict(scene="x"), answer="deny")  # other tools still ask
     assert [k for k, _ in seen] == ["mcp"] and behavior == "deny"
-    seen, behavior = permission("mcp__foundry__other_tool", {}, answer="deny")
+    seen, behavior = permission("mcp__void_foundry_board__other_tool", {}, answer="deny")
     assert [k for k, _ in seen] == ["mcp"] and behavior == "deny"
-    seen, behavior = permission("mcp__foundry__show_on_board", dict(title="x", text="t"), local=False)
+    seen, behavior = permission("mcp__void_foundry_board__show_on_board", dict(title="x", text="t"), local=False)
     assert behavior == "deny"  # isolated mode has no Foundry tool and no special allowance
 
 
@@ -185,7 +194,7 @@ def posted(calls):
 
 
 def test_board_posted_has_only_validated_fields_and_nothing_for_invalid_input():
-    on, cmp = "mcp__foundry__show_on_board", "mcp__foundry__show_comparison"
+    on, cmp = "mcp__void_foundry_board__show_on_board", "mcp__void_foundry_board__show_comparison"
     got, result = posted([
         (on, dict(title="Render", path="out/a.png", kind="image"), False),
         (on, dict(title="Note", text="hi"), False),
@@ -206,3 +215,49 @@ def test_board_posted_has_only_validated_fields_and_nothing_for_invalid_input():
     adapter, ctx, worker, _ = setup(ClaudeAdapter)
     worker.incoming = stream([(on, dict(title="x", text="t"), False)])
     assert not [e for e in list(adapter.start(ctx)) + list(adapter.turn(ctx, "s")) if e.kind == "board.posted"]
+
+
+def started(path, home=None):
+    worker, ctx = local_ctx(ClaudeAdapter, [], path=str(path))
+    adapter = ClaudeAdapter()
+    events = list(adapter.start(ctx))
+    return adapter, ctx, worker.argv, events
+
+
+def test_the_board_tool_is_off_when_the_operator_already_has_that_name(home, tmp_path):
+    work = tmp_path / "wt"
+    work.mkdir()
+    adapter, ctx, argv, events = started(work)  # nothing defined anywhere: on
+    assert adapter.board and "--mcp-config" in argv and not [e for e in events if e.kind == "session.warning"]
+    taken = {"mcpServers": {"void_foundry_board": {"command": "x"}}}
+    other = {"mcpServers": {"blender": {"command": "x"}}}
+    places = {
+        "project file": lambda: (work / ".mcp.json").write_text(json.dumps(taken)),
+        "user top level": lambda: (home / ".claude.json").write_text(json.dumps(taken)),
+        "user project entry": lambda: (home / ".claude.json").write_text(json.dumps(
+            {"projects": {str(work).replace("\\", "/").upper(): taken, "elsewhere": other}})),
+    }
+    for name, make in places.items():
+        for stale in (work / ".mcp.json", home / ".claude.json"):
+            stale.unlink(missing_ok=True)
+        make()
+        adapter, ctx, argv, events = started(work)
+        assert not adapter.board and "--mcp-config" not in argv, name
+        warn = [e.data for e in events if e.kind == "session.warning"]
+        assert len(warn) == 1 and warn[0]["code"] == "board_tool_off", name
+        # not auto-allowed: the call goes to the approver, and nothing is recorded as a post
+        asked = []
+        ctx.decide = lambda kind, details: asked.append(kind) or "deny"
+        adapter.process = Sent()
+        adapter.permission(ctx, dict(request_id="r1", request=dict(
+            subtype="can_use_tool", tool_name="mcp__void_foundry_board__show_on_board",
+            input=dict(title="x", text="t"), tool_use_id="t1")))
+        assert asked == ["mcp"] and adapter.process.sent[-1]["response"]["response"]["behavior"] == "deny", name
+    # unrelated, missing, broken or oddly shaped config never matters and never raises
+    for stale in (work / ".mcp.json", home / ".claude.json"):
+        stale.unlink(missing_ok=True)
+    (work / ".mcp.json").write_text(json.dumps(other))
+    (home / ".claude.json").write_text("{not json")
+    assert started(work)[0].board
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": [1], "projects": {"x": 5, str(work): None}}))
+    assert started(work)[0].board

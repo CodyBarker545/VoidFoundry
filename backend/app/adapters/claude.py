@@ -2,6 +2,7 @@
 import base64
 import json
 import logging
+import os
 import sys
 import uuid
 from hashlib import sha256
@@ -26,12 +27,45 @@ TOKENS = {k: k for k in ("input_tokens", "output_tokens", "cache_creation_input_
                          "cache_read_input_tokens")}
 IMAGES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 # T-DIR-5: the platform's own board tools (backend/app/board_mcp.py); posting changes nothing in the project.
-BOARD_TOOLS = {f"mcp__foundry__{name}" for name in board_mcp.TOOLS}
+BOARD_SERVER = "void_foundry_board"  # distinctive: an operator server of the same name would inherit the auto-allow
+BOARD_PREFIX = f"mcp__{BOARD_SERVER}__"
+BOARD_TOOLS = {BOARD_PREFIX + name for name in board_mcp.TOOLS}
 
 
 def board_config() -> str:
     server = dict(command=sys.executable, args=["-I", "-S", str(Path(board_mcp.__file__).resolve())])
-    return json.dumps(dict(mcpServers=dict(foundry=server)), separators=(",", ":"))
+    return json.dumps(dict(mcpServers={BOARD_SERVER: server}), separators=(",", ":"))
+
+
+def _servers(path: Path, *keys) -> dict:
+    """The `mcpServers` object found by walking `keys` in a JSON file; {} when the file is missing,
+    unreadable, not JSON or shaped otherwise. Read-only and tolerant: a bad config never fails a session."""
+    try:
+        if path.stat().st_size > 20 * 1024 * 1024:
+            return {}
+        node = json.loads(path.read_text(encoding="utf-8"))
+        for key in keys:
+            node = node[key]
+        servers = node["mcpServers"] if isinstance(node, dict) and "mcpServers" in node else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return servers if isinstance(servers, dict) else {}
+
+
+def board_name_taken(worktree: str) -> bool:
+    """True when the worktree's `.mcp.json`, or the operator's `~/.claude.json` (top level, or the project
+    entry of this worktree), already defines a server called BOARD_SERVER."""
+    same = lambda p: str(p).replace("\\", "/").rstrip("/").lower()  # noqa: E731
+    found = [_servers(Path(worktree) / ".mcp.json")] if worktree else []
+    home = Path(os.path.expanduser("~")) / ".claude.json"
+    found.append(_servers(home))
+    try:
+        projects = json.loads(home.read_text(encoding="utf-8")).get("projects", {})
+        found.extend(v.get("mcpServers") if isinstance(v, dict) and isinstance(v.get("mcpServers"), dict) else {}
+                     for k, v in projects.items() if worktree and same(k) == same(worktree))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return any(BOARD_SERVER in servers for servers in found)
 
 
 class ClaudeAdapter(Wire):
@@ -48,6 +82,8 @@ class ClaudeAdapter(Wire):
         self.images = []
         self.early = []
         self.cli_version = None
+        self.board = True  # the platform board tool is ours (False once its name is found taken)
+        self.notices = []
 
     def control(self, subtype, **fields):
         self.sequence += 1
@@ -78,7 +114,12 @@ class ClaudeAdapter(Wire):
             settings = {"permissions": {"deny": PUSH_DENY}}
             # T-DIR-5: the Foundry board tools, added to (never replacing) the operator's MCP servers;
             # no --strict-mcp-config here. Inline JSON, so there is no file to clean up.
-            argv.extend(["--mcp-config", board_config()])
+            self.board = not board_name_taken(getattr(ctx.ref, "path", None))
+            if self.board:
+                argv.extend(["--mcp-config", board_config()])
+            else:
+                self.notices.append(event("session.warning", code="board_tool_off",
+                                          text=f"The board tool is off: an MCP server named {BOARD_SERVER} already exists."))
         else:
             require(ctx.mode != "full")
             settings = {"sandbox": {"enabled": True, "failIfUnavailable": True,
@@ -104,6 +145,8 @@ class ClaudeAdapter(Wire):
             yield event("session.resumed" if self.resume and not self.fork else "session.started",
                         provider=self.name, provider_session=self.session, model=ctx.model, mode=ctx.mode)
             yield from (e for e in self.early if e.kind == "session.cli")
+            yield from self.notices
+            self.notices.clear()
             self.early.clear()
         except Exception:
             self.abort()
@@ -136,7 +179,7 @@ class ClaudeAdapter(Wire):
             return event("provider.other", method=string(req["subtype"]), denied=True)
         tool, data = string(req["tool_name"]), req["input"]
         require(isinstance(data, dict))
-        if ctx.local and tool in BOARD_TOOLS:
+        if ctx.local and self.board and tool in BOARD_TOOLS:
             # Posting to the board changes nothing in the project: allowed without asking, in every
             # mode (Plan too). The call is still validated by the server and again before it is recorded.
             result = (dict(behavior="deny", message="Denied: the session is being cancelled") if ctx.cancel.is_set()
@@ -273,9 +316,9 @@ class ClaudeAdapter(Wire):
             yield event("tool.completed", call_id=key, status="failed" if failed else "completed")
             if not failed and tool in ("edit", "write"):
                 yield event("file.changed", path=relative(ctx, data["file_path"]), change=tool)
-            if not failed and ctx.local and name in BOARD_TOOLS:
+            if not failed and ctx.local and self.board and name in BOARD_TOOLS:
                 try:  # only validated fields; a call the server refused already told the agent
-                    yield event("board.posted", **board_mcp.validate_call(name.removeprefix("mcp__foundry__"), data))
+                    yield event("board.posted", **board_mcp.validate_call(name.removeprefix(BOARD_PREFIX), data))
                 except ValueError:
                     pass
 

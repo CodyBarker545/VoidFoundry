@@ -342,7 +342,7 @@ def test_same_request_cap_on_both_sides(rig, monkeypatch):
     assert "agentic turns, not API requests" in report["notes"][0]
 
 
-def test_capped_adapter_argv_matches_the_plan_template(monkeypatch):
+def test_capped_adapter_argv_matches_the_plan_template(monkeypatch, tmp_path):
     """The real adapter plus the cap builds exactly the argv the plan shows (session id aside)."""
     from types import SimpleNamespace
     from backend.app.adapters.wire import Wire
@@ -353,6 +353,8 @@ def test_capped_adapter_argv_matches_the_plan_template(monkeypatch):
         raise RuntimeError("stop before any process")
 
     monkeypatch.setattr(Wire, "launch", capture)
+    monkeypatch.setenv("HOME", str(tmp_path))  # the adapter looks for a taken board-tool name in the home config
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     adapter = cmp.CappedClaudeAdapter(4)
     sid = "12345678-1234-5678-1234-567812345678"
     ctx = SimpleNamespace(mode="auto", mode_ceiling="auto", local=True, model="claude-test-model", effort=None,
