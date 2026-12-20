@@ -4,7 +4,7 @@ import { DiffModeEnum, DiffView } from "@git-diff-view/react";
 import "@git-diff-view/react/styles/diff-view.css";
 import { Component, useEffect, useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Box, Columns2, EyeOff, FileDiff, FileText, GripVertical, Image as ImageIcon, Maximize2, MessageSquarePlus, StickyNote, X, Code } from "lucide-react";
+import { Box, Columns2, EyeOff, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon, Maximize2, MessageSquarePlus, StickyNote, X, Code } from "lucide-react";
 import Markdown from "../Markdown";
 import { isAgentPost, isFileBacked, itemPath, type BoardItem, type ItemKind } from "./api";
 import { unifiedDiff } from "./diff";
@@ -34,7 +34,7 @@ ModelViewerElement.ktx2TranscoderLocation = "/board-assets/basis/";
 export const NOT_AVAILABLE = "File not available";
 
 /** The file bytes of a file-backed item, fetched with the guard header; `missing` while the route is absent. */
-function useFile(url: string | null, binary: boolean) {
+export function useFile(url: string | null, binary: boolean) {
   const [state, setState] = useState<{ text?: string; blobUrl?: string; missing?: boolean }>({});
   useEffect(() => {
     if (!url) return;
@@ -81,12 +81,12 @@ function diffFileName(text: string, fallback: string) {
   return text.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? fallback;
 }
 
-function Missing() { return <p className="bd-missing muted">{NOT_AVAILABLE}</p>; }
-const Loading = () => <p className="bd-missing muted">Loading…</p>;
+export function Missing() { return <p className="bd-missing muted">{NOT_AVAILABLE}</p>; }
+export const Loading = () => <p className="bd-missing muted">Loading…</p>;
 
 export const TEXT_MAX = 1024 * 1024;
 
-function DiffText({ text, fallback, enlarged }: { text: string; fallback: string; enlarged?: boolean }) {
+export function DiffText({ text, fallback, enlarged }: { text: string; fallback: string; enlarged?: boolean }) {
   const fileName = diffFileName(text, fallback);
   return <div className="bd-diff"><DiffView
     data={{ oldFile: { fileName }, newFile: { fileName }, hunks: [text] }}
@@ -233,7 +233,7 @@ class Safe extends Component<{ children: ReactNode }, { failed: boolean }> {
   render() { return this.state.failed ? <p className="bd-missing muted">Can't show this item</p> : this.props.children; }
 }
 
-function Body({ children }: { children: ReactNode }) {
+export function Body({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = ref.current;
@@ -250,9 +250,9 @@ function Body({ children }: { children: ReactNode }) {
 const turnLabel = (item: BoardItem) => ((item.origin === "auto" || item.origin === "agent") && item.source.turn != null ? `Turn ${item.source.turn}` : null);
 const AgentBadge = ({ item }: { item: BoardItem }) => (isAgentPost(item) ? <span className="bd-agent" title="The agent put this on the board">Posted by agent</span> : null);
 
-export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, onEnlarge, onHide, onSend }: {
+export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, onEnlarge, onHide, onSend, onHistory }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; fresh?: boolean;
-  onEnlarge: () => void; onHide: () => void; onSend?: () => void;
+  onEnlarge: () => void; onHide: () => void; onSend?: () => void; onHistory?: () => void;
 }) {
   const turn = turnLabel(item);
   return (
@@ -268,7 +268,9 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
           onDragStart={(e) => { e.dataTransfer.setData(ITEM_DRAG_TYPE, item.id); e.dataTransfer.effectAllowed = "copy"; }}><GripVertical size={12} /></span>}
         {onSend && <button type="button" className="bd-btn" aria-label={`Send ${item.title} to chat`} title="Send to chat"
           onPointerDown={(e) => e.stopPropagation()} onClick={onSend}><MessageSquarePlus size={12} /></button>}
-        <button type="button" className={"bd-btn" + (onSend ? "" : " bd-first")} aria-label={`Enlarge ${item.title}`} title="Enlarge"
+        {onHistory && <button type="button" className={"bd-btn" + (onSend ? "" : " bd-first")} aria-label={`History of ${item.title}`} title="History"
+          onPointerDown={(e) => e.stopPropagation()} onClick={onHistory}><HistoryIcon size={12} /></button>}
+        <button type="button" className={"bd-btn" + (onSend || onHistory ? "" : " bd-first")} aria-label={`Enlarge ${item.title}`} title="Enlarge"
           onPointerDown={(e) => e.stopPropagation()} onClick={onEnlarge}><Maximize2 size={12} /></button>
         <button type="button" className="bd-btn" aria-label={`Hide ${item.title}`} title="Hide"
           onPointerDown={(e) => e.stopPropagation()} onClick={onHide}><EyeOff size={12} /></button>
@@ -279,8 +281,10 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
 }
 
 /** Full-screen viewer over everything. Esc (handled by the board) or the close button closes it. */
-export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose }: {
+export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose, onHistory, wrap }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; onClose: () => void;
+  /** Toggles the history panel; `wrap` puts that panel (when open) around the item body. */
+  onHistory?: () => void; wrap?: (body: ReactNode) => ReactNode;
 }) {
   const turn = turnLabel(item);
   return createPortal(
@@ -294,9 +298,10 @@ export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null
           <AgentBadge item={item} />
           <span className="bd-kind">{KIND_LABEL[item.kind]}</span>
           <span className="bd-hint">Esc to close</span>
+          {onHistory && <button type="button" className="bd-btn" aria-label={`History of ${item.title}`} title="History" onClick={onHistory}><HistoryIcon size={14} /></button>}
           <button type="button" className="bd-btn" aria-label="Close" onClick={onClose}><X size={14} /></button>
         </div>
-        <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} enlarged /></Body>
+        {(wrap ?? ((body: ReactNode) => body))(<Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} enlarged /></Body>)}
       </div>
     </div>, document.body);
 }
