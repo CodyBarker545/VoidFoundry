@@ -39,9 +39,10 @@ function useNarrow() {
 
 const CHAT_WIDTH = "vf.chatWidth";
 const CHAT_MIN = 320;
-const chatMax = (vw: number) => Math.max(CHAT_MIN, Math.min(900, vw * 0.7));
+// The dock (sessions list when shown, plus gaps) takes 296 px, or 24 px without the list; the chat gets the rest of 70%.
+const chatMax = (vw: number, listHidden: boolean) => Math.max(CHAT_MIN, Math.min(900, vw * 0.7 - (listHidden ? 24 : 296)));
 const chatDefault = (vw: number) => Math.min(440, vw * 0.45); // the stylesheet default, min(440px, 45vw)
-function useChatWidth() {
+function useChatWidth(listHidden: boolean) {
   const [stored, setStored] = useState<number | null>(() => {
     const n = Number(localStorage.getItem(CHAT_WIDTH));
     return Number.isFinite(n) && n > 0 ? n : null;
@@ -52,10 +53,13 @@ function useChatWidth() {
     window.addEventListener("resize", sync);
     return () => window.removeEventListener("resize", sync);
   }, []);
-  const min = CHAT_MIN, max = chatMax(vw);
+  const min = CHAT_MIN, max = chatMax(vw, listHidden);
   const width = Math.min(max, Math.max(min, stored ?? chatDefault(vw)));
-  function set(next: number | null) {
-    if (next === null) localStorage.removeItem(CHAT_WIDTH); else localStorage.setItem(CHAT_WIDTH, String(Math.round(next)));
+  /** Live while dragging; the width is written to localStorage only when final (release, key press, reset). */
+  function set(next: number | null, final = true) {
+    if (final) {
+      if (next === null) localStorage.removeItem(CHAT_WIDTH); else localStorage.setItem(CHAT_WIDTH, String(Math.round(next)));
+    }
     setStored(next === null ? null : Math.round(next));
   }
   return { width, min, max, custom: stored !== null, set };
@@ -81,7 +85,7 @@ export function SessionScreen({ projectId }: { projectId: string }) {
     const saved = localStorage.getItem(HIDDEN);
     return saved === null ? window.innerWidth < 1100 : saved === "1";
   });
-  const chat = useChatWidth();
+  const chat = useChatWidth(hidden);
   const [boardView, setBoardView] = useState(false);
   function hide(value: boolean) {
     localStorage.setItem(HIDDEN, value ? "1" : "0");
