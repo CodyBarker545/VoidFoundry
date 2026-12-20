@@ -153,7 +153,7 @@ test("new: an existing folder blocks, and an unknown error code shows the server
 
 test("refused files and problems are shown in words and block Add", async () => {
   preview = gitPreview({ git: null, refused_files: ["secrets/.env", "big.bin"], overlaps: ["D:\\SoftwareEng\\VoidFoundry"],
-    problems: ["no_git", "refused_files", "overlap", "foundry_checkout", "weird_code"] });
+    problems: ["no_git", "refused_files", "overlap", "foundry_checkout", "too_large", "weird_code"] });
   const dlg = await open("Link folder");
   type("Folder path", "D:\\X\\bad");
   fireEvent.click(screen.getByRole("button", { name: "Preview" }));
@@ -161,7 +161,8 @@ test("refused files and problems are shown in words and block Add", async () => 
   expect(within(refused).getAllByRole("listitem").map(li => li.textContent)).toEqual(["secrets/.env", "big.bin"]);
   expect(within(dlg).getByText("That folder overlaps Void Foundry, its workspace folder, or another project.")).toBeTruthy();
   expect(within(dlg).getByText("The folder cannot be added (weird_code).")).toBeTruthy();
-  expect(within(dlg).getByText("This folder is a copy of Void Foundry's own code and cannot be added as a project.")).toBeTruthy();
+  expect(within(dlg).getByText("This folder is a copy of Void Foundry's own code (or a shallow clone of it) and cannot be added as a project. Use a full clone.")).toBeTruthy();
+  expect(within(dlg).getByText("This folder has too much data to check (over 512 MB of files). Pick a smaller folder or add a .gitignore for large files.")).toBeTruthy();
   // The visible label names the input even though it has a placeholder.
   expect((screen.getByRole("textbox", { name: "Folder path" }) as HTMLInputElement).id).toBe("ap-path");
   expect(screen.queryByRole("button", { name: "Add project" })).toBeTruthy();
