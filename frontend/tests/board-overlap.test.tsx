@@ -51,6 +51,7 @@ const note = (id: string, x: number, z: number, extra: Record<string, unknown> =
   x, y: 20, width: 300, height: 200, z, hidden: false, created_at: "2026-12-19T10:00:0" + z, updated_at: "", ...extra,
 });
 let open: any[] = [];
+const readPdfBytes = vi.fn(async () => new TextEncoder().encode("%PDF-1.4").buffer);
 const res = (status: number, data: unknown = {}) => ({ ok: status < 300, status, json: async () => data, text: async () => "", blob: async () => new Blob() });
 
 beforeAll(() => {
@@ -59,7 +60,7 @@ beforeAll(() => {
     if (url === B && method === "GET") return res(200, { scene: [], viewport: null, revision: 1, items: [...open], closed_count: 0 });
     if (url === B + "/scene" && method === "PUT") return res(200, { revision: 2 });
     if (url.startsWith(B + "/items/") && method === "PATCH") return res(200, { ...open.find((i) => url.endsWith("/" + i.id)), ...JSON.parse(init.body) });
-    if (url.includes("/uploads/")) return { ...res(200), arrayBuffer: async () => new TextEncoder().encode("%PDF-1.4").buffer };
+    if (url.includes("/uploads/")) return { ...res(200), arrayBuffer: readPdfBytes };
     throw new Error("Unexpected request " + method + " " + url);
   });
 });
@@ -85,14 +86,27 @@ test("clipPath keeps the uncovered part of a card as disjoint pieces", () => {
   expect(two).toBe('path("M75 0h25v100h-25z")');
 });
 
-test("a card with an iframe (a PDF) is never clipped, which would blank Chrome's viewer: it is inert as a whole while covered", async () => {
+test("a covered PDF card is inert without clipping before and after its iframe mounts", async () => {
+  let finishPdf!: (bytes: ArrayBuffer) => void;
+  const pendingBytes = new Promise<ArrayBuffer>((resolve) => { finishPdf = resolve; });
+  readPdfBytes.mockClear().mockReturnValueOnce(pendingBytes);
   open = [note("low", 10, 0, { kind: "document", content: { upload: "a".repeat(64), media_type: "application/pdf", name: "check.pdf", bytes: 5 } }), note("high", 150, 1)];
-  await mount();
-  expect(h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""))).toEqual(["low", "high"]); // high is on top
+  const expectCoveredPdf = () => {
+    expect(card("low").hasAttribute("data-covered-whole")).toBe(true);
+    expect(card("low").style.getPropertyValue("clip-path")).toBe("");
+    expect(covered("low")).toBe(false);
+  };
+  try {
+    await mount();
+    expect(h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""))).toEqual(["low", "high"]); // high is on top
+    await waitFor(() => expect(readPdfBytes).toHaveBeenCalledOnce());
+    expect(card("low").querySelector("iframe.bd-pdf")).toBeNull();
+    await waitFor(expectCoveredPdf);
+  } finally {
+    finishPdf(new TextEncoder().encode("%PDF-1.4").buffer);
+  }
   await waitFor(() => expect(card("low").querySelector("iframe.bd-pdf")).toBeTruthy());
-  await waitFor(() => expect(card("low").hasAttribute("data-covered-whole")).toBe(true));
-  expect(card("low").style.getPropertyValue("clip-path")).toBe("");   // no clip on an ancestor of the PDF
-  expect(covered("low")).toBe(false);
+  expectCoveredPdf();
   expect(card("high").hasAttribute("data-covered-whole") || covered("high")).toBe(false); // the top card gets the press anywhere
   // moved clear: the PDF card is whole again (and, having no clip ever, was never made to repaint)
   act(() => { h.els = h.els.map((e: any) => e.link?.endsWith("high") ? { ...e, x: 900, version: e.version + 1 } : e); h.force(); h.props.onChange(h.els, h.app); });

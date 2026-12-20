@@ -14,7 +14,7 @@ import {
   type BoardData, type BoardItem, type ClosedRow, type ItemPatch, type Viewport,
 } from "./api";
 import { deliver, referenceText, useReferenceBridge, type BoardReference } from "../shell/reference";
-import { EnlargedItem, ItemCard, KIND_ICON, type LayerOp } from "./viewers";
+import { documentType, EnlargedItem, ItemCard, KIND_ICON, type LayerOp } from "./viewers";
 import { HistoryLayout } from "./History";
 import "./board.css";
 
@@ -596,12 +596,15 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     if (!board || !root) return;
     const cards = board.getSceneElements().filter(isCard);
     for (const [i, c] of cards.entries()) {
-      const el = root.querySelector<HTMLElement>(`.bd-card[data-item-id="${itemIdOf(c.link)}"]`);
+      const id = itemIdOf(c.link);
+      if (!id) continue;
+      const el = root.querySelector<HTMLElement>(`.bd-card[data-item-id="${id}"]`);
       if (!el) continue;
       const above = coveredBy(c, cards.slice(i + 1));
-      // A card with an iframe (a PDF) is never clipped: Chrome's PDF viewer stops painting under a clipped ancestor and stays blank.
-      // It is inert as a whole while anything covers it instead (board.css): it cannot be scrolled then, but it paints and drags.
-      const framed = el.querySelector("iframe") !== null;
+      // Chrome's PDF viewer stays blank under a clipped ancestor, so apply whole-card overlap even while the PDF loads.
+      const item = items.current.get(id);
+      const framed = item?.kind === "document" && isFileBacked(item) && documentType(item) === "pdf"
+        && !item.content.deleted && !isMinimized(item);
       const key = above.map((r) => r.join(",")).join(";") + (framed ? "|frame" : "");
       if (el.dataset.coveredKey === key) continue;
       el.dataset.coveredKey = key;
