@@ -31,10 +31,12 @@ from hashlib import file_digest
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
+from .board_mcp import safe_relative as board_relative
 from .gitsafe import GitError, git, git_bytes, git_env, head, safe_args
 from .local_models import LocalModelRoute
 from .policy import WORKSPACES, checked
 from .repo_state import DIFF_ARGS, drop_eol_only, parse_status_z, same_content_after_eol
+from .scope import matches as scope_matches, protected as scope_protected
 from .worker import (ENV_KEEP, MAX_LINE, REV, UUID, WorkerStatus, WorkspaceRef, _WslProcess, check_args)
 
 WORKTREES = WORKSPACES / "worktrees"
@@ -189,6 +191,13 @@ class LocalWorker:
         if self.model_routes.keys() - self.registered_commands.keys():
             raise ValueError("model routes require registered commands")
         self.lock = threading.Lock()
+        self._session_locks: dict[str, threading.Lock] = {}
+
+    def session_lock(self, session_id: str) -> threading.Lock:
+        """One lock per session: a session's checkpoint, rewind and discard never overlap, while another
+        session's work (or workspace creation, under `self.lock`) is never blocked by a slow snapshot."""
+        with self.lock:
+            return self._session_locks.setdefault(session_id, threading.Lock())
 
     def status(self) -> WorkerStatus:
         ok = shutil.which("git") is not None
@@ -316,14 +325,18 @@ class LocalWorker:
 
     # ------------------------------------------------------------ checkpoints (T-WB-1)
     def checkpoint(self, ref, label) -> str:
-        return snapshot(Path(ref.path), ref.session_id, label)
+        path = Path(ref.path)
+        with self.session_lock(ref.session_id):
+            verify_worktree(path, ref.project_id, ref.session_id, ref.branch, self._root(ref))
+            return snapshot(path, ref.session_id, label)
 
     def changed_files(self, ref, old_tree, new_tree) -> int:
         return changed_count(Path(ref.path), old_tree, new_tree)
 
-    def restore(self, ref, tree) -> tuple[int, int]:
-        with self.lock:
-            return restore_tree(Path(ref.path), tree)
+    def restore(self, ref, tree, deny=()) -> tuple[int, int]:
+        with self.session_lock(ref.session_id):
+            return restore_tree(Path(ref.path), tree, project_id=ref.project_id, session_id=ref.session_id,
+                                branch=ref.branch, project_root=self.roots.get(ref.project_id), deny=tuple(deny))
 
     def drop_checkpoints(self, ref) -> None:
         drop_checkpoints(self._root(ref), ref.session_id)
@@ -389,7 +402,7 @@ class LocalWorker:
             drop_checkpoints(root, ref.session_id)
         except (OSError, GitError, subprocess.SubprocessError):
             pass  # a leftover ref only pins objects; the worktree and branch are still removed
-        with self.lock:
+        with self.session_lock(ref.session_id), self.lock:
             # Junctions (asset links, or any an agent made) are unlinked first, so nothing below
             # can follow them into live folders.
             if path.is_dir():
@@ -449,8 +462,14 @@ class RestoreRefused(RestoreFailed):
     """A guard refused the rewind before any file was touched: nothing changed."""
 
 
+class RestoreUndone(RestoreFailed):
+    """The restore failed part way and every file it had touched was put back: nothing changed."""
+
+
 def _index_git(args, *, cwd, index, input=None, timeout=300) -> bytes:
-    proc = subprocess.run(["git", *safe_args(), *args], cwd=cwd, env={**git_env(), "GIT_INDEX_FILE": str(index)},
+    # --no-replace-objects: a replacement ref must not change what a checkpoint or rewind reads or writes.
+    proc = subprocess.run(["git", *safe_args(), "--no-replace-objects", *args], cwd=cwd,
+                          env={**git_env(), "GIT_INDEX_FILE": str(index)},
                           input=input, capture_output=True, timeout=timeout,
                           creationflags=subprocess.CREATE_NO_WINDOW)
     if proc.returncode != 0:
@@ -475,75 +494,305 @@ def snapshot(path: Path, session_id: str, label) -> str:
     """Snapshot the worktree and pin it as refs/vf/checkpoints/<session id>/<label>."""
     if not UUID.fullmatch(session_id):
         raise ValueError("invalid session id")
+    if type(label) is not int or label < 1:
+        raise ValueError("checkpoint label must be a positive integer")
     tree = snapshot_tree(path)
-    git(["update-ref", f"{CHECKPOINTS}{session_id}/{label}", tree], cwd=path)
+    # --no-deref: the update is made at exactly this ref, never at whatever it might point to.
+    git(["update-ref", "--no-deref", f"{CHECKPOINTS}{session_id}/{label}", tree], cwd=path)
     return tree
 
 
 def changed_count(path: Path, old_tree: str, new_tree: str) -> int:
     if not (REV.fullmatch(old_tree) and REV.fullmatch(new_tree)):
         raise ValueError("invalid tree")
-    out = git_bytes(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old_tree, new_tree], cwd=path)
+    out = git_bytes(["--no-replace-objects", "diff-tree", "-r", "--name-only", "--no-renames", "-z", old_tree, new_tree],
+                    cwd=path)
     return len([name for name in out.split(b"\0") if name])
 
 
+def _safe_component(part: str) -> bool:
+    """One path component Windows would not reinterpret: no trailing dot or space (stripped by the
+    OS, so `.git.` is `.git`), no device name, no `.git`, no 8.3 alias of it."""
+    lowered = part.lower()
+    return not (part in ("", ".", "..") or lowered == ".git" or lowered.startswith("git~")
+                or part != part.rstrip(" .") or os.path.isreserved(part))
+
+
 def _safe_relative(rel: str) -> bool:
-    return bool(rel) and not rel.startswith(("/", "\\")) and ":" not in rel and "\\" not in rel and not any(
-        part in ("", ".", "..") or part.lower() == ".git" for part in rel.split("/"))
+    return bool(rel) and not rel.startswith(("/", "\\")) and ":" not in rel and "\\" not in rel and all(
+        _safe_component(part) for part in rel.split("/"))
 
 
-def restore_tree(path: Path, tree: str) -> tuple[int, int]:
+def _literal(args) -> list[str]:
+    return ["--no-replace-objects", "--literal-pathspecs", *args]
+
+
+def changed_paths(root: Path, old_tree: str, new_tree: str) -> list[tuple[str, str]]:
+    """(status, path) for every file that differs between two trees, in path order. Status is A, M, D
+    or T (type change). Renames are reported as a delete and an add. Paths that are not safe
+    relative paths are left out (T-DIR-4)."""
+    if not (REV.fullmatch(old_tree) and REV.fullmatch(new_tree)):
+        raise ValueError("invalid tree")
+    raw = git_bytes(_literal(["diff-tree", "-r", "--name-status", "--no-renames", "-z", old_tree, new_tree]), cwd=root)
+    fields = raw.split(b"\0")
+    out = []
+    for i in range(0, len(fields) - 1, 2):
+        try:
+            status, rel = fields[i].decode("ascii"), fields[i + 1].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if status[:1] in "AMDT" and len(rel) <= 1000 and board_relative(rel):
+            out.append((status[:1], rel))
+    return sorted(out, key=lambda pair: pair[1])
+
+
+def blob_info(root: Path, revision: str, rel: str) -> tuple[str, int] | None:
+    """(blob id, size) of a regular file at `rel` in a tree or commit, or None when the path is not a
+    regular file there, is unsafe, or the object is missing. Never raises for a bad revision."""
+    if (not REV.fullmatch(revision or "") or not isinstance(rel, str) or len(rel) > 1000
+            or not board_relative(rel)):
+        return None
+    try:
+        out = git_bytes(_literal(["ls-tree", "-l", "-z", revision, "--", rel]), cwd=root, timeout=15)
+    except (GitError, OSError, subprocess.SubprocessError):
+        return None
+    head_part, _, name = out.rstrip(b"\0").partition(b"\t")
+    fields = head_part.decode("ascii", errors="replace").split()
+    if len(fields) != 4 or name.decode("utf-8", errors="replace") != rel:
+        return None
+    mode, kind, oid, size = fields
+    if kind != "blob" or mode not in ("100644", "100755") or not REV.fullmatch(oid) or not size.isdigit():
+        return None
+    return oid, int(size)
+
+
+def read_blob(root: Path, oid: str, limit: int) -> bytes:
+    """The bytes of a blob by id, at most `limit` (GitError beyond it)."""
+    if not REV.fullmatch(oid or ""):
+        raise ValueError("invalid blob id")
+    return git_bytes(_literal(["cat-file", "blob", oid]), cwd=root, timeout=30, limit=limit)
+
+
+def _bounded_diff(cwd: Path, args: list[str], limit: int, allowed: tuple[int, ...]) -> tuple[bytes, bool]:
+    with subprocess.Popen(["git", *safe_args(), *_literal(args)], cwd=cwd, env=git_env(),
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          creationflags=subprocess.CREATE_NO_WINDOW) as proc:
+        result = queue.SimpleQueue()
+
+        def collect():
+            try:
+                data = proc.stdout.read(limit + 1)
+                result.put(data)
+                if len(data) > limit:
+                    proc.kill()
+            except OSError as exc:
+                result.put(exc)
+
+        reader = threading.Thread(target=collect)
+        reader.start()
+        try:
+            code = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise GitError("git diff timed out") from None
+        finally:
+            reader.join()
+        data = result.get()
+        if isinstance(data, OSError):
+            raise GitError("git diff read failed") from None
+        cut = len(data) > limit
+        if not cut and code not in allowed:
+            raise GitError(f"git diff failed ({code})")
+        return data[:limit], cut
+
+
+def path_diff(root: Path, old: str | None, new: str, rel: str, limit: int,
+              before: tuple[str, int] | None, after: tuple[str, int] | None) -> tuple[bytes, bool]:
+    """Diff one path whose regular blobs and sizes have already been validated."""
+    if (not REV.fullmatch(new or "") or (old is not None and not REV.fullmatch(old))
+            or not board_relative(rel) or not (before or after)):
+        raise ValueError("invalid revision or path")
+    args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--src-prefix=a/", "--dst-prefix=b/", "-U3"]
+    if before and after:
+        return _bounded_diff(root, [*args, old, new, "--", rel], limit, (0,))
+    # Give Git an empty side for each missing or nonregular entry. Neither a tree
+    # pathspec nor a symlink target reaches the diff command.
+    oid, size = before or after
+    with tempfile.TemporaryDirectory(dir=WORKSPACES, prefix="board-diff-", ignore_cleanup_errors=True) as directory:
+        temp = Path(directory)
+        (temp / "blob").write_bytes(read_blob(root, oid, size))
+        sides = ("blob", "/dev/null") if before else ("/dev/null", "blob")
+        data, cut = _bounded_diff(temp, [*args, "--no-index", "--", *sides], limit, (0, 1))
+    # Restore the display path in Git's header while leaving hunk data untouched.
+    head, marker, hunks = data.partition(b"\n@@")
+    path = rel.encode("utf-8")
+    head = re.sub(rb"([ab])/blob(?=[ \t\n]|$)", lambda match: match[1] + b"/" + path, head)
+    return head + marker + hunks, cut
+
+
+def _reparse(info) -> bool:
+    """A symlink or any other reparse point (junction, mount point, cloud placeholder)."""
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _info(path: Path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def verify_worktree(path: Path, project_id: str, session_id: str, branch: str | None, project_root: Path | None) -> None:
+    """The folder a checkpoint or rewind will use is this session's own worktree: at the registered
+    place, itself and its parent real folders (not links), a linked worktree of the project's
+    repository, on the session's branch. Raises RestoreRefused; runs no Git before the file checks."""
+    try:
+        expected = worktree_path(project_id, session_id)
+        expected = WORKTREES.resolve() / expected.relative_to(WORKTREES)
+    except (ValueError, OSError):
+        raise RestoreRefused("not a session worktree") from None
+    if os.path.normcase(str(_plain(path))) != os.path.normcase(str(_plain(expected))):
+        raise RestoreRefused("not a session worktree")
+    for folder in (path, path.parent):
+        info = _info(folder)
+        if info is None or _reparse(info) or not stat.S_ISDIR(info.st_mode):
+            raise RestoreRefused("the worktree is missing or is a link")
+    link = _info(path / ".git")
+    if link is None or _reparse(link) or not stat.S_ISREG(link.st_mode):
+        raise RestoreRefused("the worktree has no Git link file")
+    try:
+        top = git(["rev-parse", "--show-toplevel"], cwd=path).strip()
+        on = git(["symbolic-ref", "-q", "HEAD"], cwd=path, check=False).strip()
+        common = git(["rev-parse", "--git-common-dir"], cwd=path).strip() if project_root is not None else None
+        same = os.path.normcase(str(Path(top).resolve())) == os.path.normcase(str(path.resolve()))
+        if common is not None:
+            same = same and os.path.normcase(str((path / common).resolve())) == os.path.normcase(
+                str((Path(project_root) / ".git").resolve()))
+    except (OSError, GitError, subprocess.SubprocessError):
+        raise RestoreRefused("the worktree is not a Git worktree of the project") from None
+    if not same or on != f"refs/heads/{branch or branch_name(session_id)}":
+        raise RestoreRefused("the worktree is not a Git worktree of the project on its session branch")
+
+
+def restore_tree(path: Path, tree: str, *, project_id: str, session_id: str, branch: str | None = None,
+                 project_root: Path | None = None, deny=()) -> tuple[int, int]:
     """Make the worktree's files equal `tree`. Only paths that differ are touched, and only
     tracked or untracked-and-not-ignored files appear in a snapshot, so ignored files are never
-    deleted. HEAD, the branch and the real index do not move. Returns (written, removed). Any
-    failure raises RestoreFailed: the tree may then be partly restored and the caller says so."""
+    deleted or overwritten (a path that exists but is not in the current snapshot is an ignored
+    file: the rewind is refused). HEAD, the branch and the real index do not move. Returns
+    (written, removed).
+
+    Every check runs before the first change: the worktree is the session's own, no path is a
+    protected path (scope.protected), matches an operator deny glob, or runs through any link or
+    reparse point, including a leaf. Changed files are saved aside first; if a step then fails
+    everything is put back and RestoreUndone is raised (RestoreFailed only if that also fails:
+    the tree may then be partly restored and the caller says so)."""
     if not REV.fullmatch(tree):
         raise ValueError("invalid tree")
+    verify_worktree(path, project_id, session_id, branch, project_root)
     try:
         root = path.resolve()
         current = snapshot_tree(path)
-        raw = git_bytes(["diff-tree", "-r", "--name-status", "--no-renames", "-z", current, tree], cwd=path)
+        raw = git_bytes(["--no-replace-objects", "diff-tree", "-r", "--name-status", "--no-renames", "-z", current, tree],
+                        cwd=path)
         fields = raw.decode("utf-8", errors="surrogateescape").split("\0")
-        pairs = [(fields[i], fields[i + 1]) for i in range(0, len(fields) - 1, 2)]
+        pairs = [(fields[i][:1], fields[i + 1]) for i in range(0, len(fields) - 1, 2)]
         removed = [rel for status, rel in pairs if status == "D"]
         written = [rel for status, rel in pairs if status != "D"]
+        added = [rel for status, rel in pairs if status == "A"]
         for rel in (*removed, *written):
             if not _safe_relative(rel):
                 raise RestoreRefused("unsafe path in checkpoint")
-        # Before anything is touched: a junction or symlink on the way (an agent can make one) would
-        # let git write or delete outside the worktree, so the whole rewind is refused instead.
+            if scope_protected(rel):
+                raise RestoreRefused("protected path: " + PurePosixPath(rel).name)
+            if scope_matches(rel, deny):
+                raise RestoreRefused("path denied by the project policy: " + PurePosixPath(rel).name)
+        # A junction, symlink or other reparse point on the way (an agent can make one) would let
+        # git write or delete outside the worktree, or change a link's target: refuse everything.
         for rel in (*removed, *written):
-            target = path / rel
-            if target.is_junction() or any(p.is_symlink() or p.is_junction()
-                                           for p in target.parents if p != path and path in p.parents):
-                raise RestoreRefused("link inside the worktree")
-            if not _contained(target.parent.resolve(), root):
+            walk = path
+            for part in rel.split("/"):
+                walk = walk / part
+                info = _info(walk)
+                if info is None:
+                    break
+                if _reparse(info):
+                    raise RestoreRefused("link inside the worktree")
+            if not _contained((path / rel).parent.resolve(), root):
                 raise RestoreRefused("path leaves the worktree")
-        for rel in removed:  # first, so a file can replace a folder of the same name
-            target = path / rel
-            if not _contained(target.parent.resolve(), root):
-                raise GitError("path leaves the worktree")
-            if target.is_symlink() or target.is_file():
-                os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
-                target.unlink()
-            for parent in target.parents:
-                if parent == path:
-                    break
-                try:
-                    parent.rmdir()  # only empty folders
-                except OSError:
-                    break
-        if written:
-            with tempfile.TemporaryDirectory(prefix="vf-index-") as folder:
-                index = Path(folder) / "index"
-                _index_git(["read-tree", tree], cwd=path, index=index)
-                _index_git(["checkout-index", "-f", "-q", "-z", "--stdin"], cwd=path, index=index,
-                           input="\0".join(written).encode("utf-8", errors="surrogateescape") + b"\0")
-        return len(written), len(removed)
-    except RestoreRefused:
+        for rel in added:
+            if _info(path / rel) is not None:
+                raise RestoreRefused("a file that Git ignores is in the way: " + PurePosixPath(rel).name)
+        return _apply(path, tree, removed, written, added)
+    except RestoreFailed:
         raise
     except (OSError, GitError, subprocess.SubprocessError) as exc:
         raise RestoreFailed(type(exc).__name__) from None
+
+
+def _writable(target: Path) -> None:
+    os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+
+
+def _apply(path: Path, tree: str, removed: list[str], written: list[str], added: list[str]) -> tuple[int, int]:
+    """Do the restore with an undo: files that will be removed or overwritten are saved first."""
+    new_dirs = []
+    for rel in added:
+        for parent in reversed((path / rel).parents):
+            if parent != path and path in parent.parents and not parent.exists() and parent not in new_dirs:
+                new_dirs.append(parent)
+    with tempfile.TemporaryDirectory(prefix="vf-undo-") as keep:
+        saved = []
+        try:
+            for number, rel in enumerate([*removed, *(r for r in written if r not in added)]):
+                target = path / rel
+                if target.is_file():
+                    copy = Path(keep) / str(number)
+                    shutil.copy2(target, copy)
+                    saved.append((target, copy))
+            for rel in removed:  # first, so a file can replace a folder of the same name
+                target = path / rel
+                if target.is_symlink() or target.is_file():
+                    _writable(target)
+                    target.unlink()
+                for parent in target.parents:
+                    if parent == path:
+                        break
+                    try:
+                        parent.rmdir()  # only empty folders
+                    except OSError:
+                        break
+            if written:
+                with tempfile.TemporaryDirectory(prefix="vf-index-") as folder:
+                    index = Path(folder) / "index"
+                    _index_git(["read-tree", tree], cwd=path, index=index)
+                    _index_git(["checkout-index", "-f", "-q", "-z", "--stdin"], cwd=path, index=index,
+                               input="\0".join(written).encode("utf-8", errors="surrogateescape") + b"\0")
+        except BaseException as failure:
+            try:
+                for rel in added:  # files this restore created
+                    target = path / rel
+                    if _info(target) is not None and not target.is_dir():
+                        _writable(target)
+                        target.unlink()
+                for folder in reversed(new_dirs):
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+                for target, copy in saved:  # files it removed or overwrote
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if _info(target) is not None:
+                        _writable(target)
+                    shutil.copy2(copy, target)
+            except OSError:
+                raise RestoreFailed("could not put the files back") from None
+            if isinstance(failure, (OSError, GitError, subprocess.SubprocessError)):
+                raise RestoreUndone(type(failure).__name__) from None
+            raise
+    return len(written), len(removed)
 
 
 def drop_checkpoints(root: Path, session_id: str) -> None:
@@ -886,3 +1135,43 @@ def revision_patch(root: Path, base: str, revision: str) -> str:
     diff = git_bytes(["diff", "--full-index", "--no-renames", "--no-textconv", "--no-ext-diff",
                       base, revision], cwd=Path(root))
     return hashlib.sha256(diff).hexdigest()
+
+
+def object_exists(root: Path, oid: str) -> bool:
+    """False only when Git answers that the object is not there; a timeout or other fault raises."""
+    if not REV.fullmatch(oid or ""):
+        raise ValueError("invalid object id")
+    reply = git_bytes(_literal(["cat-file", "--batch-check"]), cwd=root, timeout=15,
+                      input=f"{oid}\n".encode())
+    if reply == f"{oid} missing\n".encode():
+        return False
+    fields = reply.split()
+    if len(fields) != 3 or fields[0] != oid.encode() or not fields[2].isdigit():
+        raise GitError("unexpected object probe response")
+    return True
+
+
+def blob_ids(root: Path, trees: list[str], rel: str) -> list[str | None] | None:
+    """T-DIR-6: the blob id of the regular-looking file `rel` in each tree, with one Git process for the
+    whole list. An entry is None when the file is not there (or is not a blob). The result is None when
+    the path is unsafe or any tree object is missing. Reveals ids only, never content."""
+    if (not isinstance(rel, str) or len(rel) > 1000 or not board_relative(rel)
+            or not all(REV.fullmatch(t or "") for t in trees)):
+        return None
+    if not trees:
+        return []
+    lines = "".join(f"{t}^{{tree}}\n{t}:{rel}\n" for t in trees).encode()
+    try:
+        out = git_bytes(_literal(["cat-file", "--batch-check"]), cwd=root, timeout=30, input=lines).decode("utf-8", "replace")
+    except (GitError, OSError, subprocess.SubprocessError):
+        return None
+    rows = out.split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()
+    if len(rows) != 2 * len(trees) or any(r.endswith(" missing") or r.endswith(" ambiguous") for r in rows[0::2]):
+        return None
+    found = []
+    for row in rows[1::2]:
+        fields = row.split(" ")
+        found.append(fields[0] if len(fields) == 3 and fields[1] == "blob" and REV.fullmatch(fields[0]) else None)
+    return found

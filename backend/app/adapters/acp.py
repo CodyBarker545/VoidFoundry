@@ -225,6 +225,9 @@ class AcpAdapter(Wire):
         require(len(self.images) < 4 and sum(len(data) for _, _, data in self.images) + len(content) <= 512 * 1024)
         self.images.append((identifier(attachment_id), media_type, content))
 
+    def clear_images(self) -> None:
+        self.images.clear()
+
     def incoming(self, ctx: SessionContext, msg: Message, *, active: bool) -> Iterator[SessionEvent]:
         method = string(msg["method"])
         if "id" in msg:

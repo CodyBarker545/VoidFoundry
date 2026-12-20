@@ -176,24 +176,6 @@
   overflow: auto;
   padding-right: var(--space-2);
 }
-.wb-turn {
-  display: grid;
-  gap: var(--space-3);
-  min-width: 0;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--space-3) var(--space-4);
-}
-.wb-turn > * {
-  margin: 0;
-}
-.wb-turn h4 {
-  color: var(--text-2);
-  font-size: var(--fs-sm);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
 .wb-card {
   min-width: 0;
   background: var(--surface-1);

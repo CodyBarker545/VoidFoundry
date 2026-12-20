@@ -1,0 +1,155 @@
+/* The session board: Excalidraw fills the layer behind the panels; Foundry black and purple. */
+.bd-root { position: absolute; inset: 0; }
+/* Cards hanging off the edge make Excalidraw's container scrollable and focus shifts the board sideways; clip forbids it. */
+.bd-root .excalidraw.excalidraw-container { overflow: clip; }
+.bd-root .excalidraw.theme--dark {
+  --color-primary: #c9adff; --color-primary-darker: #b393f5; --color-primary-darkest: #9d7aeb;
+  --color-primary-light: #2b2140; --color-primary-hover: #b393f5;
+  --island-bg-color: #14141b; --default-bg-color: #0b0b10;
+}
+/* Trim the Excalidraw UI to a whiteboard: no library, no collaboration or share, no link popover for cards. */
+.bd-root .sidebar-triggers, .bd-root .default-sidebar-trigger, .bd-root .excalidraw-hyperlinkContainer,
+.bd-root .layer-ui__wrapper__footer-right, .bd-root .HintViewer { display: none !important; }
+/* Tools and menu start to the right of the docked panels; zoom controls sit bottom-right. */
+.bd-root .App-menu_top { padding-left: var(--dock, 0px); box-sizing: border-box; }
+.bd-root .layer-ui__wrapper__footer-left { position: absolute; left: auto; right: 12px; bottom: 12px; }
+
+.bd-status { position: absolute; top: 50%; left: var(--dock, 0px); right: 0; transform: translateY(-50%); text-align: center; }
+.bd-empty { position: absolute; top: 50%; left: var(--dock, 0px); right: 0; margin: 0; text-align: center; transform: translateY(-50%); pointer-events: none; }
+
+.bd-controls {
+  position: absolute; top: 12px; right: 12px; z-index: 4; display: flex; flex-wrap: wrap; justify-content: flex-end;
+  gap: 8px; max-width: min(360px, 60%); color: #c9c6d6; font-size: 12px;
+}
+.sh-screen.narrow .bd-controls { right: 80px; }
+.bd-control {
+  display: inline-flex; align-items: center; gap: 4px; background: #6c47c9; color: #fff; border: 0;
+  border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px;
+}
+.bd-control:hover:not(:disabled) { background: #7a56d6; }
+.bd-control:disabled { opacity: 0.5; cursor: default; }
+.bd-hidden-list, .bd-note-form {
+  flex-basis: 100%; margin: 0; padding: 8px; list-style: none; background: #14141b; border: 1px solid #2a2935;
+  border-radius: 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.bd-hidden-list button { background: transparent; color: #f2f1f7; border: 0; text-align: left; cursor: pointer; padding: 4px; width: 100%; }
+.bd-hidden-list button:hover { background: #2b2140; }
+.bd-note-form textarea { width: 100%; box-sizing: border-box; resize: vertical; background: #0b0b10; color: #f2f1f7; border: 1px solid #3a3848; border-radius: 6px; padding: 6px; }
+.bd-note-form div { display: flex; gap: 6px; justify-content: flex-end; }
+.bd-problem { flex-basis: 100%; margin: 0; padding: 6px 8px; background: #3a1d24; color: #ffd9de; border-radius: 6px; }
+
+/* A board item: title bar (drag handle) + viewer body. */
+.bd-card {
+  width: 100%; height: 100%; display: flex; flex-direction: column;
+  background: #14141b; color: #f2f1f7; overflow: hidden; box-sizing: border-box;
+}
+.bd-titlebar {
+  flex: 0 0 28px; display: flex; align-items: center; gap: 6px; padding: 0 6px 0 8px;
+  background: #1c1b25; border-bottom: 1px solid #2a2935; font-size: 12px; user-select: none;
+}
+.bd-kind-icon { display: inline-flex; color: #c9adff; }
+.bd-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bd-kind { color: #c9adff; background: #2b2140; border-radius: 4px; padding: 1px 6px; font-size: 11px; white-space: nowrap; }
+.bd-hint { color: #a5a2b6; margin-left: auto; }
+.bd-btn {
+  display: inline-flex; align-items: center; justify-content: center; background: transparent; color: #c9c6d6;
+  border: 1px solid #3a3848; border-radius: 4px; width: 22px; height: 20px; cursor: pointer; padding: 0;
+  pointer-events: auto; /* always clickable, even when Excalidraw has pointer events off for the card */
+}
+.bd-btn:hover { background: #2b2140; color: #fff; }
+.bd-first { margin-left: auto; }
+.bd-hint + .bd-btn { margin-left: 0; }
+.bd-body { flex: 1 1 auto; min-height: 0; position: relative; pointer-events: auto; overflow: auto; overscroll-behavior: contain; }
+
+.bd-model { width: 100%; height: 100%; background: radial-gradient(#262433, #0b0b10); --poster-color: transparent; }
+.bd-image { width: 100%; height: 100%; object-fit: contain; display: block; background: #0b0b10; }
+.bd-diff { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; background: #0d1117; }
+.bd-code { margin: 0; padding: 8px; font: 12px/1.45 ui-monospace, Consolas, monospace; color: #e6e6ef; background: #0d1117; min-height: 100%; box-sizing: border-box; white-space: pre; }
+.tok-c { color: #7d8590; } .tok-s { color: #a5d6ff; } .tok-n { color: #79c0ff; } .tok-k { color: #ff9bce; }
+.bd-doc, .bd-note { padding: 8px 10px; font-size: 13px; line-height: 1.45; user-select: text; }
+.bd-note { white-space: pre-wrap; overflow-wrap: anywhere; background: #1f1b2e; min-height: 100%; box-sizing: border-box; }
+.bd-missing { margin: 0; padding: 12px; text-align: center; }
+
+/* Enlarged view over everything. */
+.bd-overlay {
+  position: fixed; inset: 0; z-index: 1000; background: rgba(5, 5, 10, 0.78);
+  display: flex; align-items: center; justify-content: center;
+}
+.bd-overlay-card {
+  width: 92vw; height: 90vh; display: flex; flex-direction: column; background: #14141b;
+  border: 1px solid #8465cc; border-radius: 10px; overflow: hidden; color: #f2f1f7;
+}
+.bd-titlebar-large { flex-basis: 36px; font-size: 13px; }
+.bd-titlebar-large .bd-hint + .bd-btn { margin-left: 8px; }
+
+/* The app's global button rules (min-height, padding, disabled colour) would override the board's buttons: be specific. */
+.bd-root button.bd-control { min-height: 0; background: #6c47c9; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; font-weight: 500; }
+.bd-root button.bd-control:enabled:hover { background: #7a56d6; color: #fff; border: 0; }
+.bd-root button.bd-control:disabled { background: #2a2935; color: #c9c6d6; opacity: 1; }
+.bd-root button.bd-btn { min-height: 0; padding: 0; width: 22px; height: 20px; background: transparent; color: #c9c6d6; border: 1px solid #3a3848; border-radius: 4px; }
+.bd-root button.bd-btn:enabled:hover { background: #2b2140; color: #fff; border-color: #3a3848; }
+.bd-overlay button.bd-btn { min-height: 0; padding: 0; width: 22px; height: 20px; background: transparent; color: #c9c6d6; border: 1px solid #3a3848; border-radius: 4px; }
+.bd-hidden-list button { min-height: 0; background: transparent; color: #f2f1f7; border: 0; text-align: left; }
+.bd-hidden-list button:enabled:hover { background: #2b2140; border: 0; }
+
+/* Automatic items: turn label, new-card highlight, File | Changes tabs, filter. */
+.bd-turn { color: #c9adff; background: #2b2140; border-radius: 4px; padding: 1px 6px; font-size: 11px; }
+.bd-fresh { animation: bd-fresh 3s ease-out; }
+@keyframes bd-fresh { 0% { box-shadow: inset 0 0 0 3px #c9adff; } 100% { box-shadow: inset 0 0 0 3px transparent; } }
+.bd-withtabs { display: flex; flex-direction: column; height: 100%; }
+.bd-tabs { flex: 0 0 auto; display: flex; gap: 2px; padding: 4px 6px 0; border-bottom: 1px solid #2a2935; }
+.bd-tab { background: transparent; color: #a8a4ba; border: 0; border-bottom: 2px solid transparent; padding: 3px 8px; font-size: 12px; cursor: pointer; }
+.bd-tab.on { color: #f2f1f7; border-bottom-color: #c9adff; }
+.bd-tabbody { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.bd-note-line { margin: 4px 8px; font-size: 11px; }
+.bd-plain { white-space: pre-wrap; }
+.bd-filter { display: inline-flex; gap: 2px; background: #14141b; border: 1px solid #2a2935; border-radius: 6px; padding: 2px; }
+.bd-filter button { background: transparent; color: #c9c6d6; border: 0; border-radius: 4px; padding: 4px 8px; font-size: 12px; cursor: pointer; }
+.bd-filter button[aria-pressed="true"] { background: #2b2140; color: #fff; }
+.bd-agent { color: #ffd9a8; background: #3a2a14; border-radius: 4px; padding: 1px 6px; font-size: 11px; white-space: nowrap; }
+.bd-grip { display: inline-flex; align-items: center; color: #8d8aa0; cursor: grab; padding: 0 2px; }
+.bd-grip:hover { color: #fff; }
+.bd-grip + .bd-btn, .bd-btn + .bd-btn { margin-left: 4px; }
+.bd-chip { margin: 6px 0 0; padding: 4px 10px; border-radius: 999px; background: #2b2140; color: #e6e1f5; font-size: 12px; width: fit-content; }
+.bd-toast { margin-top: 6px; }
+.bd-compare { display: flex; flex-direction: column; height: 100%; gap: 4px; }
+.bd-cmp-stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; }
+.bd-cmp-stage .bd-image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.bd-cmp-edge { position: absolute; top: 0; bottom: 0; width: 2px; background: #c9adff; pointer-events: none; }
+.bd-cmp-label { position: absolute; top: 4px; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: rgba(20, 18, 28, 0.8); color: #e6e1f5; }
+.bd-cmp-left { left: 4px; }
+.bd-cmp-right { right: 4px; }
+.bd-cmp-slider { width: 100%; }
+.bd-compare-text { height: 100%; overflow: auto; }
+
+/* Item history panel (enlarged view). */
+.bh-layout { flex: 1 1 auto; min-height: 0; display: flex; }
+.bh-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.bh-main > .bd-body { flex: 1 1 auto; }
+.bh-version { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.bh-panel { flex: 0 0 340px; overflow: auto; border-left: 1px solid #2a2935; padding: 8px 10px; background: #101017; font-size: 12px; }
+.bh-panel h2 { margin: 0 0 6px; font-size: 13px; }
+.bh-panel h3 { margin: 12px 0 4px; font-size: 12px; color: #c9adff; }
+.bh-panel ul { list-style: none; margin: 0; padding: 0; }
+.bh-row { padding: 6px 4px; border-bottom: 1px solid #22212c; }
+.bh-row.on { background: #1d1730; }
+.bh-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.bh-pick { display: block; width: 100%; background: transparent; border: 0; color: inherit; text-align: left; cursor: pointer; padding: 0; min-height: 0; }
+.bh-status { font-weight: 600; }
+.bh-added { color: #8fe3a8; } .bh-deleted { color: #ff9aa8; } .bh-changed { color: #ffd98f; }
+.bh-current { color: #0b0b10; background: #c9adff; border-radius: 4px; padding: 0 6px; font-size: 11px; }
+.bh-time { margin-left: auto; font-size: 11px; }
+.bh-prompt { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; color: #d6d3e4; }
+.bh-link { background: transparent; border: 0; color: #c9adff; cursor: pointer; padding: 0; min-height: 0; text-decoration: underline; font-size: 12px; }
+.bh-changes { margin-left: 8px !important; }
+.bh-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.bd-closed-list { max-height: min(320px, 50dvh); overflow-y: auto; }
+.bd-closed-list ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.bd-closed-list li { display: flex; align-items: center; gap: 6px; }
+.bd-closed-list .bd-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bd-closed-list .bd-agent-by, .bd-closed-list .bd-turn { color: #8d8aa0; font-size: 11px; white-space: nowrap; }
+.bd-chip.bd-toast { display: flex; align-items: center; gap: 8px; }
+/* The Closed list reuses .bd-hidden-list, whose buttons are full-width rows: Reopen keeps its own width and the title takes the free space. */
+.bd-closed-list li > button.bd-control { width: auto; flex: 0 0 auto; text-align: center; padding: 4px 10px; }
+.bd-closed-list li > .bd-kind-icon, .bd-closed-list li > .bd-turn, .bd-closed-list li > .bd-agent-by { flex: 0 0 auto; }
+.bd-closed-list li > .bd-title { flex: 1 1 0; min-width: 0; }

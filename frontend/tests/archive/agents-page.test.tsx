@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { AgentsPage, type Agent } from "../src/agents/AgentsPage";
-import App from "../src/App";
+import { AgentsPage, type Agent } from "../../src/archive/agents/AgentsPage";
+import App from "../../src/App";
 
 afterEach(() => {
   cleanup();
@@ -77,6 +77,8 @@ test("Overview still lists the registry and the Agents page adds panels", async 
     return ok(routes[url]);
   });
   mount(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Older pages" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Overview" }));
   fireEvent.click(await screen.findByText("Developer"));
   expect(screen.getByText(/Timeout 30s/)).toBeTruthy();
   expect(screen.queryByText("Team versions")).toBeNull();

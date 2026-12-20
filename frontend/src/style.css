@@ -1202,24 +1202,6 @@ dl.kv,
   margin-right: 2px;
 }
 
-/* Provider cards on the overview. */
-.card-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-}
-.card-head .dot {
-  margin-left: auto;
-}
-.card-foot {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--space-2);
-  margin-top: var(--space-4);
-  font-size: var(--fs-xs);
-}
-
 /* ---------------------------------------------------------- responsive --- */
 
 @media (max-width: 1000px) {

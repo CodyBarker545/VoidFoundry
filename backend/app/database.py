@@ -398,6 +398,38 @@ class ValidationOverride(Base):
     __table_args__ = (Index("ix_validation_overrides_session", "session_id", "revision"),)
 
 
+class SessionBoard(Base):
+    """T-DIR-3: the human's own whiteboard scene for a session (Excalidraw elements, not item cards).
+    `revision` is bumped by every scene save; a save must name the stored revision."""
+    __tablename__ = "session_boards"
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False, unique=True)
+    scene = col(JSON, nullable=False, default=list)
+    viewport = col(JSON)
+    revision = col(Integer, nullable=False, default=0)
+    auto_checkpoint = col(Integer, nullable=False, default=0)  # T-DIR-4: last checkpoint turned into automatic items
+
+
+class BoardItem(Base):
+    """T-DIR-3: one item card on a session's board. Hiding is the delete: rows are never removed.
+    origin: human, agent or auto."""
+    __tablename__ = "board_items"
+    session_id = col(ForeignKey("agent_sessions.id"), nullable=False, index=True)
+    kind = col(String, nullable=False)  # model, image, code, diff, document, note
+    title = col(String(200), nullable=False)
+    origin = col(String, nullable=False)
+    source = col(JSON, nullable=False)
+    content = col(JSON, nullable=False)
+    x = col(Float, nullable=False)
+    y = col(Float, nullable=False)
+    width = col(Float, nullable=False)
+    height = col(Float, nullable=False)
+    z = col(Integer, nullable=False, default=0)
+    hidden = col(Boolean, nullable=False, default=False)
+    closed = col(Boolean, nullable=False, default=False, server_default="0")  # T-DIR-11: out of the board until reopened
+    auto_key = col(String)  # T-DIR-4: the file path of an automatic item; null for other items
+    __table_args__ = (Index("ux_board_items_auto", "session_id", "auto_key", unique=True),)
+
+
 class Integration(Base):
     """A merge into a project branch or a run's integration branch, and what happened to it
     afterwards (Milestone D: post-integration validation and rollback). kind: merge, integrate.

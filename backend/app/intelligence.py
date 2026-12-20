@@ -62,10 +62,27 @@ def submit(engine, state, pid, document):
 def router(engine):
     api = APIRouter(prefix="/api/projects", dependencies=[Depends(guard)])
 
+    def refusal(exc):
+        body = dict(code=exc.code, detail=exc.detail)
+        if exc.files is not None:
+            body["files"] = exc.files
+        return HTTPException(exc.status, body)
+
     @api.post("/register")
     def register(request: Request, data: onboarding.Registration):
         with operation(request.app.state), Session(engine) as s:
-            return onboarding.register(s, request.app.state, data)
+            try:
+                return onboarding.register(s, request.app.state, data)
+            except onboarding.Refusal as exc:
+                raise refusal(exc) from None
+
+    @api.post("/register/preview")
+    def register_preview(request: Request, data: onboarding.Registration):
+        """Read-only: the same checks as register, nothing is created or written."""
+        if data.mode not in ("link", "new"):
+            raise HTTPException(422, dict(code="mode", detail="preview supports link and new only"))
+        with operation(request.app.state), Session(engine) as s:
+            return onboarding.preview(s, request.app.state, data)
 
     @api.get("/templates")
     def templates():

@@ -6,10 +6,13 @@ import { ChangeAssets } from "./changes/AssetPreview";
 import { AttachmentTray, type Attachment, MAX_ATTACHMENTS, attachmentMessage, imageFiles, uploadImage } from "./workbench/Attachments";
 import { ReviewPanel, type ReviewRequest } from "./workbench/ReviewPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { ITEM_DRAG_TYPE, deliver, useReferenceBridge } from "./shell/reference";
 import type { FormEvent } from "react";
+import { Transcript } from "./session/Transcript";
+import { Usage } from "./session/Usage";
+import { timeline, object, text, type Entry, type Telemetry } from "./session/timeline";
 import "./workbench.css";
 
-type Telemetry = Record<string, number | null | string[]>;
 type AgentSession = {
   id: string; provider: string; model: string | null; effort: string | null; mode: string;
   state: string; outcome: string | null; branch: string | null; turns: number;
@@ -19,19 +22,7 @@ type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
 type Model = { id: string | null; modes: string[] };
 type Provider = { id: string; name: string; efforts: string[]; models: Model[] };
 type Directory = { sessions: AgentSession[]; providers: Provider[]; enabled: boolean };
-type Entry = { sequence: number; kind: string; data: Record<string, unknown>; at?: string };
 type Decision = "allow" | "allow_session" | "deny";
-type TextItem = { kind: "message" | "reasoning"; key: number; text: string };
-type ToolItem = { kind: "tool"; key: number; label: string; summary: string; status: string; output: string; exit?: number };
-type ApprovalItem = { kind: "approval"; key: number; id: string; label: string; details: unknown; outcome?: string };
-type Item = TextItem | ToolItem | ApprovalItem |
-  { kind: "file"; key: number; path: string; change: string; diff: string } |
-  { kind: "plan"; key: number; data: Record<string, unknown> } |
-  { kind: "notice"; key: number; text: string } |
-  { kind: "sent"; key: number; text: string; images: number } |
-  { kind: "checkpoint"; key: number; checkpoint: number; turn: number; reason: string; undoes?: boolean } |
-  { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] };
-type Turn = { key: number; number?: number; items: Item[]; outcome?: string };
 
 function DiffApproval({ url, refreshVersion, refreshSession, assets }: { url: string; refreshVersion: number; refreshSession: () => void; assets?: { projectId: string; changeId: string } }) {
   const approval = useChangeApproval(url, refreshVersion);
@@ -82,16 +73,6 @@ function DiffApproval({ url, refreshVersion, refreshSession, assets }: { url: st
 }
 
 const MODE_NAMES: Record<string, string> = { plan: "Plan", ask: "Ask", auto: "Auto" };
-const METRICS = [
-  ["uncached_input", "Uncached input"], ["cache_write", "Cache write"], ["cache_read", "Cache read"],
-  ["output", "Output"], ["reasoning_output", "Reasoning output"], ["requests", "Requests"], ["cli_cost_usd", "CLI cost (USD)"],
-];
-const OUTPUT_LIMIT = 8_000;
-const APPROVALS: [Decision, string][] = [["allow", "Allow once"], ["allow_session", "Allow for session"], ["deny", "Deny"]];
-const text = (x: unknown) => typeof x === "string" ? x : "";
-const object = (x: unknown): Record<string, unknown> =>
-  x && typeof x === "object" && !Array.isArray(x) ? x as Record<string, unknown> : {};
-
 async function request<T>(path: string, { data, signal }: { data?: unknown; signal?: AbortSignal } = {}): Promise<T> {
   const response = await fetch(path, {
     cache: "no-store", signal, method: data === undefined ? "GET" : "POST",
@@ -109,107 +90,6 @@ async function request<T>(path: string, { data, signal }: { data?: unknown; sign
 }
 const failure = (e: unknown) => e instanceof Error ? e.message : "Session request failed.";
 
-const rewindTarget = (turn: unknown, reason: string) =>
-  reason === "before_rewind" ? "just before the earlier rewind" : `the end of turn ${typeof turn === "number" ? turn : "?"}`;
-
-function timeline(events: Entry[]): Turn[] {
-  let turn: Turn = { key: 0, items: [] };
-  const turns = [turn];
-  const tools = new Map<string, ToolItem>();
-  const approvals = new Map<string, ApprovalItem>();
-  let draft: TextItem | undefined;
-  let thoughts: TextItem | undefined;
-  // The operator's message is recorded before the turn starts, so it opens the next turn.
-  let sent: Item | undefined;
-  const seen = new Set<number>();
-  const saved = new Map<number, Item>();
-  for (const { sequence: key, kind, data } of events) {
-    if (kind === "message.sent") {
-      if (seen.has(key)) continue;
-      seen.add(key);
-      if (sent) turns.push(turn = { key: sent.key, items: [sent] });
-      sent = { kind: "sent", key, text: text(data.text), images: Array.isArray(data.attachments) ? data.attachments.length : 0 };
-    } else if (kind === "turn.started") {
-      turn = { key, number: turns.length, items: sent ? [sent] : [] };
-      sent = undefined;
-      turns.push(turn);
-      draft = thoughts = undefined;
-      tools.clear();
-    } else if (kind === "message.delta" || kind === "message.completed") {
-      if (!draft) {
-        draft = { kind: "message", key, text: "" };
-        turn.items.push(draft);
-      }
-      if (kind === "message.delta") draft.text += text(data.text);
-      else {
-        draft.text = text(data.text) || draft.text;
-        draft = undefined;
-      }
-    } else if (kind === "reasoning.delta") {
-      if (!thoughts) {
-        thoughts = { kind: "reasoning", key, text: "" };
-        turn.items.push(thoughts);
-      }
-      thoughts.text += text(data.text);
-    } else if (kind === "tool.started" || kind === "tool.output" || kind === "tool.completed") {
-      const id = text(data.call_id);
-      let tool = tools.get(id);
-      if (!tool) {
-        tool = { kind: "tool", key, label: text(data.tool) || "Tool", summary: "", status: "Running", output: "" };
-        if (id) tools.set(id, tool);
-        turn.items.push(tool);
-      }
-      if (kind === "tool.started") tool.summary = text(data.summary);
-      if (kind === "tool.output" || (kind === "tool.completed" && !tool.output)) {
-        const part = kind === "tool.output" ? text(data.text) || text(data.output) : text(data.output);
-        if (part && tool.output.length <= OUTPUT_LIMIT) {
-          const output = [tool.output, part].filter(Boolean).join("\n");
-          tool.output = output.length > OUTPUT_LIMIT ? output.slice(0, OUTPUT_LIMIT) + "\n[Output truncated]" : output;
-        }
-      }
-      if (kind === "tool.completed") {
-        tool.status = [text(data.status) || "Completed", text(data.reason)].filter(Boolean).join(" · ");
-        if (typeof data.exit_code === "number") tool.exit = data.exit_code;
-      }
-    } else if (kind === "file.changed") {
-      turn.items.push({ kind: "file", key, path: text(data.path), change: text(data.change), diff: text(data.diff) });
-    } else if (kind === "plan.updated") {
-      turn.items.push({ kind: "plan", key, data });
-    } else if (kind === "approval.requested") {
-      const id = text(data.request_id);
-      const item: ApprovalItem = { kind: "approval", key, id,
-        label: text(data.kind).replaceAll("_", " "), details: data.details };
-      approvals.set(id, item);
-      turn.items.push(item);
-    } else if (kind === "approval.resolved") {
-      const item = approvals.get(text(data.request_id));
-      if (item) item.outcome = [text(data.decision), text(data.reason)].filter(Boolean).join(" · ");
-    } else if (kind === "turn.completed" || kind === "turn.failed" || kind === "turn.interrupted") {
-      turn.outcome = [kind.slice(5), text(data.error)].filter(Boolean).join(" · ");
-    } else if (["session.started", "session.resumed", "session.ended", "context.usage", "attachment.added", "checkpoint.created"].includes(kind)) {
-      const labels: Record<string, string> = { "session.started": "Session started", "session.resumed": "Session resumed", "session.ended": "Session ended", "context.usage": data.compacted === true ? "Context compacted" : "Context usage", "attachment.added": "Attachment added", "checkpoint.created": "Checkpoint created" };
-      const details = Object.entries(data).filter(([field, value]) => field !== "compacted" && (typeof value === "string" || typeof value === "number"))
-        .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
-      turn.items.push({ kind: "notice", key, text: [labels[kind], ...details].join(" · ") });
-    } else if (kind === "turn.checkpoint" && typeof data.checkpoint === "number") {
-      const item: Item = { kind: "checkpoint", key, checkpoint: data.checkpoint, turn: typeof data.turn === "number" ? data.turn : 0, reason: text(data.reason) };
-      saved.set(data.checkpoint, item);
-      turn.items.push(item);
-    } else if (kind === "workspace.rewound") {
-      const before = typeof data.before === "number" ? saved.get(data.before) : undefined;
-      if (before?.kind === "checkpoint") before.undoes = true;
-      turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, (typeof data.checkpoint === "number" && saved.get(data.checkpoint)?.kind === "checkpoint" ? (saved.get(data.checkpoint) as { reason: string }).reason : ""))} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
-    } else if (kind === "provider.other" || kind === "session.cli") {
-      const last = turn.items.at(-1);
-      if (last?.kind === "collapsed") last.entries.push({ label: kind, data });
-      else turn.items.push({ kind: "collapsed", key, entries: [{ label: kind, data }] });
-    } else if (kind === "session.warning" && text(data.text)) {
-      turn.items.push({ kind: "notice", key, text: text(data.text) });
-    }
-  }
-  if (sent) turns.push({ key: sent.key, items: [sent] });
-  return turns.filter(group => group.items.length || group.number !== undefined);
-}
 
 function DiffFiles({ patch }: { patch: string }) {
   const chunks = patch.split(/(?=^diff --git )/m).filter(Boolean);
@@ -232,76 +112,13 @@ function DiffFiles({ patch }: { patch: string }) {
   })}</>;
 }
 
-function Usage({ label, telemetry }: { label: string; telemetry?: Telemetry }) {
-  return <details className="wb-usage"><summary>{label}</summary><dl>
-    {METRICS.map(([key, name]) => <div key={key}>
-      <dt>{name}</dt><dd>{typeof telemetry?.[key] === "number" ? telemetry[key] : "Unavailable"}</dd>
-    </div>)}
-  </dl></details>;
-}
 
-function Plan({ data }: { data: Record<string, unknown> }) {
-  const items = Array.isArray(data.items) ? data.items : [];
-  return <section className="wb-card"><h5>Todo list</h5>
-    {text(data.text) && <p className="wb-text">{text(data.text)}</p>}
-    {!!items.length && <ul>{items.map((entry, index) => {
-      const item = object(entry);
-      const summary = text(entry) || text(item.step) || text(item.content);
-      return summary ? <li key={index}>{summary}{text(item.status) && <small> · {text(item.status)}</small>}</li> : null;
-    })}</ul>}
-    {!items.length && !text(data.text) && <p>No pending items</p>}
-  </section>;
-}
-
-type Rewinding = { canRewind: boolean; open?: number; busy: boolean; ask: (checkpoint?: number) => void; confirm: (checkpoint: number) => void };
-
-function TimelineItem({ item, canApprove, approve, busy, rewind }: { item: Item; canApprove: boolean;
-  approve: (id: string, decision: Decision) => void; busy: (id: string) => boolean; rewind: Rewinding }) {
-  switch (item.kind) {
-    case "checkpoint": return !rewind.canRewind ? null : rewind.open === item.checkpoint
-      ? <div className="wb-actions" role="group" aria-label="Confirm rewind">
-        <p>Files will be restored to {rewindTarget(item.turn, item.reason)}. The agent still remembers the later turns.</p>
-        <button disabled={rewind.busy} onClick={() => rewind.confirm(item.checkpoint)}>Rewind files</button>
-        <button onClick={() => rewind.ask(undefined)}>Cancel</button>
-      </div>
-      : <div className="wb-actions"><button disabled={rewind.busy} onClick={() => rewind.ask(item.checkpoint)}>
-        {item.reason !== "before_rewind" ? "Rewind files to here" : item.undoes ? "Undo that rewind" : "Files saved before a failed rewind"}</button></div>;
-    case "message":
-    case "notice": return <p className="wb-text">{item.text}</p>;
-    case "sent": return <p className="wb-text wb-sent">{item.text}{item.images > 0 && <small> · {item.images} image{item.images === 1 ? "" : "s"} attached</small>}</p>;
-    case "collapsed": return <details className="wb-card">
-      <summary>{item.entries.length === 1 ? item.entries[0].label : item.entries.length + " provider events"}</summary>
-      {item.entries.map((entry, index) => <pre key={index}>{JSON.stringify(entry.data, null, 2)}</pre>)}
-    </details>;
-    case "reasoning": return <details className="wb-card"><summary>Reasoning</summary><p className="wb-text">{item.text}</p></details>;
-    case "tool": return <details className="wb-card"><summary>
-      {item.label} {item.summary} · {item.status}{item.exit !== undefined && " · Exit " + item.exit}
-    </summary>{item.output && <pre>{item.output}</pre>}</details>;
-    case "file": return <section className="wb-card"><h5>{item.path} · {item.change}</h5>{item.diff && <pre>{item.diff}</pre>}</section>;
-    case "plan": return <Plan data={item.data} />;
-    case "approval": return <section className="wb-card wb-approval" aria-label="Approval request" tabIndex={0}
-      onKeyDown={e => {
-        const key = e.key.toLowerCase();
-        if (canApprove && !item.outcome && !busy(item.id) && !e.repeat && !e.ctrlKey && !e.metaKey
-            && !e.altKey && (key === "a" || key === "d")) {
-          e.preventDefault();
-          approve(item.id, key === "a" ? "allow" : "deny");
-        }
-      }}>
-      <h5>Approval · {item.label}</h5>
-      <pre>{JSON.stringify(item.details, null, 2)}</pre>
-      {item.outcome ? <p>{item.outcome}</p> : canApprove && <div className="wb-actions">
-        {APPROVALS.map(([choice, label]) => <button key={choice} disabled={busy(item.id)}
-          onClick={() => approve(item.id, choice)}>{label}</button>)}
-      </div>}
-    </section>;
-  }
-}
-
-export default function Workbench({ projectId, onBack }: { projectId: string; onBack: () => void }) {
+export default function Workbench({ projectId, onBack, sessionId, onSessionChange, embedded }: {
+  projectId: string; onBack?: () => void; sessionId?: string; onSessionChange?: (id: string | null) => void; embedded?: boolean;
+}) {
   const base = "/api/projects/" + encodeURIComponent(projectId) + "/sessions";
   const bookmark = "vf.workbench.session." + projectId;
-  const [id, setId] = useState(() => sessionStorage.getItem(bookmark) ?? "");
+  const [id, setId] = useState(() => embedded ? sessionId ?? "" : sessionStorage.getItem(bookmark) ?? "");
   const current = useRef(id);
   const [directory, setDirectory] = useState<Directory>();
   const [session, setSession] = useState<Detail>();
@@ -341,6 +158,8 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   const [pending, setPending] = useState<Set<string>>(new Set());
   const actions = useRef(new Set<string>());
   const bottom = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const bridge = useReferenceBridge();
   const selected = session?.id === id ? session : undefined;
   const entries = events.id === id ? events.entries : [];
   const turns = useMemo(() => timeline(entries.filter(entry => entry.sequence > (cuts[id] ?? 0))), [entries, cuts, id]);
@@ -350,6 +169,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
   const url = base + "/" + encodeURIComponent(id);
   const working = selected?.running || pending.has("send:" + id);
   const ending = pending.has("end:" + id);
+  const active = selected?.state === "active";
   const canAttach = selected?.state === "active" && selected.images !== false && !working && !ending;
 
   useEffect(() => {
@@ -410,11 +230,14 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
     return () => { control.abort(); clearTimeout(timer); };
   }, [id, url, version]);
 
-  useEffect(() => { bottom.current?.scrollIntoView?.({ block: "end" }); }, [id, entries.length]);
+  const follow = useRef(true);
+  useEffect(() => { follow.current = true; }, [id]);
+  useEffect(() => { if (follow.current) bottom.current?.scrollIntoView?.({ block: "end" }); }, [id, entries.length]);
 
   function select(value: string) {
     current.current = value;
-    if (value) {
+    if (embedded) { /* the shell owns the selection (URL hash) */ }
+    else if (value) {
       sessionStorage.setItem(bookmark, value);
       setTabs(previous => previous.includes(value) ? previous : [...previous, value]);
     }
@@ -423,6 +246,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
     setError("");
     setPollError("");
   }
+
+  useEffect(() => {
+    if (embedded && (sessionId ?? "") !== current.current) select(sessionId ?? "");
+  }, [embedded, sessionId]);
 
   async function act(key: string, action: () => Promise<void>) {
     if (actions.current.has(key)) return;
@@ -448,6 +275,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       } });
       setSession({ ...opened, turn_telemetry: {} });
       select(opened.id);
+      onSessionChange?.(opened.id);
     });
   }
 
@@ -463,6 +291,7 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       return;
     }
     if (!input || working || ending || uploading > 0) return;
+    follow.current = true;
     const sending = attachments;
     void act("send:" + id, async () => {
       setMessage("");
@@ -494,6 +323,38 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       }).finally(() => setUploads(previous => ({ ...previous, [target]: Math.max((previous[target] ?? 1) - 1, 0) })));
     }
   }
+
+  /** A board card sent to the chat: its reference goes in at the cursor (the end when the box is not focused), and its picture is attached. */
+  function addReference(reference: string, image?: File) {
+    if (!active) { setError("This session has ended, so the message box is read-only."); return; }
+    const box = composer.current;
+    const focused = !!box && document.activeElement === box;
+    const start = focused ? box.selectionStart : null, end = focused ? box.selectionEnd : null;
+    let caret = 0;
+    if (reference) setMessage(old => {
+      const from = Math.min(start ?? old.length, old.length), to = Math.min(end ?? old.length, old.length);
+      const before = old.slice(0, from), after = old.slice(to);
+      const add = (before && !/\s$/.test(before) ? " " : "") + reference + (after && !/^\s/.test(after) ? " " : after ? "" : " ");
+      caret = (before + add).length;
+      return before + add + after;
+    });
+    if (reference) setTimeout(() => { composer.current?.focus(); composer.current?.setSelectionRange(caret, caret); }, 0);
+    if (!image) return;
+    // At the image limit the text still goes in; addImages tells the human why the picture did not.
+    if (selected?.images === false) setError("This session's provider does not accept images, so only the reference was added.");
+    else addImages([image]);
+  }
+  const composerSession = useMemo(() => ({}), [projectId, id]);
+  useEffect(() => {
+    if (!bridge) return;
+    bridge.addReference = addReference;
+    bridge.composerSession = composerSession;
+    return () => {
+      if (bridge.addReference !== addReference) return;
+      bridge.addReference = null;
+      bridge.composerSession = undefined;
+    };
+  });
 
   useEffect(() => {
     if (!selected?.interruptible) return;
@@ -565,11 +426,12 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
       const detail = await request<AgentSession>(url + "/end", { data: { outcome } });
       if (current.current === id) setSession(previous => ({ ...detail, turn_telemetry: previous?.turn_telemetry ?? {} }));
       refresh(value => value + 1);
+      onSessionChange?.(id);
     });
   }
 
-  return <div className="workbench">
-    <aside className="wb-side" aria-label="Workbench sessions">
+  return <div className={embedded ? "workbench embedded" : "workbench"}>
+    {!embedded && <aside className="wb-side" aria-label="Workbench sessions">
       <div className="wb-actions">
         <button onClick={onBack}>Main Chat</button>
         <button onClick={() => select("")}>New session</button>
@@ -587,9 +449,9 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
         </button>
       </li>)}</ul>
       {directory && !directory.sessions.length && <p>No workbench sessions yet.</p>}
-    </aside>
+    </aside>}
     <section className="wb-main" aria-label="Agent workbench">
-      {tabs.length > 0 && <div className="wb-actions" aria-label="Open sessions">
+      {!embedded && tabs.length > 0 && <div className="wb-actions" aria-label="Open sessions">
         {tabs.map((tab, index) => <button key={tab} onClick={() => select(tab)} aria-pressed={tab === id}>
           Open session {index + 1}
         </button>)}
@@ -649,6 +511,10 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           <button onClick={() => startReview("")} disabled={!selected.branch || selected.state !== "ended" || (selected.outcome !== "proposed" && selected.outcome !== "blocked")}>Review branch</button>
           <Usage label="Session usage" telemetry={selected.telemetry} />
         </header>
+        <div className={embedded && (panel[id] === "diff" || panel[id] === "review") ? "wb-overlay" : "wb-panel-host"}>
+        {embedded && (panel[id] === "diff" || panel[id] === "review") && <header>
+          <button onClick={() => setPanel(previous => ({ ...previous, [id]: "" }))}>Close</button>
+        </header>}
         <div className="wb-panels">
           {panel[id] === "diff" && <section className="wb-card" aria-label="Session diff">
             <DiffApproval key={url} url={url} refreshVersion={diffVersion} refreshSession={() => refresh(value => value + 1)}
@@ -661,23 +527,26 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
           </section>}
           {panel[id] === "help" && <p>/help · /diff · /review [claude|codex] · /cost · /clear. Enter sends, Shift+Enter adds a new line, Esc interrupts, A or D acts on a focused approval.</p>}
         </div>
-        <div className="wb-log" aria-label="Session timeline" aria-live="polite">
-          {turns.map(turn => <section className="wb-turn" key={turn.key}>
-            {turn.number !== undefined && <h4>Turn {turn.number}{turn.outcome && " · " + turn.outcome}</h4>}
-            {turn.items.map(item => <TimelineItem key={item.key} item={item} approve={approve}
-              rewind={{ canRewind: selected.state === "active" && !working && !ending, open: rewinding[id], busy: pending.has("rewind:" + id),
-                ask: checkpoint => setRewinding(previous => ({ ...previous, [id]: checkpoint })), confirm: rewind }}
-              canApprove={selected.state === "active"} busy={approval => pending.has("approval:" + approval)} />)}
-            {turn.number !== undefined && <Usage label={"Turn " + turn.number + " usage"}
-              telemetry={selected.turn_telemetry[turn.key]} />}
-          </section>)}
+        </div>
+        <div className="wb-log" aria-label="Session timeline" aria-live="polite"
+          onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
+          <Transcript turns={turns} attachments={url + "/attachments"} usage={selected.turn_telemetry}
+            canApprove={selected.state === "active"} approve={approve} busy={approval => pending.has("approval:" + approval)}
+            rewind={{ canRewind: selected.state === "active" && !working && !ending, open: rewinding[id], busy: pending.has("rewind:" + id),
+              ask: checkpoint => setRewinding(previous => ({ ...previous, [id]: checkpoint })), confirm: rewind }} />
           <div ref={bottom} />
         </div>
-        {selected.state === "active" && <form className="wb-composer" onSubmit={send}
+        <form className="wb-composer" onSubmit={send}
           onPaste={e => { const files = imageFiles(e.clipboardData?.files); if (files.length) { e.preventDefault(); addImages(files); } }}
-          onDragOver={e => { if (canAttach && Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault(); }}
-          onDrop={e => { const files = imageFiles(e.dataTransfer?.files); if (files.length) { e.preventDefault(); addImages(files); } }}>
-          <label>Message<textarea disabled={working || ending} rows={3} maxLength={90_000}
+          onDragOver={e => {
+            const types = Array.from(e.dataTransfer?.types ?? []);
+            if (types.includes(ITEM_DRAG_TYPE) || (canAttach && types.includes("Files"))) e.preventDefault();
+          }}
+          onDrop={e => {
+            const card = Array.from(e.dataTransfer?.types ?? []).includes(ITEM_DRAG_TYPE) ? e.dataTransfer.getData(ITEM_DRAG_TYPE) : "";
+            if (card) { e.preventDefault(); void deliver(bridge, bridge?.resolve?.(card) ?? null); return; }
+            const files = imageFiles(e.dataTransfer?.files); if (files.length) { e.preventDefault(); addImages(files); } }}>
+          <label>Message<textarea ref={composer} disabled={!active || working || ending} rows={3} maxLength={90_000}
             value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
@@ -690,11 +559,12 @@ export default function Workbench({ projectId, onBack }: { projectId: string; on
               setMessage(message.slice(0, message.lastIndexOf("@")) + (path.includes(" ") ? '@"' + path + '"' : "@" + path) + " ");
             }}>{item.path}{item.folder ? "/" : ""}</button></li>)}
           </ul>}
-          {selected.images !== false && <AttachmentTray url={url} items={attachments} uploading={uploading} disabled={!canAttach}
+          {active && selected.images !== false && <AttachmentTray url={url} items={attachments} uploading={uploading} disabled={!canAttach}
             provider={directory?.providers.find(p => p.id === selected.provider)?.name ?? selected.provider} onPick={addImages}
             onRemove={removed => setAttached(previous => ({ ...previous, [id]: (previous[id] ?? []).filter(item => item.id !== removed) }))} />}
-          <button className="primary" disabled={working || ending || uploading > 0 || !message.trim()}>{working ? "Running…" : "Send"}</button>
-        </form>}
+          {!active && <p className="ss-composer-note">This session has {selected.outcome ? "ended (" + selected.outcome.replaceAll("_", " ") + ")" : "ended"}, so the transcript is read-only.</p>}
+          <button className="primary" disabled={!active || working || ending || uploading > 0 || !message.trim()}>{working ? "Running…" : "Send"}</button>
+        </form>
       </>}
     </section>
   </div>;

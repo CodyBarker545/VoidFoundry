@@ -94,7 +94,7 @@ def test_all_protocol_events_and_round_trip(cls):
     platform = {"approval.requested", "approval.resolved", "session.ended", "checkpoint.created", "message.sent",
                 "turn.checkpoint", "workspace.rewound", "attachment.uploaded"}
     separate = {"session.resumed", "turn.failed", "turn.interrupted", "provider.other", "attachment.added",
-                "session.warning", "session.cli"}  # local mode only (test_local.py)
+                "session.warning", "session.cli", "board.posted"}  # local mode only (test_local.py, test_board_mcp.py)
     assert set(get_args(Kind)) - platform - separate <= {e.kind for e in result}
     assert [d[0] for d in decisions] == ["command", "file_change"]
     assert decisions[1][1]["paths"] == ["src/test.py"]

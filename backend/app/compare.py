@@ -46,7 +46,7 @@ from alembic.config import Config
 from sqlalchemy import inspect
 
 from . import database as db
-from .adapters.claude import PUSH_DENY, ClaudeAdapter
+from .adapters.claude import PUSH_DENY, ClaudeAdapter, board_config, board_name_taken
 from .adapters.mock import MockAdapter
 from .evaluation import IDENT, Refused, checks_summary, load_suite, profile_for, reported, run_supervised
 from .gitsafe import GitError, git, git_env, safe_args
@@ -170,14 +170,21 @@ class CappedClaudeAdapter(ClaudeAdapter):
     """The real adapter plus `--max-turns N` on the CLI argv, so Foundry's side has the same request cap as
     native. Only launch differs (adapters/claude.py is unchanged)."""
 
-    def __init__(self, max_turns: int, **kwargs):
+    def __init__(self, max_turns: int, *, approved_argv: list[str] | None = None, **kwargs):
         super().__init__(**kwargs)
         self.max_turns = max_turns
+        self.approved_argv = approved_argv
         self.launch_tail: list[str] | None = None
 
     def launch(self, ctx, argv):
-        self.launch_tail = ["--max-turns", str(self.max_turns)]
-        super().launch(ctx, [*argv, "--max-turns", *self.launch_tail[1:]])
+        tail = ["--max-turns", str(self.max_turns)]
+        actual = [*argv, *tail]
+        if self.approved_argv is not None:
+            approved = [self.session if arg == "<session-uuid>" else arg for arg in self.approved_argv]
+            if actual != approved:
+                raise Refused("the Foundry command line changed since prepare")
+        self.launch_tail = tail
+        super().launch(ctx, actual)
 
 
 class CappedMock(MockAdapter):
@@ -193,13 +200,15 @@ class CappedMock(MockAdapter):
         yield from super().start(ctx)
 
 
-def foundry_command(model: str, max_calls: int) -> list[str]:
+def foundry_command(model: str, max_calls: int, worktree: str | None = None, *, test_fake: bool = False) -> list[str]:
     """Foundry's CLI argv as ClaudeAdapter.start builds it in local auto mode, plus the cap (a test checks
     this against the adapter). The session id is generated per session."""
     settings = json.dumps({"permissions": {"deny": PUSH_DENY}}, separators=(",", ":"))
+    board = ["--mcp-config", board_config()] if test_fake or not board_name_taken(worktree) else []
     return ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--permission-prompt-tool", "stdio", "--permission-mode", "acceptEdits",
-            "--settings", settings, "--model", model, "--session-id", "<session-uuid>", "--max-turns", str(max_calls)]
+            *board, "--settings", settings, "--model", model, "--session-id",
+            "<session-uuid>", "--max-turns", str(max_calls)]
 
 
 def migrate(path: Path) -> None:
@@ -259,6 +268,7 @@ def prepare(task_path: Path, *, model: str, max_calls: int, timeout: int, databa
         for name in (NATIVE, FOUNDRY):
             git(["clone", "-q", "--no-hardlinks", "--template=", str(source), str(folder / name)], cwd=folder, timeout=120)
             git(["remote", "remove", "origin"], cwd=folder / name)  # no remote: nothing can be pushed
+        foundry_argv = foundry_command(model, max_calls, str(folder / FOUNDRY), test_fake=test_fake)
         plan = dict(
             version=1, folder=str(folder), source=str(source), task_file=str(Path(task_path).resolve()),
             task_key=task.key, task_hash=suite.digest(), commit=sha, provider=PROVIDER, model=model,
@@ -267,7 +277,7 @@ def prepare(task_path: Path, *, model: str, max_calls: int, timeout: int, databa
             copies={NATIVE: dict(path=str(folder / NATIVE), fingerprint=fingerprint(folder / NATIVE)),
                     FOUNDRY: dict(path=str(folder / FOUNDRY), fingerprint=fingerprint(folder / FOUNDRY))},
             native_command=native_command(exe, model, max_calls), native_prompt="standard input",
-            foundry_command=foundry_command(model, max_calls), auth=AUTH, permissions=PERMISSIONS,
+            foundry_command=foundry_argv, auth=AUTH, permissions=PERMISSIONS,
             vf_model_call_budget_required=max_calls,
             native_permissions="no permission prompt tool: " + PERMISSIONS,
             foundry=dict(path="SessionManager single-agent session via evaluation.run_supervised",
@@ -277,7 +287,8 @@ def prepare(task_path: Path, *, model: str, max_calls: int, timeout: int, databa
                          timeout_seconds=timeout, write_scope="src/**",
                          permissions=("auto mode (acceptEdits) with the approval tool; SupervisedSessionManager allows "
                                       "edit requests and denies every other request at once (benchmark-policy): " + PERMISSIONS),
-                         adapter_flags="--permission-prompt-tool stdio, --include-partial-messages, push deny rule"),
+                         adapter_flags="--permission-prompt-tool stdio, --include-partial-messages, push deny rule"
+                         + (", --mcp-config (the foundry board server)" if "--mcp-config" in foundry_argv else "")),
             notes=[TURNS_NOTE, ASYMMETRIES, "no automatic retries; one sample, do not conclude from one run"])
         plan["plan_hash"] = plan_hash(plan)
         (folder / PLAN_FILE).write_text(json.dumps(plan, indent=2), encoding="utf-8")
@@ -377,7 +388,8 @@ def _check_launch(plan_file: Path, plan: dict, confirm: str, allow_real: bool, t
     if task.digest() != plan["task_hash"]:
         raise Refused("the task file changed since prepare")
     if (plan["native_command"] != native_command(plan["cli_path"], plan["model"], plan["max_model_calls"])
-            or plan["foundry_command"] != foundry_command(plan["model"], plan["max_model_calls"])):
+            or plan["foundry_command"] != foundry_command(plan["model"], plan["max_model_calls"],
+                                                        str(folder / FOUNDRY), test_fake=test_fake)):
         raise Refused("a command line in the plan does not match its model, call limit and CLI path")
     exe, version = resolve_claude(plan["cli_path"] if test_fake else None, test_fake)
     if exe != plan["cli_path"] or version != plan["cli_version"]:
@@ -489,7 +501,7 @@ def run_foundry(plan: dict, task, folder: Path, engine) -> dict:
     made: list = []
 
     def factory(script):
-        adapter = CappedMock(script, cap) if test else CappedClaudeAdapter(cap)
+        adapter = CappedMock(script, cap) if test else CappedClaudeAdapter(cap, approved_argv=plan["foundry_command"])
         made.append(adapter)
         return adapter
 

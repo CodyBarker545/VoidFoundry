@@ -1,0 +1,131 @@
+/* Session transcript (T-DIR-2): reads like a Claude Code or Codex session, compact for a ~440 px panel.
+   Built on the design-system tokens in style.css. Nothing here may force the panel wider. */
+.wb-log { min-width: 0; }
+/* Turns are hairlines, not cards: reset the shared section-card look from style.css. */
+.ss-turn {
+  display: grid; gap: var(--space-2); min-width: 0;
+  background: transparent; border: 0; border-top: 1px solid var(--border-subtle); border-radius: 0;
+  padding: var(--space-3) 0; margin: 0;
+}
+.ss-turn:first-child { border-top: 0; padding-top: 0; }
+.ss-turn > * { margin: 0; min-width: 0; }
+.ss-turn > h4 {
+  color: var(--text-muted); font-size: var(--fs-xs); font-weight: var(--fw-medium);
+  text-transform: uppercase; letter-spacing: 0.5px;
+}
+.ss-turn > h4 small { text-transform: none; letter-spacing: 0; }
+.ss-undone > :not(h4) { opacity: 0.6; }
+
+.ss-user {
+  justify-self: end; max-width: 92%; display: grid; gap: var(--space-2);
+  background: var(--accent-subtle); border: 1px solid var(--accent-subtle-border); color: var(--on-accent-subtle);
+  border-radius: var(--radius) var(--radius) var(--radius-sm) var(--radius); padding: var(--space-2) var(--space-3);
+}
+.ss-user > * { margin: 0; }
+.ss-user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ss-user-images { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.ss-user-images small { color: var(--on-accent-subtle); }
+
+.ss-assistant { color: var(--text); overflow-wrap: anywhere; min-width: 0; }
+.ss-assistant .md > :first-child { margin-top: 0; }
+.ss-assistant .md > :last-child { margin-bottom: 0; }
+.ss-assistant pre { overflow-x: auto; max-width: 100%; }
+.ss-assistant .table { overflow-x: auto; max-width: 100%; }
+.ss-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--space-1) 0; }
+.ss-muted { color: var(--text-muted); margin: var(--space-1) 0; }
+
+/* One compact line per tool call, thinking, edit and other-events block. */
+.ss-tool, .ss-edit, .ss-think, .ss-other {
+  min-width: 0; font-size: var(--fs-sm); color: var(--text-2);
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.ss-tool > summary, .ss-edit > summary, .ss-think > summary, .ss-other > summary {
+  display: flex; align-items: baseline; gap: var(--space-2); min-width: 0; cursor: pointer;
+  padding: var(--space-1) var(--space-2); list-style-position: inside; color: var(--text);
+}
+.ss-tool[open] > summary, .ss-edit[open] > summary { border-bottom: 1px solid var(--border-subtle); margin-bottom: 0; }
+.ss-tool-name { font-weight: var(--fw-semibold); flex: none; }
+.ss-tool-summary, .ss-path {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-2);
+}
+.ss-path { flex: 0 1 auto; display: inline-block; max-width: 60%; vertical-align: bottom; }
+.ss-tool-status { flex: none; color: var(--text-muted); font-size: var(--fs-xs); }
+.ss-failed { border-color: var(--danger-border); }
+.ss-failed .ss-tool-status { color: var(--danger-fg); }
+.ss-edit > summary { flex-wrap: nowrap; }
+.ss-edit-line { font-size: var(--fs-sm); color: var(--text-2); display: flex; gap: var(--space-2); min-width: 0; }
+.ss-counts { color: var(--text-muted); white-space: nowrap; }
+.ss-tool h6 { margin: var(--space-2) var(--space-2) 0; color: var(--text-muted); font-size: var(--fs-xs); text-transform: uppercase; }
+.ss-tool > p, .ss-think > p { margin: var(--space-1) var(--space-2) var(--space-2); }
+.ss-think > summary { color: var(--text-muted); font-style: italic; }
+.ss-think > p { color: var(--text-2); }
+
+/* Output and diffs scroll inside their own block, never the panel. */
+.ss-pre {
+  margin: var(--space-1) var(--space-2) var(--space-2); padding: var(--space-2); max-height: 16rem;
+  overflow: auto; white-space: pre; max-width: 100%; box-sizing: border-box;
+  font-family: var(--font-mono); font-size: var(--fs-xs); background: var(--surface-1); border-radius: var(--radius-sm);
+}
+.ss-link {
+  background: none; border: 0; padding: 0 var(--space-2); color: var(--accent); text-decoration: underline;
+  cursor: pointer; font-size: var(--fs-xs); min-height: 0;
+}
+
+.ss-plan {
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3);
+  background: var(--surface-2); color: var(--text-2);
+}
+.ss-plan h5 { margin: 0 0 var(--space-1); font-size: var(--fs-sm); color: var(--text); }
+.ss-plan ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
+.ss-plan li { display: flex; gap: var(--space-2); align-items: baseline; overflow-wrap: anywhere; margin: 0; }
+.ss-plan li[data-status="completed"] > span:nth-child(2) { color: var(--text-muted); text-decoration: line-through; }
+.ss-box {
+  flex: none; width: 1em; height: 1em; line-height: 1em; text-align: center; font-size: var(--fs-xs);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+}
+.ss-plan small { color: var(--text-muted); }
+
+.ss-approval {
+  background: var(--warning-bg); border: 1px solid var(--warning-border); border-left-width: 4px;
+  border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); color: var(--text-2); min-width: 0;
+}
+.ss-approval h5 { margin: 0; font-size: var(--fs-sm); color: var(--warning-fg); }
+.ss-approval .ss-pre { margin-left: 0; margin-right: 0; }
+
+.ss-notice {
+  font-size: var(--fs-sm); color: var(--text-muted); overflow-wrap: anywhere;
+  border-left: 2px solid var(--border); padding-left: var(--space-2);
+}
+.ss-context { margin: var(--space-1) 0; font-size: var(--fs-sm); color: var(--text-muted); overflow-wrap: anywhere; }
+.ss-notice.ss-warning { color: var(--warning-fg); border-color: var(--warning-border); }
+.ss-notice.ss-error { color: var(--danger-fg); border-color: var(--danger-border); background: var(--danger-bg); padding: var(--space-1) var(--space-2); }
+.ss-confirm p { flex: 1 1 100%; margin: 0; }
+.ss-composer-note { flex: 1 1 100%; margin: 0; color: var(--text-muted); font-size: var(--fs-sm); }
+
+/* In the docked chat panel: a compact header, a transcript that takes all the remaining height, the composer at the bottom.
+   The workbench is pinned inside the panel so its height does not depend on its content. */
+.wb-panel-host { display: contents; }
+.sh-chat { position: relative; }
+.sh-chat .workbench.embedded { position: absolute; inset: var(--space-3); display: flex; flex-direction: column; min-height: 0; }
+.workbench.embedded > .wb-main { flex: 1 1 0; min-height: 0; }
+.workbench.embedded .wb-log { flex: 1 1 0; max-height: none; min-height: 0; padding-right: var(--space-1); overscroll-behavior: contain; }
+.workbench.embedded .wb-composer { flex: none; margin-top: 0; padding-top: var(--space-2); background: var(--surface-1); }
+.workbench.embedded .wb-composer label { flex: 1 1 100%; }
+.workbench.embedded .wb-composer textarea { min-height: 3.5rem; box-sizing: border-box; }
+.workbench.embedded .wb-main > header { flex: none; gap: var(--space-1) var(--space-2); padding: 0; margin: 0; border: 0; }
+.workbench.embedded .wb-main > header > h3 { flex: 0 1 auto; font-size: var(--fs-base); overflow-wrap: anywhere; }
+.workbench.embedded .wb-main > header > .wb-meta { flex: 1 1 0; min-width: 8rem; font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.workbench.embedded .wb-main > header > :is(details, .wb-usage) { flex: 0 0 auto; }
+.workbench.embedded .wb-main > header button { padding: 2px var(--space-2); min-height: 0; font-size: var(--fs-xs); }
+.workbench.embedded .wb-main > header .wb-actions { gap: var(--space-1); }
+
+/* Review, validation and merge panels open as an overlay over the board, with a close button. */
+.wb-overlay {
+  position: fixed; inset: var(--space-4); z-index: 30; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: var(--space-3);
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg); padding: var(--space-4);
+}
+.wb-overlay > header { display: flex; justify-content: flex-end; }
+.wb-overlay > .wb-panels { max-height: none; min-height: 0; overflow: auto; }
+.wb-overlay pre { max-width: 100%; overflow: auto; }

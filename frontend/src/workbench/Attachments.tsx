@@ -54,7 +54,7 @@ export async function uploadImage(url: string, file: File): Promise<Attachment> 
 }
 
 /** The thumbnail route needs the guard header, which an <img src> cannot send: fetch it and show a blob URL. */
-function Thumbnail({ src, alt }: { src: string; alt: string }) {
+export function Thumbnail({ src, alt }: { src: string; alt: string }) {
   const [shown, setShown] = useState<string>();
   const [failed, setFailed] = useState(false);
   useEffect(() => {

@@ -143,8 +143,9 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(screen.getByText("1 image attached", { exact: false })).toBeTruthy();
   expect(screen.queryByAltText("b.png")).toBeNull();
   expect(revoked).toContain("blob:thumb-2");
-  expect(screen.getByText("Reasoning").parentElement?.hasAttribute("open")).toBe(false);
-  expect(screen.getByText(/pytest.*Exit 0/)).toBeTruthy();
+  expect(screen.getByText("Thinking").parentElement?.hasAttribute("open")).toBe(false);
+  expect(screen.getAllByText("pytest").length).toBeGreaterThan(0); // the line and the expanded input
+  expect(screen.getByText("Completed · Exit 0")).toBeTruthy();
   expect(screen.getByText("+pass")).toBeTruthy();
   expect(screen.getByText(/Verify fixture/)).toBeTruthy();
   expect(screen.getByText("Turn 1 usage")).toBeTruthy();
@@ -274,12 +275,12 @@ test("shows session markers and filters sessions", async () => {
   fake(kinds.map((kind, index) => ({ sequence: index + 1, kind, data: kind === "context.usage" ? { compacted: true, tokens: 42 } : kind === "attachment.added" ? { name: "fixture.png" } : kind === "checkpoint.created" ? { id: "cp1" } : kind === "provider.other" ? { text: "provider payload" } : {} })));
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context compacted · tokens: 42");
-  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "2 provider events"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
+  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "Other events · 3"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
   expect(screen.queryByText("unknown.future")).toBeNull();
   expect(screen.queryByText("provider.other", { exact: true })).toBeNull();
-  fireEvent.click(screen.getByText("2 provider events"));
+  fireEvent.click(screen.getByText("Other events · 3"));
   expect(screen.getAllByText(/provider payload/)).toHaveLength(2);
-  expect(screen.getByText("2 provider events").parentElement?.hasAttribute("open")).toBe(true);
+  expect(screen.getByText("Other events · 3").parentElement?.hasAttribute("open")).toBe(true);
   fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "another" } });
   expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
   expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
@@ -342,7 +343,37 @@ test("timeline handles uncompacted usage and collapses CLI events", async () => 
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context usage");
   expect(screen.getByText("session.cli").parentElement?.hasAttribute("open")).toBe(false);
-  expect(screen.getByText("2 provider events").parentElement?.hasAttribute("open")).toBe(false);
+  expect(screen.getByText("Other events · 3").parentElement?.hasAttribute("open")).toBe(false);
+});
+
+test("a turn keeps one Other events group and the latest context line at its end", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const usage = (tokens: number) => ({ tokens, window: 258400, input_tokens: tokens });
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "provider.other", data: { text: "first payload" } },
+    { sequence: 3, kind: "message.completed", data: { text: "First reply" } },
+    { sequence: 4, kind: "context.usage", data: usage(1000) },
+    { sequence: 5, kind: "provider.other", data: { text: "second payload" } },
+    { sequence: 6, kind: "tool.started", data: { call_id: "t", tool: "shell", summary: "ls" } },
+    { sequence: 7, kind: "context.usage", data: usage(2000) },
+    { sequence: 8, kind: "unknown.future", data: {} },
+    { sequence: 9, kind: "message.completed", data: { text: "Last reply" } },
+    { sequence: 10, kind: "context.usage", data: usage(48114) },
+    { sequence: 11, kind: "turn.completed", data: {} },
+    { sequence: 12, kind: "turn.started", data: {} },
+    { sequence: 13, kind: "message.completed", data: { text: "Quiet turn" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const group = (await screen.findByText("Other events · 5")).closest("details")!;
+  const turn = group.closest("section")!;
+  expect(within(turn).queryByText("Context 1,000 / 258,400 (0%)")).toBeNull();
+  expect(within(turn).getAllByText(/^Context \d/)).toHaveLength(1);
+  expect(group.querySelectorAll("pre")).toHaveLength(5);
+  expect(group.textContent).toMatch(/first payload[\s\S]*context\.usage[\s\S]*second payload[\s\S]*context\.usage[\s\S]*unknown\.future/);
+  expect(screen.getAllByText(/^Other events/)).toHaveLength(1);
+  const order = [screen.getByText("First reply"), within(turn).getByText("shell"), screen.getByText("Last reply"), group, within(turn).getByText("Context 48,114 / 258,400 (19%)")];
+  order.slice(1).forEach((node, index) => expect(order[index].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy());
+  expect(within(turn).queryByText("Quiet turn")).toBeNull();
+  expect(screen.getByText("Quiet turn").closest("section")!.querySelector("details.ss-other")).toBeNull();
 });
 
 test("help lists the supported commands only", async () => {

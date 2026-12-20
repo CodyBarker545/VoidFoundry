@@ -167,7 +167,6 @@ test("Validation navigation requires an active project and loads the selected pr
     throw new Error("Unexpected request " + url);
   });
   mount(<App />);
-  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
   const nav = screen.getByRole("button", { name: /Validation/ }) as HTMLButtonElement;
   expect(nav.disabled).toBe(true);
   workspace.resolve(ok({ agents: [], chat_available: true, projects: [

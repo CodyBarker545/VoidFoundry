@@ -2,9 +2,14 @@
 import base64
 import json
 import logging
+import os
+import stat
+import sys
 import uuid
 from hashlib import sha256
+from pathlib import Path
 
+from .. import board_mcp
 from ..events import event
 from ..local import is_push
 from ..scope import normalize, protected
@@ -22,6 +27,81 @@ TOOLS = {"Bash": "shell", "Read": "read", "Glob": "search", "Grep": "search", "E
 TOKENS = {k: k for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens",
                          "cache_read_input_tokens")}
 IMAGES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+# T-DIR-5: the platform's own board tools (backend/app/board_mcp.py); posting changes nothing in the project.
+BOARD_SERVER = "void_foundry_board"  # distinctive: an operator server of the same name would inherit the auto-allow
+BOARD_PREFIX = f"mcp__{BOARD_SERVER}__"
+BOARD_TOOLS = {BOARD_PREFIX + name for name in board_mcp.TOOLS}
+
+
+def board_config() -> str:
+    server = dict(command=sys.executable, args=["-I", "-S", str(Path(board_mcp.__file__).resolve())])
+    return json.dumps(dict(mcpServers={BOARD_SERVER: server}), separators=(",", ":"))
+
+
+MAX_CLAUDE_CONFIG = 20 * 1024 * 1024
+MAX_CONFIG_DEPTH = 64
+
+
+_NOT_BRACKET = bytes(set(range(256)) - set(b"[]{}"))
+_SAME_BRACKET = bytes.maketrans(b"{}", b"[]")
+
+
+def _too_deep(raw: bytes) -> bool:
+    """True when JSON bracket nesting in `raw` passes MAX_CONFIG_DEPTH (strings skipped).
+
+    Built from C-speed bytes operations only (no per-byte Python loop): escaped backslashes and quotes
+    are dropped, the text between quotes is cut out, only brackets are kept (both kinds as one), and
+    empty pairs are then removed one level per pass. The bracket kind never mattered to the limit."""
+    if raw.count(b"[") + raw.count(b"{") <= MAX_CONFIG_DEPTH:
+        return False
+    text = raw.replace(b"\\\\", b"").replace(b'\\"', b"")
+    text = b"".join(text.split(b'"')[::2])  # an unterminated string runs to the end of the file
+    text = text.translate(_SAME_BRACKET, _NOT_BRACKET)
+    height = 0
+    while height <= MAX_CONFIG_DEPTH:
+        peeled = text.replace(b"[]", b"")
+        if len(peeled) == len(text):
+            break
+        text, height = peeled, height + 1
+    # Valid JSON leaves nothing behind, so `height` is its depth. Brackets that never close can only
+    # add to the depth, so they count against the limit too (never fail open on odd input).
+    return height + text.count(b"[") > MAX_CONFIG_DEPTH
+
+
+def _board_scan(path: Path) -> dict | None:
+    """An absent or invalid JSON config has no active servers. An incomplete scan disables the tool."""
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CLAUDE_CONFIG
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return None
+        with path.open("rb") as file:
+            raw = file.read(MAX_CLAUDE_CONFIG + 1)
+        if len(raw) > MAX_CLAUDE_CONFIG:
+            return None
+        if _too_deep(raw):
+            return None
+        data = json.loads(raw)
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeError):
+        return {}
+    except (OSError, RecursionError, ValueError):
+        return None
+    return data if isinstance(data, dict) else {}
+
+
+def board_name_taken(worktree: str | None = None) -> bool:
+    """Disable auto-allow when Claude may already own the board server name."""
+    same = lambda p: str(p).replace("\\", "/").rstrip("/").casefold()  # noqa: E731
+    project = _board_scan(Path(worktree) / ".mcp.json") if worktree else {}
+    user = _board_scan(Path(os.path.expanduser("~")) / ".claude.json")
+    if project is None or user is None:
+        return True
+    scopes = [project, user]
+    projects = user.get("projects")
+    if worktree and isinstance(projects, dict):
+        scopes.extend(value for key, value in projects.items() if same(key) == same(worktree))
+    return any(isinstance(scope, dict) and isinstance(scope.get("mcpServers"), dict)
+               and BOARD_SERVER in scope["mcpServers"] for scope in scopes)
 
 
 class ClaudeAdapter(Wire):
@@ -38,6 +118,8 @@ class ClaudeAdapter(Wire):
         self.images = []
         self.early = []
         self.cli_version = None
+        self.board = True  # the platform board tool is ours (False once its name is found taken)
+        self.notices = []
 
     def control(self, subtype, **fields):
         self.sequence += 1
@@ -66,6 +148,14 @@ class ClaudeAdapter(Wire):
             # The operator's own settings, sign-in and MCP servers load as usual (C22); the
             # platform only adds push denial on top. Claude has no OS sandbox on Windows.
             settings = {"permissions": {"deny": PUSH_DENY}}
+            # T-DIR-5: the Foundry board tools, added to (never replacing) the operator's MCP servers;
+            # no --strict-mcp-config here. Inline JSON, so there is no file to clean up.
+            self.board = not board_name_taken(getattr(ctx.ref, "path", None))
+            if self.board:
+                argv.extend(["--mcp-config", board_config()])
+            else:
+                self.notices.append(event("session.warning", code="board_tool_off",
+                                          text=f"The board tool is off: an MCP server named {BOARD_SERVER} already exists."))
         else:
             require(ctx.mode != "full")
             settings = {"sandbox": {"enabled": True, "failIfUnavailable": True,
@@ -91,6 +181,8 @@ class ClaudeAdapter(Wire):
             yield event("session.resumed" if self.resume and not self.fork else "session.started",
                         provider=self.name, provider_session=self.session, model=ctx.model, mode=ctx.mode)
             yield from (e for e in self.early if e.kind == "session.cli")
+            yield from self.notices
+            self.notices.clear()
             self.early.clear()
         except Exception:
             self.abort()
@@ -123,6 +215,14 @@ class ClaudeAdapter(Wire):
             return event("provider.other", method=string(req["subtype"]), denied=True)
         tool, data = string(req["tool_name"]), req["input"]
         require(isinstance(data, dict))
+        if ctx.local and self.board and tool in BOARD_TOOLS:
+            # Posting to the board changes nothing in the project: allowed without asking, in every
+            # mode (Plan too). The call is still validated by the server and again before it is recorded.
+            result = (dict(behavior="deny", message="Denied: the session is being cancelled") if ctx.cancel.is_set()
+                      else dict(behavior="allow", updatedInput=data))
+            self.write(dict(type="control_response", response=dict(subtype="success", request_id=key,
+                                                                  response=result)))
+            return None
         details = {"call_id": identifier(req["tool_use_id"])}
         eligible = ctx.mode != "plan" and not ctx.cancel.is_set() and not find_secret(json.dumps(data))
         message = "Denied by platform policy"
@@ -225,7 +325,7 @@ class ClaudeAdapter(Wire):
                 key, name, data = identifier(block["id"]), string(block["name"]), block["input"]
                 require(key not in calls and isinstance(data, dict))
                 tool = "mcp" if name.startswith("mcp__") else TOOLS.get(name, "other")
-                calls[key] = (tool, data)
+                calls[key] = (tool, data, name)
                 yield event("tool.started", tool=tool, call_id=key, summary=data.get("command") or name)
                 if tool == "todo":
                     yield event("plan.updated", items=[dict(content=i["content"], status=i["status"])
@@ -241,7 +341,7 @@ class ClaudeAdapter(Wire):
             if block["type"] != "tool_result":
                 continue
             key = identifier(block["tool_use_id"])
-            tool, data = calls.pop(key)
+            tool, data, name = calls.pop(key)
             content = block.get("content", "")
             if isinstance(content, list):
                 content = "\n".join(i["text"] for i in content if i["type"] == "text")
@@ -252,6 +352,11 @@ class ClaudeAdapter(Wire):
             yield event("tool.completed", call_id=key, status="failed" if failed else "completed")
             if not failed and tool in ("edit", "write"):
                 yield event("file.changed", path=relative(ctx, data["file_path"]), change=tool)
+            if not failed and ctx.local and self.board and name in BOARD_TOOLS:
+                try:  # only validated fields; a call the server refused already told the agent
+                    yield event("board.posted", **board_mcp.validate_call(name.removeprefix(BOARD_PREFIX), data))
+                except ValueError:
+                    pass
 
     def clear_images(self):
         self.images.clear()
