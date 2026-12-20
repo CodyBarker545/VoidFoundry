@@ -148,3 +148,7 @@
 .bd-closed-list .bd-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bd-closed-list .bd-agent-by, .bd-closed-list .bd-turn { color: #8d8aa0; font-size: 11px; white-space: nowrap; }
 .bd-chip.bd-toast { display: flex; align-items: center; gap: 8px; }
+/* The Closed list reuses .bd-hidden-list, whose buttons are full-width rows: Reopen keeps its own width and the title takes the free space. */
+.bd-closed-list li > button.bd-control { width: auto; flex: 0 0 auto; text-align: center; padding: 4px 10px; }
+.bd-closed-list li > .bd-kind-icon, .bd-closed-list li > .bd-turn, .bd-closed-list li > .bd-agent-by { flex: 0 0 auto; }
+.bd-closed-list li > .bd-title { flex: 1 1 0; min-width: 0; }
