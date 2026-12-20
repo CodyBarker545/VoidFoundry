@@ -610,7 +610,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   useEffect(() => { markCovered(); }); // after every render: new card elements appear here
 
   const onChange = useCallback((elements: readonly ExcalidrawElement[], appState: AppState) => {
-    requestAnimationFrame(() => markCoveredRef.current()); // after React has drawn the cards
+    setTimeout(() => markCoveredRef.current(), 0); // after React has drawn the cards
     let membership = false;
     const own: string[] = [];
     for (const el of elements) {
