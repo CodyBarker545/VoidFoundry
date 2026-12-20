@@ -21,7 +21,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from PIL import Image, ImageOps, ImageSequence
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from fastapi import Query, Response
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -39,6 +39,7 @@ log = logging.getLogger(__name__)
 
 MAX_SCENE_BYTES = 1024 * 1024
 MAX_ITEMS = 500
+MAX_CLOSED_LIST = 500
 MAX_TEXT = 200_000
 INLINE_KINDS = ("note", "code", "diff", "document")
 KINDS = INLINE_KINDS + ("model", "image", "compare")  # every kind a card can have (compare: T-DIR-5 before and after)
@@ -186,7 +187,7 @@ def derive(engine, session_id: str, repo) -> None:
                     item = by_key.get(path)
                     if item is None and status == "D":
                         continue  # a deleted file that never had a card gets none
-                    if item is not None:  # keeps its place, size and hidden state: only what it shows changes
+                    if item is not None:  # keeps its place, size, hidden and closed state: only what it shows changes
                         item.content, item.source, item.title = content, source, PurePosixPath(path).name
                         continue
                     if len(by_key) >= MAX_AUTO_ITEMS:
@@ -288,6 +289,7 @@ class ItemPatch(BaseModel):
     height: float | None = Field(default=None, allow_inf_nan=False, ge=40, le=4000)
     z: StrictInt | None = None
     hidden: StrictBool | None = None
+    closed: StrictBool | None = None
     title: str | None = Field(default=None, min_length=1, max_length=200)
 
 
@@ -626,10 +628,25 @@ def router(engine):
             log.exception("board: automatic items could not be derived for session %s", session_id)
         with Session(engine) as s:
             board = s.scalar(select(db.SessionBoard).filter_by(session_id=session_id))
-            items = s.scalars(select(db.BoardItem).filter_by(session_id=session_id)
+            items = s.scalars(select(db.BoardItem).filter_by(session_id=session_id, closed=False)
                               .order_by(db.BoardItem.z, db.BoardItem.created_at, db.BoardItem.id))
+            closed = s.scalar(select(func.count()).select_from(db.BoardItem)
+                              .filter_by(session_id=session_id, closed=True))
             return dict(scene=board.scene if board else [], viewport=board.viewport if board else None,
-                        revision=board.revision if board else 0, items=[item_view(i) for i in items])
+                        revision=board.revision if board else 0, items=[item_view(i) for i in items],
+                        closed_count=closed)
+
+    @api.get("/closed")
+    def read_closed(request: Request, project_id: str, session_id: str):
+        """T-DIR-11: the closed cards, newest change first, without content. closed_at is null: there is no
+        column or event for it, so the order is the item's last update."""
+        with Session(engine) as s:
+            check(request, s, project_id, session_id)
+            rows = s.scalars(select(db.BoardItem).filter_by(session_id=session_id, closed=True)
+                             .order_by(db.BoardItem.updated_at.desc(), db.BoardItem.id.desc())
+                             .limit(MAX_CLOSED_LIST))
+            return dict(items=[dict(id=r.id, kind=r.kind, title=r.title, origin=r.origin, source=r.source,
+                                    closed_at=None) for r in rows])
 
     @api.put("/scene")
     def save_scene(request: Request, project_id: str, session_id: str, data: SceneSave):
@@ -696,6 +713,8 @@ def router(engine):
                 if value is None:
                     raise HTTPException(422, f"{name} cannot be null")
                 setattr(row, name, value)
+            if data.closed is False and data.hidden is None:
+                row.hidden = False  # a reopened card is visible
             s.commit()
             return item_view(row)
 

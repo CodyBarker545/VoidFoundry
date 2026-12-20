@@ -425,6 +425,7 @@ class BoardItem(Base):
     height = col(Float, nullable=False)
     z = col(Integer, nullable=False, default=0)
     hidden = col(Boolean, nullable=False, default=False)
+    closed = col(Boolean, nullable=False, default=False, server_default="0")  # T-DIR-11: out of the board until reopened
     auto_key = col(String)  # T-DIR-4: the file path of an automatic item; null for other items
     __table_args__ = (Index("ux_board_items_auto", "session_id", "auto_key", unique=True),)
 
