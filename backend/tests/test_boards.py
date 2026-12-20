@@ -51,7 +51,7 @@ def test_board_api(rig):
     c, engine = rig["client"], rig["engine"]
 
     # empty board: nothing is created by reading
-    assert c.get(url(rig)).json() == dict(scene=[], viewport=None, revision=0, items=[])
+    assert c.get(url(rig)).json() == dict(scene=[], viewport=None, revision=0, items=[], closed_count=0)
     with Session(engine) as s:
         assert s.scalar(select(db.SessionBoard.id)) is None
 

@@ -190,7 +190,7 @@ def test_board_migration_round_trip_populated(engine):
         "id", "created_at", "updated_at", "session_id", "scene", "viewport", "revision", "auto_checkpoint"}
     assert {c["name"] for c in inspect(engine).get_columns("board_items")} == {
         "id", "created_at", "updated_at", "session_id", "kind", "title", "origin", "source", "content",
-        "x", "y", "width", "height", "z", "hidden", "auto_key"}
+        "x", "y", "width", "height", "z", "hidden", "closed", "auto_key"}
     with Session(engine) as s, s.begin():
         project = db.Project(name="P", path="/p")
         s.add(project)
