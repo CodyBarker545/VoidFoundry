@@ -16,7 +16,7 @@ from ..local import is_push, local_env, resolve_cli, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
 from ..worker import MAX_LINE
-from .base import EFFORTS
+from .base import EFFORTS, SessionContext
 from .wire import ProtocolError, Wire, counts, frame, identifier, model_name, relative, require, string
 
 
@@ -190,6 +190,7 @@ class CodexAdapter(Wire):
         self.resume = identifier(resume) if resume else None
         require(not fork or self.resume)
         self.fork = fork
+        self.awaiting_resumed_turn = False
         self.sequence = 0
         self.seen = set()
         self.turn_ids = set()
@@ -252,7 +253,8 @@ class CodexAdapter(Wire):
             self.thread = identifier(reply["thread"]["id"])
             if self.resume:
                 require((self.thread != self.resume) == self.fork)
-            yield event("session.resumed" if method == "thread/resume" else "session.started",
+            self.awaiting_resumed_turn = method == "thread/resume"
+            yield event("session.resumed" if self.awaiting_resumed_turn else "session.started",
                         provider=self.name, provider_session=self.thread, model=string(reply["model"]), mode=ctx.mode)
             if ctx.local:
                 yield event("session.cli", provider=self.name, version=version,
@@ -260,6 +262,13 @@ class CodexAdapter(Wire):
         except Exception:
             self.abort()
             raise
+
+    @staticmethod
+    def settings_preflight(ctx: SessionContext, *, model: str | None, effort: str | None) -> str | None:
+        # TurnStartParams documents persistent overrides and provides no reset operation.
+        if (ctx.model is not None and model is None) or (ctx.effort is not None and effort is None):
+            return "Start a new session to use the provider default for Codex model or effort."
+        return None
 
     def apply_settings(self, ctx, changed):
         """Model and effort ride on every turn/start. A mode change needs new sandbox and approval
@@ -337,6 +346,8 @@ class CodexAdapter(Wire):
 
     def exchange(self, ctx, text):
         pending = []
+        awaiting_resumed_turn = self.awaiting_resumed_turn
+        self.awaiting_resumed_turn = False
         params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}
         if ctx.model:
             params["model"] = model_name(ctx.model)
@@ -356,7 +367,7 @@ class CodexAdapter(Wire):
             interrupt_id = self.request("turn/interrupt", dict(threadId=self.thread, turnId=turn))
 
         yield event("turn.started", turn_id=turn)
-        for msg in chain(pending, self.receive(ctx, interrupt=interrupt)):
+        for index, msg in enumerate(chain(pending, self.receive(ctx, interrupt=interrupt))):
             if "method" not in msg:
                 require(interrupt_id is not None and msg.get("id") == interrupt_id
                         and "result" in msg and "error" not in msg)
@@ -366,8 +377,12 @@ class CodexAdapter(Wire):
             require(isinstance(p, dict) and "result" not in msg and "error" not in msg)
             if method in SCOPED or method in ("turn/started", "turn/completed"):
                 require(p.get("threadId") == self.thread)
-                if method not in ("turn/started", "turn/completed"):
-                    require(p.get("turnId") == turn)
+                if method not in ("turn/started", "turn/completed") and p.get("turnId") != turn:
+                    # Resume can replay previous-turn usage before the first turn/start reply.
+                    require(awaiting_resumed_turn and index < len(pending)
+                            and method == "thread/tokenUsage/updated")
+                    identifier(p.get("turnId"))
+                    continue
             if "id" in msg:
                 other = self.approval(ctx, msg["id"], method, p)
                 if other:

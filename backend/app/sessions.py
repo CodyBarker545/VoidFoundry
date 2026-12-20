@@ -673,6 +673,12 @@ class SessionManager:
                 allowed or tuple(m for m, _ in standard_models(live.adapter))):
             raise SessionError("provider", "model is not allowed for this project")
 
+        preflight = getattr(live.adapter, "settings_preflight", None)
+        if preflight:
+            refusal = preflight(ctx, model=model, effort=new["effort"])
+            if refusal:
+                raise SessionError("provider_default", refusal)
+
         changed = {key for key in new if new[key] != getattr(row, key)}
         if model != ctx.model:
             changed.add("model")
