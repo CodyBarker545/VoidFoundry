@@ -63,6 +63,8 @@
 .bd-btn:hover { background: #2b2140; color: #fff; }
 .bd-first { margin-left: auto; }
 .bd-hint + .bd-btn { margin-left: 0; }
+/* A card holding an iframe (a PDF) cannot be clipped (its viewer stops painting), so while another card covers it nothing in it takes the pointer. */
+.bd-card[data-covered-whole] .bd-body, .bd-card[data-covered-whole] iframe, .bd-card[data-covered-whole] .bd-btn, .bd-card[data-covered-whole] .bd-grip { pointer-events: none; }
 /* A card under another is clipped (inline clip-path, set by Board) to the part nothing covers: the clipped part cannot be hit, so a press there reaches the top card. */
 .bd-body { flex: 1 1 auto; min-height: 0; position: relative; pointer-events: auto; overflow: auto; overscroll-behavior: contain; }
 

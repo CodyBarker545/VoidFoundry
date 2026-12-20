@@ -59,7 +59,7 @@ beforeAll(() => {
     if (url === B && method === "GET") return res(200, { scene: [], viewport: null, revision: 1, items: [...open], closed_count: 0 });
     if (url === B + "/scene" && method === "PUT") return res(200, { revision: 2 });
     if (url.startsWith(B + "/items/") && method === "PATCH") return res(200, { ...open.find((i) => url.endsWith("/" + i.id)), ...JSON.parse(init.body) });
-    if (url.includes("/uploads/")) return res(404);
+    if (url.includes("/uploads/")) return { ...res(200), arrayBuffer: async () => new TextEncoder().encode("%PDF-1.4").buffer };
     throw new Error("Unexpected request " + method + " " + url);
   });
 });
@@ -85,14 +85,28 @@ test("clipPath keeps the uncovered part of a card as disjoint pieces", () => {
   expect(two).toBe('path("M75 0h25v100h-25z")');
 });
 
-test("a PDF card under another card is marked from the geometry alone, without any pointer event", async () => {
+test("a card with an iframe (a PDF) is never clipped, which would blank Chrome's viewer: it is inert as a whole while covered", async () => {
   open = [note("low", 10, 0, { kind: "document", content: { upload: "a".repeat(64), media_type: "application/pdf", name: "check.pdf", bytes: 5 } }), note("high", 150, 1)];
   await mount();
   expect(h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""))).toEqual(["low", "high"]); // high is on top
+  await waitFor(() => expect(card("low").querySelector("iframe.bd-pdf")).toBeTruthy());
+  await waitFor(() => expect(card("low").hasAttribute("data-covered-whole")).toBe(true));
+  expect(card("low").style.getPropertyValue("clip-path")).toBe("");   // no clip on an ancestor of the PDF
+  expect(covered("low")).toBe(false);
+  expect(card("high").hasAttribute("data-covered-whole") || covered("high")).toBe(false); // the top card gets the press anywhere
+  // moved clear: the PDF card is whole again (and, having no clip ever, was never made to repaint)
+  act(() => { h.els = h.els.map((e: any) => e.link?.endsWith("high") ? { ...e, x: 900, version: e.version + 1 } : e); h.force(); h.props.onChange(h.els, h.app); });
+  await waitFor(() => expect(card("low").hasAttribute("data-covered-whole")).toBe(false));
+  expect(card("low").querySelector("iframe.bd-pdf")).toBeTruthy();
+});
+
+test("a card without an iframe is clipped to its uncovered part", async () => {
+  open = [note("low", 10, 0), note("high", 150, 1)];
+  await mount();
   await waitFor(() => expect(covered("low")).toBe(true));
-  expect(covered("high")).toBe(false);                         // the top card is never clipped: it gets the press anywhere
-  expect(card("low").dataset.coveredKey).toBe("140,0,160,200"); // low spans x 10..310, high starts at 150: 160 wide overlap
-  expect(card("low").querySelector("iframe.bd-pdf") ?? card("low")).toBeTruthy();
+  expect(covered("high")).toBe(false);
+  expect(card("low").dataset.coveredKey).toBe("140,0,160,200"); // low spans x 10..310, high starts at 150
+  expect(card("low").hasAttribute("data-covered-whole")).toBe(false);
 });
 
 test("a card that overlaps nothing is not clipped, and moving the top card away frees the lower one", async () => {

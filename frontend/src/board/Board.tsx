@@ -589,7 +589,8 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   // Overlapping cards: a card's body, buttons and any iframe (a PDF) take the pointer themselves, below Excalidraw's canvas, so where a
   // card lies under another they would swallow the press meant for the card on top. From the scene's geometry and order (not from where
   // the pointer is: an iframe never reports it) each card is clipped to the part no higher card covers; a clipped-away part cannot be hit,
-  // so the press falls through to the canvas and Excalidraw drags the top card. The uncovered part of the lower card stays fully usable.
+  // so the press falls through to the canvas and Excalidraw drags the top card. The uncovered part of the lower card stays fully usable,
+  // except for a card holding an iframe, which is inert as a whole while covered.
   const markCovered = useCallback(() => {
     const board = apiRef.current, root = rootRef.current;
     if (!board || !root) return;
@@ -598,10 +599,15 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
       const el = root.querySelector<HTMLElement>(`.bd-card[data-item-id="${itemIdOf(c.link)}"]`);
       if (!el) continue;
       const above = coveredBy(c, cards.slice(i + 1));
-      const key = above.map((r) => r.join(",")).join(";");
+      // A card with an iframe (a PDF) is never clipped: Chrome's PDF viewer stops painting under a clipped ancestor and stays blank.
+      // It is inert as a whole while anything covers it instead (board.css): it cannot be scrolled then, but it paints and drags.
+      const framed = el.querySelector("iframe") !== null;
+      const key = above.map((r) => r.join(",")).join(";") + (framed ? "|frame" : "");
       if (el.dataset.coveredKey === key) continue;
       el.dataset.coveredKey = key;
-      if (!above.length) { el.removeAttribute("data-covered"); el.style.removeProperty("clip-path"); continue; }
+      el.removeAttribute("data-covered"); el.removeAttribute("data-covered-whole"); el.style.removeProperty("clip-path");
+      if (!above.length) continue;
+      if (framed) { el.setAttribute("data-covered-whole", ""); continue; }
       el.setAttribute("data-covered", "");
       el.style.setProperty("clip-path", clipPath(c.width, c.height, above));
     }
