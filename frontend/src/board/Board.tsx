@@ -7,14 +7,14 @@ import {
 import "@excalidraw/excalidraw/index.css";
 import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import type { ExcalidrawElement, NonDeleted, ExcalidrawEmbeddableElement } from "@excalidraw/excalidraw/element/types";
-import { Eye, Plus } from "lucide-react";
+import { Archive, Eye, Plus } from "lucide-react";
 import {
-  compareUrls as itemCompareUrls, createItem, itemDiffUrl, itemFileUrl, isFileBacked, isProjectFile, itemPath, loadBoard, patchItem,
+  compareUrls as itemCompareUrls, createItem, itemDiffUrl, itemFileUrl, isFileBacked, isProjectFile, itemPath, loadBoard, loadClosed, patchItem,
   saveScene, StaleBoard, TooLarge, UploadRefused, uploadFile,
-  type BoardData, type BoardItem, type ItemPatch, type Viewport,
+  type BoardData, type BoardItem, type ClosedRow, type ItemPatch, type Viewport,
 } from "./api";
 import { deliver, referenceText, useReferenceBridge, type BoardReference } from "../shell/reference";
-import { EnlargedItem, ItemCard } from "./viewers";
+import { EnlargedItem, ItemCard, KIND_ICON } from "./viewers";
 import { HistoryLayout } from "./History";
 import "./board.css";
 
@@ -30,6 +30,7 @@ const POLL_MS = 4000;
 const FRESH_MS = 3000;
 export const MAX_DROP = 10; // files uploaded from one drop
 const TOAST_MS = 8000;
+const UNDO_MS = 6000; // how long "Closed <title>" offers Undo
 const STAGGER = 24; // each further file of a drop sits this far down and right of the one before
 export type Filter = "all" | "files" | "notes";
 const FILTERS: [Filter, string][] = [["all", "All"], ["files", "Files"], ["notes", "Notes"]];
@@ -54,7 +55,15 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 }) {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
-  const items = useRef(new Map<string, BoardItem>(data.items.map((i) => [i.id, i])));
+  const items = useRef(new Map<string, BoardItem>(data.items.filter((i) => !i.closed).map((i) => [i.id, i])));
+  // Closed cards: ids closed here (a poll must not bring them back while the server catches up), the count, and the list.
+  const closedLocal = useRef(new Set<string>());
+  const localAdded = useRef(new Map<string, number>()); // id -> when this window added or restored it (a poll that began earlier cannot know it)
+  const inflight = useRef(0); // close/reopen requests not yet answered
+  const [closedCount, setClosedCount] = useState(data.closed_count ?? 0);
+  const [closedOpen, setClosedOpen] = useState(false);
+  const [closedRows, setClosedRows] = useState<ClosedRow[] | null>(null);
+  const [closedFailed, setClosedFailed] = useState(false);
   const [tick, bump] = useReducer((n: number) => n + 1, 0);
   const [filter, setFilter] = useState<Filter>("all");
   const filterRef = useRef<Filter>("all");
@@ -70,7 +79,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const [hiddenOpen, setHiddenOpen] = useState(false);
   const [problem, setProblem] = useState("");
   const [uploading, setUploading] = useState(0);
-  const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
+  const [toasts, setToasts] = useState<{ id: number; text: string; undo?: () => void }[]>([]);
   const toastId = useRef(0);
   const bridge = useReferenceBridge();
 
@@ -116,7 +125,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         const fresh = await reload();
         revision.current = fresh.revision;
         // Items another window added appear here; items we already know keep our version.
-        const added = fresh.items.filter((i) => !items.current.has(i.id));
+        const added = fresh.items.filter((i) => !i.closed && !closedLocal.current.has(i.id) && !items.current.has(i.id));
         if (added.length) { added.forEach((i) => items.current.set(i.id, i)); applyItems(); bump(); }
         // Take what we send out of the queue before waiting, so a change made during the save is not discarded.
         const again = latest.current ?? mine;
@@ -156,7 +165,12 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const next = current.map((el) => {
       const id = itemIdOf(el.link);
       const item = id ? items.current.get(id) : undefined;
-      if (!item) return el;
+      if (!item) {
+        // A card whose item is gone (closed) leaves the scene; nothing else removes it.
+        if (!id || el.isDeleted) return el;
+        changed = true;
+        return { ...el, isDeleted: true, version: el.version + 1, versionNonce: Math.floor(Math.random() * 2 ** 31) } as ExcalidrawElement;
+      }
       known.add(item.id);
       const gone = item.hidden || !passes(item, filterRef.current);
       const same = el.isDeleted === gone && GEOMETRY.every((k) => el[k] === item[k]);
@@ -179,11 +193,21 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     if (polling.current) { again.current = true; return; }
     polling.current = true;
     try {
+      const started = Date.now();
       const latestBoard = await reload();
       if (!mounted.current) return;
       const added: string[] = [];
       let changed = false;
-      for (const next of latestBoard.items) {
+      if (typeof latestBoard.closed_count === "number" && inflight.current === 0) setClosedCount(latestBoard.closed_count);
+      // Closed cards never come back by themselves: skip them, and drop what the server no longer lists.
+      const open = latestBoard.items.filter((i) => !i.closed && !closedLocal.current.has(i.id));
+      const listed = new Set(open.map((i) => i.id));
+      for (const id of [...items.current.keys()]) {
+        if (listed.has(id) || (localAdded.current.get(id) ?? 0) >= started) continue;
+        items.current.delete(id);
+        changed = true;
+      }
+      for (const next of open) {
         const have = items.current.get(next.id);
         if (!have) { items.current.set(next.id, next); changed = true; if (next.origin !== "human") added.push(next.id); continue; }
         if (have.title !== next.title || JSON.stringify(have.content) !== JSON.stringify(next.content)
@@ -225,6 +249,75 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   }, [live, pollOnce]);
 
   useEffect(() => { filterRef.current = filter; applyItems(false); bump(); }, [filter]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Close a card: it leaves the board at once; "Closed <title>" offers Undo for a few seconds. */
+  function closeItem(id: string) {
+    const item = items.current.get(id);
+    if (!item) return;
+    const pending = patches.current.get(id);
+    if (pending) { clearTimeout(pending.timer); patches.current.delete(id); } // its changes ride along with the close
+    items.current.delete(id);
+    closedLocal.current.add(id);
+    setClosedCount((n) => n + 1);
+    setClosedRows(null);
+    setEnlargedId((cur) => (cur === id ? null : cur));
+    applyItems(false);
+    bump();
+    inflight.current++;
+    const done = patchItem(projectId, sessionId, id, { ...pending?.patch, closed: true }).then(() => true, () => false).finally(() => { inflight.current--; });
+    const toastKey = ++toastId.current;
+    const dismiss = () => setToasts((list) => list.filter((t) => t.id !== toastKey));
+    setToasts((list) => [...list, { id: toastKey, text: `Closed ${item.title}`, undo: () => { dismiss(); void undo(); } }]);
+    setTimeout(() => mounted.current && dismiss(), UNDO_MS);
+    const bring = (back: BoardItem) => {
+      items.current.set(id, back);
+      closedLocal.current.delete(id);
+      localAdded.current.set(id, Date.now());
+      setClosedCount((n) => Math.max(0, n - 1));
+      setClosedRows(null);
+      applyItems(false);
+      bump();
+    };
+    void done.then((ok) => {
+      if (ok || !mounted.current) return;
+      dismiss();
+      bring(item);
+      if (pending) queuePatch(id, pending.patch);
+      toast(`${item.title} could not be closed.`);
+    });
+    const card = item;
+    async function undo() {
+      if (!(await done) || !mounted.current) return;
+      inflight.current++;
+      try {
+        const back = await patchItem(projectId, sessionId, id, { closed: false });
+        if (mounted.current) bring({ ...card, hidden: false, ...(back && typeof back.id === "string" ? { ...back, closed: false } : {}) });
+      } catch { if (mounted.current) toast(`${card.title} could not be reopened.`); }
+      finally { inflight.current--; }
+    }
+  }
+
+  function openClosed() {
+    if (closedOpen) return setClosedOpen(false);
+    setClosedOpen(true); setClosedRows(null); setClosedFailed(false);
+    loadClosed(projectId, sessionId).then((rows) => mounted.current && setClosedRows(rows), () => mounted.current && setClosedFailed(true));
+  }
+
+  async function reopen(row: ClosedRow) {
+    inflight.current++;
+    try {
+      const back = await patchItem(projectId, sessionId, row.id, { closed: false });
+      if (!mounted.current) return;
+      items.current.set(row.id, { ...back, closed: false, hidden: false });
+      closedLocal.current.delete(row.id);
+      localAdded.current.set(row.id, Date.now());
+      setClosedRows((rows) => rows && rows.filter((r) => r.id !== row.id));
+      setClosedCount((n) => Math.max(0, n - 1));
+      applyItems(false);
+      bump();
+    } catch { if (mounted.current) toast(`${row.title} could not be reopened.`); }
+    finally { inflight.current--; }
+  }
 
   function setHidden(id: string, hidden: boolean) {
     const item = items.current.get(id);
@@ -274,7 +367,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 
   const initialData = useMemo(() => {
     const vp = data.viewport;
-    const visible = data.items.filter((i) => !i.hidden).sort(byOrder);
+    const visible = data.items.filter((i) => !i.hidden && !i.closed).sort(byOrder);
     return {
       elements: [...visible.map(cardElement), ...(data.scene as ExcalidrawElement[])],
       appState: {
@@ -405,7 +498,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     for (const [i, file] of files.entries()) {
       try {
         const item = await uploadFile(projectId, sessionId, file, at.x + i * STAGGER, at.y + i * STAGGER);
-        if (mounted.current) { items.current.set(item.id, item); applyItems(); bump(); }
+        if (mounted.current) { items.current.set(item.id, item); localAdded.current.set(item.id, Date.now()); applyItems(); bump(); }
       } catch (error) {
         toast(error instanceof UploadRefused ? error.message : `${file.name} could not be uploaded.`);
       } finally { if (mounted.current) setUploading((n) => n - 1); }
@@ -417,7 +510,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const item = id ? items.current.get(id) : undefined;
     if (!item) return null;
     return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} compareUrls={compareUrls(item)} fresh={fresh.has(item.id)}
-      onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} onHide={() => setHidden(item.id, true)} onSend={() => void sendToChat(item)} />;
+      onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} onHide={() => setHidden(item.id, true)} onClose={() => closeItem(item.id)} onSend={() => void sendToChat(item)} />;
   }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
@@ -452,6 +545,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         x, y, width: w, height: h,
       });
       items.current.set(item.id, item);
+      localAdded.current.set(item.id, Date.now());
       applyItems();
       setNote(null);
       setProblem("");
@@ -504,6 +598,20 @@ function Scene({ projectId, sessionId, data, reload, live }: {
           {hiddenItems.map((i) => <li key={i.id}><button type="button" onClick={() => { setHidden(i.id, false); setHiddenOpen(false); }}>
             Show {i.title}</button></li>)}
         </ul>}
+        {closedCount > 0 && <button type="button" className="bd-control" aria-expanded={closedOpen}
+          onClick={openClosed}><Archive size={14} /> Closed ({closedCount})</button>}
+        {closedOpen && <div className="bd-hidden-list bd-closed-list" role="region" aria-label="Closed items">
+          {closedFailed ? <p className="muted">The closed cards could not be loaded.</p>
+            : closedRows === null ? <p className="muted">Loading…</p>
+            : closedRows.length === 0 ? <p className="muted">Nothing closed.</p>
+            : <ul>{closedRows.map((r) => <li key={r.id}>
+              <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[r.kind]}</span>
+              <span className="bd-title">{r.title}</span>
+              {(r.origin === "auto" || r.origin === "agent") && r.source.turn != null && <span className="bd-turn">Turn {r.source.turn}</span>}
+              <span className="bd-agent-by">{r.origin === "agent" ? "Posted by agent" : r.origin === "human" ? "You" : ""}</span>
+              <button type="button" className="bd-control" aria-label={`Reopen ${r.title}`} onClick={() => void reopen(r)}>Reopen</button>
+            </li>)}</ul>}
+        </div>}
         {note !== null && <form className="bd-note-form" onSubmit={(e) => { e.preventDefault(); void addNote(); }}>
           <textarea aria-label="Note text" value={note} autoFocus rows={5} maxLength={20000}
             onChange={(e) => setNote(e.target.value)} />
@@ -512,9 +620,11 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         </form>}
         {problem && <p className="bd-problem" role="alert">{problem}</p>}
         {uploading > 0 && <p className="bd-chip" role="status">Uploading {uploading} {uploading === 1 ? "file" : "files"}…</p>}
-        {toasts.map((t) => <p key={t.id} className="bd-problem bd-toast" role="alert">{t.text}</p>)}
+        {toasts.map((t) => t.undo
+          ? <p key={t.id} className="bd-chip bd-toast" role="status">{t.text} <button type="button" className="bd-control" onClick={t.undo}>Undo</button></p>
+          : <p key={t.id} className="bd-problem bd-toast" role="alert">{t.text}</p>)}
       </div>
-      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)}
+      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)} onCloseItem={() => closeItem(enlarged.id)}
         onHistory={() => setHistoryOpen((o) => !o)}
         wrap={historyOpen ? (body) => <HistoryLayout key={enlarged.id} item={enlarged} projectId={projectId} sessionId={sessionId}
           onClose={() => setEnlargedId(null)}>{body}</HistoryLayout> : undefined} />}
