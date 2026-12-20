@@ -224,6 +224,10 @@ def router(engine):
         with lock:
             row = owned(manager.row(sid), project_id)
             idle(sid)
+            try:
+                manager.check_human_turn(sid, row, project(request, project_id))
+            except SessionError as exc:
+                fail(exc)
             operations[sid] = Operation(row.turns)
 
         def run():
@@ -348,6 +352,7 @@ def router(engine):
         with lock:
             row = owned(manager.row(sid), project_id)
             idle(sid)  # refused while a turn or another operation runs
+            spec = project(request, project_id)
             operations[sid] = Operation()
         try:
             if not spec.permissions.agent_execution:
@@ -361,13 +366,12 @@ def router(engine):
                     option["id"] == row.provider and any(item["id"] == target for item in option["models"])
                     for option in choices(manager, spec)):
                 raise SessionError("provider", "model is not allowed for this project")
-            new = manager.change_settings(sid, changes, spec)
-            return {**new, **audited("workbench.settings", project_id, sid, dict(
-                model=new["model"], effort=new["effort"], mode=new["mode"], changed=sorted(changes)))}
+            return manager.change_settings(sid, changes, spec)
         except SessionError as exc:
-            audited("workbench.settings_failed", project_id, sid,
-                    dict(attempted={k: v for k, v in changes.items() if k in ("model", "effort", "mode")},
-                         code=exc.code))
+            audit_status = audited("workbench.settings_failed", project_id, sid,
+                                   dict(attempted=changes, code=exc.code))
+            if audit_status:
+                raise HTTPException(409, dict(code=exc.code, detail=exc.detail, **audit_status)) from None
             fail(exc)
         finally:
             with lock:

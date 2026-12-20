@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from backend.app import local as lm
 from backend.app import main
 from backend.app.adapters.mock import MockAdapter
+from backend.app.execution import OPERATOR
 from backend.app.gitsafe import GitError, git
 from backend.app.events import event
 from backend.app.sessions import SessionError
@@ -134,7 +135,10 @@ def test_create_send_events_keep_and_discard(workbench, lo):
 
 def test_session_approval_scope_and_deny(workbench):
     client, base, adapter = workbench
-    adapter.script = [[{"shell": command} for command in ("pytest", "pytest", "npm test", "npm run build")]]
+    adapter.script = [
+        [{"shell": command} for command in ("pytest", "pytest", "npm test", "npm run build")],
+        [{"shell": "pytest"}],
+    ]
     url, _ = create(client, base)
     seen = set()
 
@@ -162,6 +166,18 @@ def test_session_approval_scope_and_deny(workbench):
     assert [e["data"]["decision"] for e in events if e["kind"] == "approval.resolved"] == [
         "allow", "allow", "deny", "allow",
     ]
+    seen.update(e["data"]["request_id"] for e in events if e["kind"] == "approval.requested")
+    assert client.patch(url + "/settings", json={"mode": "plan"}).status_code == 200
+    assert client.patch(url + "/settings", json={"mode": "ask"}).status_code == 200
+    with hanging_sends(client, [url]) as (pool, sends):
+        next_turn = pool.submit(client.post, url + "/messages", json={"text": "Repeat pytest"})
+        sends.append(next_turn)
+        rid = wait_for(pending)
+        assert client.post(url + "/approvals/" + rid, json={"decision": "deny"}).status_code == 200
+        assert next_turn.result(timeout=10).json()["outcome"] == "completed"
+    events = client.get(url + "/events").json()["events"]
+    [resolved] = [e["data"] for e in events if e["kind"] == "approval.resolved" and e["data"]["request_id"] == rid]
+    assert (resolved["decision"], resolved["decided_by"]) == ("deny", OPERATOR)
     assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
 
 

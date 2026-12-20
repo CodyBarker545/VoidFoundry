@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from backend.app import database as db
+from backend.app import audit, database as db
 from backend.app.adapters.claude import ClaudeAdapter
 from backend.app.adapters.codex import CodexAdapter
 from backend.app.adapters.mock import MockAdapter
+from backend.app.events import event
+from backend.app.orchestration import Budget
 from backend.app.sessions import SessionManager
 from backend.tests.test_adapters import SID, events, frames, setup
 from backend.tests.test_local import lo  # noqa: F401 - fixture
@@ -76,6 +78,16 @@ def test_change_model_effort_and_mode_applies_from_the_next_turn(switch, lo):
     with Session(lo.engine) as s:
         changed = s.scalars(select(db.SessionEvent).filter_by(session_id=session["id"], kind="settings.changed")).all()
         assert [e.data for e in changed] == [dict(model="beta", effort="high", mode="ask")]
+
+
+def test_provider_reported_model_does_not_replace_the_requested_default(switch):
+    client, base = switch
+    url, session = create(client, base)
+    assert session["model"] == "mock-agent"
+    assert client.post(url + "/messages", json={"text": "first"}).json()["outcome"] == "completed"
+    assert patch(client, url, effort="high").json()["model"] == "mock-agent"
+    assert client.post(url + "/messages", json={"text": "second"}).json()["outcome"] == "completed"
+    assert Recording.seen == [(None, None, "ask"), (None, "high", "ask")]
 
 
 def test_model_can_go_back_to_the_provider_default(switch):
@@ -209,9 +221,10 @@ def replace_policy(client, lo, spec):
     client.app.state.active[lo.pid] = spec
 
 
-def test_a_lowered_ceiling_refuses_a_mode_the_session_started_under(switch, lo):
+def test_a_lowered_ceiling_refuses_a_mode_the_session_started_under(switch, lo, monkeypatch):
     client, base = switch
-    url, _ = create(client, base, model="alpha", mode="ask")
+    url, session = create(client, base, model="alpha", mode="ask")
+    manager = client.app.state.sessions
     spec = client.app.state.active[lo.pid]
     replace_policy(client, lo, spec.model_copy(update=dict(execution=spec.execution.model_copy(
         update=dict(mode_ceiling="plan")))))
@@ -219,6 +232,16 @@ def test_a_lowered_ceiling_refuses_a_mode_the_session_started_under(switch, lo):
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "mode"
     assert client.get(url).json()["mode"] == "ask"
     assert audit_rows(client, "workbench.settings_failed")[-1]["data"] == dict(attempted=dict(mode="auto"), code="mode")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(manager.live[session["id"]].adapter, "real", True)
+        mp.setattr(manager, "budget", Budget(1))
+        refused = client.post(url + "/messages", json={"text": "go"})
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "mode"
+        assert manager.budget.remaining == 1 and not Recording.seen
+    assert patch(client, url, mode="plan").status_code == 200
+    assert client.post(url + "/messages", json={"text": "go"}).json()["outcome"] == "completed"
+    assert Recording.seen == [("alpha", None, "plan")]
 
 
 def test_disabled_agent_execution_refuses_every_change(switch, lo):
@@ -230,6 +253,94 @@ def test_disabled_agent_execution_refuses_every_change(switch, lo):
     for body in (dict(model="beta"), dict(effort="low"), dict(mode="ask")):
         response = patch(client, url, **body)
         assert response.status_code == 409 and response.json()["detail"]["code"] == "disabled", body
+
+
+def test_human_turn_uses_current_provider_and_scope_even_after_reservation(switch, lo, monkeypatch):
+    client, base = switch
+    url, session = create(client, base, model="alpha")
+    manager, spec = client.app.state.sessions, client.app.state.active[lo.pid]
+    monkeypatch.setattr(manager.live[session["id"]].adapter, "real", True)
+    monkeypatch.setattr(manager, "budget", Budget(1))
+    for policy, code in (
+        (spec.model_copy(update=dict(permissions=spec.permissions.model_copy(
+            update=dict(providers=())))), "provider"),
+        (spec.model_copy(update=dict(execution=spec.execution.model_copy(
+            update=dict(path_classes={})))), "policy_changed"),
+    ):
+        with monkeypatch.context() as mp:
+            send = manager.send
+
+            def after_reservation(*args):
+                replace_policy(client, lo, policy)
+                return send(*args)
+
+            mp.setattr(manager, "send", after_reservation)
+            refused = client.post(url + "/messages", json={"text": "go"})
+            assert refused.status_code == 409 and refused.json()["detail"]["code"] == code
+            assert manager.budget.remaining == 1 and not Recording.seen
+            assert client.get(url).json()["turns"] == 0
+            replace_policy(client, lo, spec)
+
+
+def test_settings_write_failures_roll_back_all_metadata_and_quarantine(switch, lo, monkeypatch):
+    """Run a fake relaunch against a real transaction with row, timeline and audit faults."""
+    client, base = switch
+    manager = client.app.state.sessions
+    applied, stopped = [], []
+
+    def apply(self, ctx, changed):
+        applied.append((ctx.model, ctx.mode))
+        yield event("session.resumed", provider_session="synthetic-resume")
+
+    monkeypatch.setattr(Recording, "apply_settings", apply, raising=False)
+    monkeypatch.setattr(Recording, "abort", lambda self: stopped.append(self), raising=False)
+
+    def raise_after(method, matches):
+        def wrapper(*args, **kwargs):
+            result = method(*args, **kwargs)
+            if matches(args, kwargs):
+                raise RuntimeError("synthetic write failure")
+            return result
+        return wrapper
+
+    faults = (
+        (manager, "_update", lambda args, kwargs: kwargs.get("transaction") is not None),
+        (manager, "_record", lambda args, kwargs: args[1].kind == "settings.changed"),
+        (audit, "record", lambda args, kwargs: kwargs["action"] == "workbench.settings"),
+    )
+    for obj, name, matches in faults:
+        url, session = create(client, base, model="alpha")
+        sid = session["id"]
+        old = manager.row(sid)
+        with monkeypatch.context() as mp:
+            mp.setattr(obj, name, raise_after(getattr(obj, name), matches))
+            result = patch(client, url, model="beta", mode="plan")
+        assert result.status_code == 409 and result.json()["detail"]["code"] == "settings_sync"
+        assert applied[-1] == ("beta", "plan") and stopped[-1] is manager.live[sid].adapter
+        row = manager.row(sid)
+        assert (row.model, row.mode, row.provider_session) == (old.model, old.mode, old.provider_session)
+        with Session(lo.engine) as s:
+            assert s.scalar(select(db.SessionEvent).filter_by(session_id=sid, kind="settings.changed")) is None
+        assert not audit_rows(client, "workbench.settings")
+        assert audit_rows(client, "workbench.settings_failed")[-1]["data"]["code"] == "settings_sync"
+        refused = client.post(url + "/messages", json={"text": "go"})
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "settings_sync"
+        assert row.turns == 0 and not Recording.seen
+        assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+
+
+def test_failed_settings_returns_audit_failure_flag(switch, monkeypatch):
+    client, base = switch
+    url, _ = create(client, base, model="alpha")
+
+    def audit_unavailable(*args, **kwargs):
+        raise RuntimeError("synthetic audit failure")
+
+    monkeypatch.setattr(audit, "record", audit_unavailable)
+    refused = patch(client, url, mode="auto")
+    assert refused.status_code == 409
+    detail = refused.json()["detail"]
+    assert detail["code"] == "mode" and detail["audit_record_failed"] is True
 
 
 def test_a_failed_relaunch_keeps_the_old_values_marks_the_session_and_is_audited(switch, lo, monkeypatch):
@@ -251,6 +362,9 @@ def test_a_failed_relaunch_keeps_the_old_values_marks_the_session_and_is_audited
     assert audit_rows(client, "workbench.settings_failed")[-1]["data"] == dict(
         attempted=dict(model="beta", mode="ask"), code="adapter")
     assert not audit_rows(client, "workbench.settings")
+    refused = client.post(url + "/messages", json={"text": "go"})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "settings_sync"
+    assert not Recording.seen
 
 
 def test_a_constructor_given_resume_id_survives_a_relaunch_before_any_message():
