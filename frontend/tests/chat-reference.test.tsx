@@ -1,10 +1,14 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import Workbench from "../src/Workbench";
 import { ITEM_DRAG_TYPE, ReferenceProvider, useReferenceBridge, type BoardReference, type ReferenceBridge } from "../src/shell/reference";
 
 // A board card dropped on the chat composer (or sent from its button) puts a reference in the message and,
 // for an image card, attaches the picture through the composer's own attachment path. The board side is in board-drop.test.tsx.
+// Under a loaded whole-suite run the default 1 s wait is too tight.
+configure({ asyncUtilTimeout: 5000 });
+vi.setConfig({ testTimeout: 20_000 });
+
 const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 const uploads: { media_type: string; name?: string }[] = [];
@@ -73,7 +77,7 @@ test("dropping a card on the composer inserts its reference at the cursor, with 
   await waitFor(() => expect(box.value).toBe("Please check [Board: Plan — note] and fix [Board: Main — src/main.ts, turn 4] "));
   // A card the board no longer knows changes nothing.
   dropCard(box, "gone");
-  await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 100));
   expect(box.value).toContain("fix [Board: Main");
   expect(uploads).toHaveLength(0);
 });

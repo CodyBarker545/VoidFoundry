@@ -1,11 +1,11 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, configure, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 // Dropped files, upload- and compare-backed viewers, the agent badge and cards sent to the chat.
 // Excalidraw cannot draw in jsdom: a thin fake at the module boundary keeps the scene elements and renders the cards
 // (the same approach as board-persistence.test.tsx). Real dragging, the look and the real browser drop are not covered.
 const h = vi.hoisted(() => ({
-  props: null as any, els: [] as any[], force: () => {},
+  ready: false, props: null as any, els: [] as any[], force: () => {},
   app: { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 },
 }));
 vi.mock("@excalidraw/excalidraw", async () => {
@@ -22,7 +22,7 @@ vi.mock("@excalidraw/excalidraw", async () => {
     const [, set] = React.useState(0);
     h.props = props; h.force = () => set((n) => n + 1);
     React.useState(() => { h.els = props.initialData.elements; });
-    React.useEffect(() => { props.excalidrawAPI(api()); props.onChange(h.els, h.app); }, []);
+    React.useEffect(() => { props.excalidrawAPI(api()); props.onChange(h.els, h.app); h.ready = true; }, []);
     return <div data-testid="canvas">
       {h.els.filter((e: any) => !e.isDeleted && e.link).map((e: any) => <div key={e.id}>{props.renderEmbeddable(e)}</div>)}
       {props.children}
@@ -41,6 +41,10 @@ vi.mock("@git-diff-view/react", () => ({
 }));
 vi.mock("@git-diff-view/react/styles/diff-view.css", () => ({}));
 vi.mock("@google/model-viewer", () => ({ ModelViewerElement: {} }));
+
+// Under a loaded whole-suite run the default 1 s wait is too tight.
+configure({ asyncUtilTimeout: 5000 });
+vi.setConfig({ testTimeout: 20_000 });
 
 import Board, { MAX_DROP } from "../src/board/Board";
 import { ReferenceProvider, ITEM_DRAG_TYPE, useReferenceBridge, type ReferenceBridge } from "../src/shell/reference";
@@ -98,9 +102,13 @@ const posts = () => calls.filter((c) => c.method === "POST");
 let bridge: ReferenceBridge | null = null;
 const Probe = () => { bridge = useReferenceBridge(); return null; };
 
+// The canvas can be in the DOM a moment before its effects (api, first onChange) have run: wait for them.
+const ready = () => waitFor(() => expect(h.ready).toBe(true));
 async function mount() {
+  h.ready = false;
   const view = render(<ReferenceProvider><Probe /><Board projectId="p" sessionId="s" /></ReferenceProvider>);
   await screen.findByTestId("canvas");
+  await ready();
   return view.container.querySelector(".bd-root") as HTMLElement;
 }
 // jsdom's drop event has no coordinates of its own: add them.
@@ -163,11 +171,15 @@ test("upload refusals appear as toasts and do not stop the other files", async (
 
 test("only file drops upload: other drags and the docked panels never do", async () => {
   uploadReply = (file, n) => ({ status: 201, item: uploaded(file, n) });
+  h.ready = false;
   const view = render(<ReferenceProvider><div className="sh-dock" data-testid="dock">chat</div><Board projectId="p" sessionId="s" /></ReferenceProvider>);
-  const root = await waitFor(() => { const r = view.container.querySelector(".bd-root"); if (!r) throw new Error("wait"); return r as HTMLElement; });
+  await screen.findByTestId("canvas");
+  await ready();
+  const root = view.container.querySelector(".bd-root") as HTMLElement;
   fireEvent.drop(root, { dataTransfer: { types: [ITEM_DRAG_TYPE], files: [] } });
   dropAt(screen.getByTestId("dock"), [png("dock.png")], 5, 5);
-  await new Promise((r) => setTimeout(r, 20));
+  // Nothing to wait for: let any (wrongly) started upload reach the fake server before asserting there was none.
+  await new Promise((r) => setTimeout(r, 100));
   expect(posts()).toHaveLength(0);
 });
 
