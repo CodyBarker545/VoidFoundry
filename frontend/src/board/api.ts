@@ -15,9 +15,12 @@ export type BoardItem = {
   content: ItemContent;
   x: number; y: number; width: number; height: number; z: number; hidden: boolean;
   created_at: string; updated_at: string;
+  /** Closed items are left out of the board response; the field is only a guard. */
+  closed?: boolean;
 };
-export type BoardData = { scene: unknown[]; viewport: Viewport | null; revision: number; items: BoardItem[] };
-export type ItemPatch = Partial<Pick<BoardItem, "x" | "y" | "width" | "height" | "z" | "hidden" | "title">>;
+export type BoardData = { scene: unknown[]; viewport: Viewport | null; revision: number; items: BoardItem[]; closed_count?: number };
+export type ClosedRow = { id: string; kind: ItemKind; title: string; origin: BoardItem["origin"]; source: BoardItem["source"]; closed_at: string | null };
+export type ItemPatch = Partial<Pick<BoardItem, "x" | "y" | "width" | "height" | "z" | "hidden" | "title" | "closed">>;
 export type NewItem = {
   kind: ItemKind; title: string; content: ItemContent; x: number; y: number; width: number; height: number;
 };
@@ -94,6 +97,12 @@ export async function patchItem(projectId: string, sessionId: string, id: string
   const r = await ok(await fetch(boardUrl(projectId, sessionId) + "/items/" + encodeURIComponent(id),
     { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify(patch), ...(keepalive ? { keepalive: true } : {}) }));
   return (await r.json()) as BoardItem;
+}
+
+/** The session's closed cards (newest first, no content), for the Closed list. */
+export async function loadClosed(projectId: string, sessionId: string): Promise<ClosedRow[]> {
+  const r = await ok(await fetch(boardUrl(projectId, sessionId) + "/closed", { headers: HEADERS }));
+  return ((await r.json()) as { items: ClosedRow[] }).items;
 }
 
 export async function createItem(projectId: string, sessionId: string, item: NewItem): Promise<BoardItem> {

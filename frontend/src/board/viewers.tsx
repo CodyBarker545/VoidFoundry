@@ -24,7 +24,7 @@ declare module "react" {
 export const KIND_LABEL: Record<ItemKind, string> = {
   model: "3D model", image: "Image", code: "Code", diff: "Diff", document: "Document", note: "Note", compare: "Comparison",
 };
-const KIND_ICON: Record<ItemKind, ReactNode> = {
+export const KIND_ICON: Record<ItemKind, ReactNode> = {
   model: <Box size={13} />, image: <ImageIcon size={13} />, code: <Code size={13} />,
   diff: <FileDiff size={13} />, document: <FileText size={13} />, note: <StickyNote size={13} />, compare: <Columns2 size={13} />,
 };
@@ -250,9 +250,9 @@ export function Body({ children }: { children: ReactNode }) {
 const turnLabel = (item: BoardItem) => ((item.origin === "auto" || item.origin === "agent") && item.source.turn != null ? `Turn ${item.source.turn}` : null);
 const AgentBadge = ({ item }: { item: BoardItem }) => (isAgentPost(item) ? <span className="bd-agent" title="The agent put this on the board">Posted by agent</span> : null);
 
-export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, onEnlarge, onHide, onSend, onHistory }: {
+export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, onEnlarge, onHide, onClose, onSend, onHistory }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; fresh?: boolean;
-  onEnlarge: () => void; onHide: () => void; onSend?: () => void; onHistory?: () => void;
+  onEnlarge: () => void; onHide: () => void; onClose?: () => void; onSend?: () => void; onHistory?: () => void;
 }) {
   const turn = turnLabel(item);
   return (
@@ -274,6 +274,8 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
           onPointerDown={(e) => e.stopPropagation()} onClick={onEnlarge}><Maximize2 size={12} /></button>
         <button type="button" className="bd-btn" aria-label={`Hide ${item.title}`} title="Hide"
           onPointerDown={(e) => e.stopPropagation()} onClick={onHide}><EyeOff size={12} /></button>
+        {onClose && <button type="button" className="bd-btn" aria-label={`Close ${item.title}`} title="Close"
+          onPointerDown={(e) => e.stopPropagation()} onClick={onClose}><X size={12} /></button>}
       </div>
       <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} /></Body>
     </div>
@@ -281,8 +283,10 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
 }
 
 /** Full-screen viewer over everything. Esc (handled by the board) or the close button closes it. */
-export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose, onHistory, wrap }: {
+export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose, onCloseItem, onHistory, wrap }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; onClose: () => void;
+  /** Closes the item itself (it leaves the board); `onClose` only closes this viewer. */
+  onCloseItem?: () => void;
   /** Toggles the history panel; `wrap` puts that panel (when open) around the item body. */
   onHistory?: () => void; wrap?: (body: ReactNode) => ReactNode;
 }) {
@@ -300,6 +304,7 @@ export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null
           <span className="bd-hint">Esc to close</span>
           {onHistory && <button type="button" className="bd-btn" aria-label={`History of ${item.title}`} title="History" onClick={onHistory}><HistoryIcon size={14} /></button>}
           <button type="button" className="bd-btn" aria-label="Close" onClick={onClose}><X size={14} /></button>
+          {onCloseItem && <button type="button" className="bd-btn" aria-label={`Close ${item.title}`} title="Close this card" onClick={onCloseItem}><X size={14} /></button>}
         </div>
         {(wrap ?? ((body: ReactNode) => body))(<Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} enlarged /></Body>)}
       </div>
