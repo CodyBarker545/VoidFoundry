@@ -35,9 +35,18 @@ beforeEach(() => { cleanup(); calls.length = 0; localStorage.clear(); projects =
   registerReply = { status: 200, body: { id: "new1", name: "Game" } }; preview = gitPreview(); });
 afterAll(() => { cleanup(); vi.unstubAllGlobals(); });
 
-function open(label: "Link folder" | "New project") {
+async function open(tab: "Link folder" | "New project") {
   render(<QueryClientProvider client={new QueryClient()}><App /></QueryClientProvider>);
-  return screen.findByRole("button", { name: label }).then(b => { fireEvent.click(b); return screen.findByRole("dialog", { name: "Add a project" }); });
+  // One header button only; it opens the dialog on the Link folder tab.
+  const header = await screen.findByRole("button", { name: "New project" });
+  expect(screen.queryByRole("button", { name: "Link folder" })).toBeNull();
+  expect(screen.getAllByRole("button", { name: "New project" })).toHaveLength(1);
+  fireEvent.click(header);
+  const dlg = await screen.findByRole("dialog", { name: "Add a project" });
+  expect(screen.getByRole("tab", { name: "Link folder" }).getAttribute("aria-selected")).toBe("true");
+  expect(screen.getAllByRole("tab").map(t => t.textContent)).toEqual(["Link folder", "New project"]);
+  if (tab === "New project") fireEvent.click(screen.getByRole("tab", { name: "New project" }));
+  return dlg;
 }
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
 
