@@ -680,7 +680,7 @@ def test_allow_for_session_covers_the_same_paths_only(rt):
         ("file_change", "allow", "local-operator"), ("file_change", "allow", "operator-session-grant"),
         ("file_change", "deny", "local-operator"), ("file_change", "allow", "operator-session-grant")]
     resolved = events_of(rt.engine, sid, "approval.resolved")
-    assert resolved[0]["reason"] == "operator, for the rest of this session"
+    assert resolved[0]["reason"] == "operator, until session authority changes or the session ends"
     out = m.end(sid, "propose")
     assert [f["path"] for f in out["manifest"]["files"]] == ["src/a.py"]
 

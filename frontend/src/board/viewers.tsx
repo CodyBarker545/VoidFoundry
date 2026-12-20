@@ -2,11 +2,14 @@
 import { ModelViewerElement } from "@google/model-viewer";
 import { DiffModeEnum, DiffView } from "@git-diff-view/react";
 import "@git-diff-view/react/styles/diff-view.css";
-import { Component, useEffect, useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
+import { Component, useCallback, useEffect,useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Box, Columns2, EyeOff, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon, Maximize2, MessageSquarePlus, StickyNote, X, Code } from "lucide-react";
+import {
+  Box, ChevronsDown, ChevronsUp, Code, Columns2, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon,
+  Maximize2, MessageSquarePlus, Minus, Plus, StickyNote, X,
+} from "lucide-react";
 import Markdown from "../Markdown";
-import { isAgentPost, isFileBacked, itemPath, type BoardItem, type ItemKind } from "./api";
+import { isAgentPost, isFileBacked, itemPath, NOTE_MAX, type BoardItem, type ItemKind } from "./api";
 import { unifiedDiff } from "./diff";
 import { ITEM_DRAG_TYPE } from "../shell/reference";
 
@@ -213,9 +216,49 @@ function CodeFile({ item, fileUrl, diffUrl, text, enlarged }: {
 }
 
 export type CompareUrls = { before: string; after: string } | null;
-export type BodyProps = { item: BoardItem; enlarged?: boolean; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls };
+export type BodyProps = {
+  item: BoardItem; enlarged?: boolean; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls;
+  /** Saves a note's new text; rejects when it could not be saved. Without it a note is read-only. */
+  onEditNote?: (text: string) => Promise<void>;
+};
 
-function LiveBody({ item, enlarged, fileUrl, diffUrl = null, compareUrls = null }: BodyProps) {
+/** A note: double-click edits it in place. Ctrl/Cmd+Enter or leaving the box saves, Esc cancels; keys never reach the whiteboard. */
+function NoteBody({ text, onSave }: { text: string; onSave?: (text: string) => Promise<void> }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const busy = useRef(false);
+  const cancelled = useRef(false);
+  const box = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => { if (draft !== null) box.current?.focus(); }, [draft === null]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (draft === null) {
+    return <div className="bd-note" title={onSave ? "Double-click to edit" : undefined}
+      onDoubleClick={onSave ? (e) => { e.stopPropagation(); cancelled.current = false; setError(""); setDraft(text); } : undefined}>{text}</div>;
+  }
+  const save = async () => {
+    if (busy.current || cancelled.current) return;
+    if (draft === text) { setDraft(null); return; }
+    if (!draft.trim()) { setError("A note cannot be empty."); return; }
+    busy.current = true;
+    try { await onSave!(draft); setDraft(null); setError(""); }
+    catch { setError("The note could not be saved. Your text is kept here."); }
+    finally { busy.current = false; }
+  };
+  return <div className="bd-note bd-note-edit">
+    <textarea ref={box} aria-label="Edit note" value={draft} maxLength={NOTE_MAX}
+      onChange={(e) => setDraft(e.target.value)}
+      onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
+      onKeyUp={(e) => e.stopPropagation()} onKeyPress={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation(); // letters must not pick drawing tools, Delete must not remove the card
+        if (e.key === "Escape") { e.preventDefault(); cancelled.current = true; setDraft(null); setError(""); }
+        else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void save(); }
+      }}
+      onBlur={() => void save()} />
+    {error && <p className="bd-problem" role="alert">{error}</p>}
+  </div>;
+}
+
+function LiveBody({ item, enlarged, fileUrl, diffUrl = null, compareUrls = null, onEditNote }: BodyProps) {
   const backed = isFileBacked(item);
   const binary = item.kind === "model" ? "model" : item.kind === "image";
   const file = useFile(backed ? fileUrl : null, binary);
@@ -242,7 +285,7 @@ function LiveBody({ item, enlarged, fileUrl, diffUrl = null, compareUrls = null 
     return plain ? <pre className="bd-code bd-plain" tabIndex={0}>{text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text}</pre>
       : <div className="bd-doc"><Markdown text={text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) : text} /></div>;
   }
-  return <div className="bd-note">{text}</div>;
+  return <NoteBody text={text} onSave={item.kind === "note" && !backed ? onEditNote : undefined} />;
 }
 
 /** The item's own content, used on the board card and in the enlarged view. */
@@ -279,21 +322,52 @@ export function Body({ children }: { children: ReactNode }) {
 const turnLabel = (item: BoardItem) => ((item.origin === "auto" || item.origin === "agent") && item.source.turn != null ? `Turn ${item.source.turn}` : null);
 const AgentBadge = ({ item }: { item: BoardItem }) => (isAgentPost(item) ? <span className="bd-agent" title="The agent put this on the board">Posted by agent</span> : null);
 
-export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, onEnlarge, onHide, onClose, onSend, onHistory }: {
+export type LayerOp = "front" | "forward" | "backward" | "back";
+const LAYER_OPS: [LayerOp, string][] = [["front", "Bring to front"], ["forward", "Bring forward"], ["backward", "Send backward"], ["back", "Send to back"]];
+
+/** The layer menu: fixed to the page (the card clips its own overflow). Closes on a pick, Esc or a press elsewhere. */
+function LayerMenu({ at, title, onPick, onClose }: { at: { x: number; y: number }; title: string; onPick: (op: LayerOp) => void; onClose: () => void }) {
+  useEffect(() => {
+    const away = (e: Event) => { if (!(e.target as HTMLElement | null)?.closest?.(".bd-layer-menu")) onClose(); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
+    document.addEventListener("pointerdown", away, true);
+    window.addEventListener("keydown", key, true);
+    return () => { document.removeEventListener("pointerdown", away, true); window.removeEventListener("keydown", key, true); };
+  }, [onClose]);
+  return createPortal(
+    <div className="bd-layer-menu" role="menu" aria-label={`Layer order of ${title}`} style={{ left: at.x, top: at.y }}
+      onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
+      {LAYER_OPS.map(([op, label]) => <button key={op} type="button" role="menuitem"
+        onClick={() => { onPick(op); onClose(); }}>{op === "front" || op === "forward" ? <ChevronsUp size={12} /> : <ChevronsDown size={12} />}{label}</button>)}
+    </div>, document.body);
+}
+
+export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, minimized = false, onEditNote, onEnlarge, onMinimize, onClose, onSend, onHistory, onLayer, onFront }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; fresh?: boolean;
-  onEnlarge: () => void; onHide: () => void; onClose?: () => void; onSend?: () => void; onHistory?: () => void;
+  /** Collapsed to its header bar (the card stays where it is). */
+  minimized?: boolean;
+  onEditNote?: (text: string) => Promise<void>;
+  onEnlarge: () => void; onMinimize: () => void; onClose?: () => void; onSend?: () => void; onHistory?: () => void;
+  /** Change this card's place in the stack; `onFront` is a press on the card (it comes to the front). */
+  onLayer?: (op: LayerOp) => void; onFront?: () => void;
 }) {
   const turn = turnLabel(item);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const minLabel = (minimized ? "Expand " : "Minimize ") + item.title;
   return (
-    <div className={"bd-card" + (fresh ? " bd-fresh" : "")} data-item-id={item.id}>
-      <div className="bd-titlebar" title={itemPath(item)}>
+    <div className={"bd-card" + (fresh ? " bd-fresh" : "") + (minimized ? " bd-minimized" : "")} data-item-id={item.id}
+      onPointerDownCapture={onFront}>
+      <div className="bd-titlebar" title={itemPath(item)}
+        onContextMenu={onLayer ? (e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY }); } : undefined}>
         <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[item.kind]}</span>
-        <span className="bd-title">{item.title}</span>
+        <span className="bd-title" title={item.title}>{item.title}</span>
         {turn && <span className="bd-turn">{turn}</span>}
         <AgentBadge item={item} />
         <span className="bd-kind">{KIND_LABEL[item.kind]}</span>
-        {onSend && <span className="bd-grip bd-first" draggable role="img" aria-label={`Drag ${item.title} to the chat`} title="Drag to the chat"
+        {onSend && <span className="bd-grip bd-first" draggable role="img" aria-label={`Drag ${item.title} to the chat`} title="Drag to the chat; click for layer order"
           onPointerDown={(e) => e.stopPropagation()}
+          onClick={onLayer ? (e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 2 }); } : undefined}
           onDragStart={(e) => { e.dataTransfer.setData(ITEM_DRAG_TYPE, item.id); e.dataTransfer.effectAllowed = "copy"; }}><GripVertical size={12} /></span>}
         {onSend && <button type="button" className="bd-btn" aria-label={`Send ${item.title} to chat`} title="Send to chat"
           onPointerDown={(e) => e.stopPropagation()} onClick={onSend}><MessageSquarePlus size={12} /></button>}
@@ -301,12 +375,13 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
           onPointerDown={(e) => e.stopPropagation()} onClick={onHistory}><HistoryIcon size={12} /></button>}
         <button type="button" className={"bd-btn" + (onSend || onHistory ? "" : " bd-first")} aria-label={`Enlarge ${item.title}`} title="Enlarge"
           onPointerDown={(e) => e.stopPropagation()} onClick={onEnlarge}><Maximize2 size={12} /></button>
-        <button type="button" className="bd-btn" aria-label={`Hide ${item.title}`} title="Hide"
-          onPointerDown={(e) => e.stopPropagation()} onClick={onHide}><EyeOff size={12} /></button>
+        <button type="button" className="bd-btn" aria-label={minLabel} title={minimized ? "Expand" : "Minimize"} aria-pressed={minimized}
+          onPointerDown={(e) => e.stopPropagation()} onClick={onMinimize}>{minimized ? <Plus size={12} /> : <Minus size={12} />}</button>
         {onClose && <button type="button" className="bd-btn" aria-label={`Close ${item.title}`} title="Close"
           onPointerDown={(e) => e.stopPropagation()} onClick={onClose}><X size={12} /></button>}
       </div>
-      <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} /></Body>
+      {!minimized && <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} onEditNote={onEditNote} /></Body>}
+      {menu && onLayer && <LayerMenu at={menu} title={item.title} onPick={onLayer} onClose={closeMenu} />}
     </div>
   );
 }

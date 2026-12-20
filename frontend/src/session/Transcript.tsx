@@ -1,8 +1,8 @@
 import { useState } from "react";
 import Markdown from "../Markdown";
 import { Thumbnail } from "../workbench/Attachments";
-import { Usage } from "./Usage";
-import { object, rewindTarget, text, type Item, type Telemetry, type Turn } from "./timeline";
+import { DismissButton } from "./ActionsMenu";
+import { diffCounts, object, rewindTarget, text, type ApprovalItem, type Item, type Telemetry, type Turn } from "./timeline";
 import "./session.css";
 
 export type Decision = "allow" | "allow_session" | "deny";
@@ -36,8 +36,63 @@ function Plan({ data }: { data: Record<string, unknown> }) {
   </section>;
 }
 
-function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind }: { item: Item; attachments: string;
-  canApprove: boolean; approve: (id: string, decision: Decision) => void; busy: (id: string) => boolean; rewind: Rewinding }) {
+/** A readable request: a title, the command or paths, a short message; the raw record sits behind Details. */
+const approvalSummary = (item: ApprovalItem) => {
+  const d = object(item.details);
+  const paths = Array.isArray(d.paths) ? d.paths.filter((p): p is string => typeof p === "string") : [];
+  return text(d.command) || paths.join(", ") || text(d.tool) || item.label;
+};
+
+const short = (value: string) => value.length > 120 ? value.slice(0, 120) + "…" : value;
+/** One plain line per provider event: its name and a short summary, never a JSON box. */
+function EventLines({ entries, hideName }: { entries: { label: string; data: Record<string, unknown> }[]; hideName?: boolean }) {
+  return <ul className="ss-events">{entries.map((entry, index) => {
+    const name = entry.label === "provider.other" ? text(entry.data.method) || text(entry.data.message) || "provider event" : entry.label;
+    const summary = Object.entries(entry.data).filter(([field, value]) => (typeof value === "string" || typeof value === "number") && value !== name)
+      .map(([field, value]) => field + ": " + value).join(" · ");
+    return <li key={index}>{!hideName && <span className="ss-ev-name">{name}</span>}{summary && <span className="ss-ev-sum"> {short(summary)}</span>}</li>;
+  })}</ul>;
+}
+
+/** The pending request, docked above the message box. */
+export function ApprovalCard({ item, approve, busy }: { item: ApprovalItem; approve: (id: string, decision: Decision) => void; busy: (id: string) => boolean }) {
+  const act = (decision: Decision) => { if (!busy(item.id)) approve(item.id, decision); };
+  return <section className="ss-approval" aria-label="Approval request" tabIndex={0}
+    onKeyDown={e => {
+      const key = e.key.toLowerCase();
+      if (busy(item.id) || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (key === "a") { e.preventDefault(); act("allow"); }
+      else if (key === "d") { e.preventDefault(); act("deny"); }
+      else if (key === "escape") { e.preventDefault(); e.stopPropagation(); act("deny"); }
+    }}>
+    <ApprovalBody item={item} />
+    <div className="wb-actions ss-approve-actions">
+      {APPROVALS.map(([choice, label]) => <button key={choice} className={choice === "allow" ? "primary" : undefined} disabled={busy(item.id)}
+        onClick={() => approve(item.id, choice)}>{label}</button>)}
+    </div>
+  </section>;
+}
+
+function ApprovalBody({ item }: { item: ApprovalItem }) {
+  const details = object(item.details);
+  const command = text(details.command), tool = text(details.tool), message = text(details.message), diff = text(details.diff);
+  const paths = Array.isArray(details.paths) ? details.paths.filter((p): p is string => typeof p === "string") : [];
+  const title = item.label === "command" || command ? "Allow command?" : paths.length ? "Allow edit?"
+    : tool ? "Allow " + tool + "?" : "Approval needed · " + item.label;
+  const counts = diff ? diffCounts(diff) : undefined;
+  return <>
+    <h5>{title}</h5>
+    {command && <code className="ss-cmd">{command}</code>}
+    {paths.map(path => <code className="ss-cmd" key={path}>{path}</code>)}
+    {counts && <small className="ss-counts">+{counts.added} −{counts.removed}</small>}
+    {message && <p className="ss-text">{message}</p>}
+    <details className="ss-details"><summary>Details</summary><pre className="ss-pre">{JSON.stringify(item.details, null, 2)}</pre></details>
+  </>;
+}
+
+function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind, dismissed, dismiss }: { item: Item; attachments: string;
+  canApprove: boolean; approve: (id: string, decision: Decision) => void; busy: (id: string) => boolean; rewind: Rewinding;
+  dismissed: ReadonlySet<number>; dismiss: (key: number) => void }) {
   switch (item.kind) {
     case "checkpoint": return !rewind.canRewind ? null : rewind.open === item.checkpoint
       ? <div className="wb-actions ss-confirm" role="group" aria-label="Confirm rewind">
@@ -45,11 +100,15 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind }
         <button disabled={rewind.busy} onClick={() => rewind.confirm(item.checkpoint)}>Rewind files</button>
         <button onClick={() => rewind.ask(undefined)}>Cancel</button>
       </div>
-      : <div className="wb-actions"><button className="ss-link" disabled={rewind.busy} onClick={() => rewind.ask(item.checkpoint)}>
+      : <div className="wb-actions ss-rewind"><button className="ss-rewind-btn" disabled={rewind.busy} onClick={() => rewind.ask(item.checkpoint)}>
         {item.reason !== "before_rewind" ? "Rewind files to here" : item.undoes ? "Undo that rewind" : "Files saved before a failed rewind"}</button></div>;
     case "message": return item.text ? <div className="ss-assistant"><Markdown text={item.text} /></div> : null;
     case "context": return <p className="ss-context">{item.text}</p>;
-    case "notice": return <p className={"ss-notice" + (item.tone ? " ss-" + item.tone : "")}>{item.text}</p>;
+    case "notice":
+      if (item.tone === "warning" && item.sticky) return <p className="ss-notice ss-warning">{item.text}</p>;
+      if (item.tone === "warning") return dismissed.has(item.key) ? null : <div className="ss-notice ss-warning ss-dismissible">
+        <span>{item.text}</span><DismissButton label="Dismiss warning" onClick={() => dismiss(item.key)} /></div>;
+      return <p className={"ss-notice" + (item.tone ? " ss-" + item.tone : "")} title={item.title}>{item.text}</p>;
     case "sent": return <div className="ss-user">
       <p className="ss-user-text">{item.text}</p>
       {item.images > 0 && <div className="ss-user-images">
@@ -59,11 +118,11 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind }
     </div>;
     case "collapsed": return <details className="ss-other">
       <summary>{item.entries.length === 1 ? item.entries[0].label : item.entries.length + " provider events"}</summary>
-      {item.entries.map((entry, index) => <pre className="ss-pre" key={index}>{JSON.stringify(entry.data, null, 2)}</pre>)}
+      <EventLines entries={item.entries} hideName={item.entries.length === 1} />
     </details>;
     case "other": return <details className="ss-other">
-      <summary>Other events{item.entries.length > 1 ? " · " + item.entries.length : ""}</summary>
-      {item.entries.map((entry, index) => <pre className="ss-pre" key={index}>{entry.label + " " + JSON.stringify(entry.data, null, 2)}</pre>)}
+      <summary>{item.entries.length} background event{item.entries.length === 1 ? "" : "s"}</summary>
+      <EventLines entries={item.entries} />
     </details>;
     case "reasoning": return <details className="ss-think"><summary>Thinking</summary><p className="ss-text">{item.text}</p></details>;
     case "tool": {
@@ -86,35 +145,77 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind }
         : <p className="ss-edit-line">{line}</p>;
     }
     case "plan": return <Plan data={item.data} />;
-    case "approval": return <section className="ss-approval" aria-label="Approval request" tabIndex={0}
-      onKeyDown={e => {
-        const key = e.key.toLowerCase();
-        if (canApprove && !item.outcome && !busy(item.id) && !e.repeat && !e.ctrlKey && !e.metaKey
-            && !e.altKey && (key === "a" || key === "d")) {
-          e.preventDefault();
-          approve(item.id, key === "a" ? "allow" : "deny");
-        }
-      }}>
-      <h5>Approval · {item.label}</h5>
-      <pre className="ss-pre">{JSON.stringify(item.details, null, 2)}</pre>
-      {item.outcome ? <p>{item.outcome}</p> : canApprove && <div className="wb-actions">
-        {APPROVALS.map(([choice, label]) => <button key={choice} disabled={busy(item.id)}
-          onClick={() => approve(item.id, choice)}>{label}</button>)}
-      </div>}
-    </section>;
+    case "approval":
+      // A pending request is pinned above the message box (ApprovalCard); here it is only a one-line record.
+      if (!item.outcome && canApprove) return null;
+      return <p className="ss-record" title={item.outcome}>{!item.outcome ? "Not answered" : /^deny/.test(item.outcome) ? "Denied" : "Allowed"}: {approvalSummary(item)}</p>;
   }
 }
 
-export function Transcript({ turns, attachments, canApprove, approve, busy, rewind, usage }: {
+const NONE: ReadonlySet<number> = new Set();
+const FOLDABLE = new Set(["tool", "reasoning", "approval", "other", "collapsed"]);
+type ToolRow = Extract<Item, { kind: "tool" }>;
+const toolFailed = (item: ToolRow) => item.exit !== undefined ? item.exit !== 0 : /fail|error|denied|declined|refused/i.test(item.status);
+
+/** Runs of consecutive tool rows, thinking, answered approvals and background events fold into one line; a pending approval is pinned elsewhere. */
+function fold(items: Item[], canApprove: boolean): (Item | Item[])[] {
+  const out: (Item | Item[])[] = [];
+  let run: Item[] = [];
+  const flush = () => {
+    if (run.some(item => item.kind === "tool" || item.kind === "approval")) out.push(run); else out.push(...run);
+    run = [];
+  };
+  for (const item of items) {
+    if (item.kind === "approval" && !item.outcome && canApprove) continue;
+    if (FOLDABLE.has(item.kind)) run.push(item);
+    else { flush(); out.push(item); }
+  }
+  flush();
+  return out;
+}
+
+const plural = (n: number, one: string, many = one + "s") => n + " " + (n === 1 ? one : many);
+function classify(label: string): "ran" | "read" | "searched" | "edited" | "used" {
+  const name = label.toLowerCase();
+  if (/^(shell|bash|command|exec|run|terminal)/.test(name)) return "ran";
+  if (/^(read|view|cat)/.test(name)) return "read";
+  if (/^(grep|glob|search|find|websearch|web_search|ls)/.test(name)) return "searched";
+  if (/^(edit|write|patch|update|multiedit|notebook)/.test(name)) return "edited";
+  return "used";
+}
+export function foldSummary(run: Item[]): string {
+  const count = { ran: 0, read: 0, searched: 0, edited: 0, used: 0 };
+  let approvals = 0, failed = 0;
+  for (const item of run) {
+    if (item.kind === "tool") { count[classify(item.label)]++; if (toolFailed(item)) failed++; }
+    else if (item.kind === "approval") approvals++;
+  }
+  const parts = [count.ran && "ran " + plural(count.ran, "command"), count.read && "read " + plural(count.read, "file"),
+    count.searched && "searched " + plural(count.searched, "time"), count.edited && "edited " + plural(count.edited, "file"),
+    count.used && "used " + plural(count.used, "tool"), approvals && plural(approvals, "approval"), failed && failed + " failed"].filter(Boolean) as string[];
+  const line = parts.join(", ");
+  return line.charAt(0).toUpperCase() + line.slice(1);
+}
+
+export function Transcript({ turns, attachments, canApprove, approve, busy, rewind, running = false, dismissed = NONE, dismiss = () => {} }: {
   turns: Turn[]; attachments: string; canApprove: boolean; approve: (id: string, decision: Decision) => void;
-  busy: (id: string) => boolean; rewind: Rewinding; usage: Record<number, Telemetry> | undefined;
+  busy: (id: string) => boolean; rewind: Rewinding;
+  running?: boolean; dismissed?: ReadonlySet<number>; dismiss?: (key: number) => void;
 }) {
-  return <>{turns.map(turn => <section className={"ss-turn" + (turn.undone ? " ss-undone" : "")} key={turn.key}>
+  return <>{turns.map((turn, turnIndex) => <section className={"ss-turn" + (turn.undone ? " ss-undone" : "")} key={turn.key}>
     {turn.number !== undefined && <h4>Turn {turn.number}{turn.undone && <small> · files rewound</small>}</h4>}
-    {turn.items.map(item => <TranscriptItem key={item.key} item={item} attachments={attachments} canApprove={canApprove}
-      approve={approve} busy={busy} rewind={rewind} />)}
+    {fold(turn.items, canApprove).map((entry, index, all) => {
+      const row = (item: Item) => <TranscriptItem key={item.key} item={item} attachments={attachments} canApprove={canApprove}
+        approve={approve} busy={busy} rewind={rewind} dismissed={dismissed} dismiss={dismiss} />;
+      if (!Array.isArray(entry)) return row(entry);
+      const live = running && turnIndex === turns.length - 1 && !all.slice(index + 1).some(Array.isArray);
+      const latest = [...entry].reverse().find((item): item is ToolRow => item.kind === "tool");
+      return <details className={"ss-fold" + (entry.some(item => item.kind === "tool" && toolFailed(item)) ? " ss-fold-failed" : "")} key={entry[0].key}>
+        <summary>{live ? "Running: " + (latest ? latest.summary || latest.label : foldSummary(entry)) : foldSummary(entry)}</summary>
+        <div className="ss-fold-body">{entry.map(row)}</div>
+      </details>;
+    })}
     {(turn.status === "failed" || turn.status === "interrupted") &&
       <p className={"ss-notice " + (turn.status === "failed" ? "ss-error" : "ss-warning")}>Turn {turn.outcome}</p>}
-    {turn.number !== undefined && <Usage label={"Turn " + turn.number + " usage"} telemetry={usage?.[turn.key]} />}
   </section>)}</>;
 }

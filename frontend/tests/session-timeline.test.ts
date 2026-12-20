@@ -89,7 +89,7 @@ test("outcomes, warnings, provider events and unknown kinds all have a place", (
   expect(items(2).find(i => i.kind === "notice")).toMatchObject({ text: "careful", tone: "warning" });
   expect(one(2, "collapsed").entries.map(x => x.label)).toEqual(["session.cli"]);
   expect(items(2).flatMap(i => i.kind === "other" ? i.entries.map(x => x.label) : [])).toEqual(["provider.other", "unknown.future", "another.unknown"]);
-  expect(turns[0].items[0]).toMatchObject({ kind: "notice", text: "Session started · provider: mock" });
+  expect(turns[0].items[0]).toMatchObject({ kind: "notice", text: "Session started", tone: "lifecycle", title: "provider: mock" });
 });
 
 test("rewinding again clears the marks an undone rewind left", () => {
@@ -118,4 +118,30 @@ test("provider.other events that carry usage become the compact usage line; the 
   expect((list[0] as { entries: unknown[] }).entries).toHaveLength(2); // one disclosure, not a heading per event
   expect(list[1]).toMatchObject({ kind: "context", text: "Context usage · input tokens: 10 · output tokens: 3" });
   expect(list.some(i => i.kind === "collapsed")).toBe(false);
+});
+
+test("provider stream bookkeeping is hidden while genuine other events stay in the group", () => {
+  const names = ["content_block_start", "content_block_stop", "content_block_delta", "thinking_tokens", "signature_delta", "message_start", "message_delta", "message_stop", "ping", "rate_limit_event", "command_lifecycle", "status"];
+  const turns = timeline([e(1, "turn.started", {}), ...names.map((method, i) => e(2 + i, "provider.other", { method })),
+    e(20, "provider.other", { method: "future_thing" }), e(21, "turn.completed", {})]);
+  const labels = turns.flatMap(t => t.items).flatMap(i => i.kind === "other" ? i.entries.map(x => x.data.method) : []);
+  expect(labels).toEqual(["future_thing"]);
+});
+
+test("rate_limit_event and status hide while fine, and show one warning line for a rejection, warning or error", () => {
+  const items = (...events: Entry[]) => timeline([e(1, "turn.started", {}), ...events]).flatMap(t => t.items);
+  expect(items(e(2, "provider.other", { method: "rate_limit_event" }), e(3, "provider.other", { method: "rate_limit_event", rate_limit_info: { status: "allowed" } }),
+    e(4, "provider.other", { method: "status", status: "ok" }))).toEqual([]);
+  const rejected = items(e(2, "provider.other", { method: "rate_limit_event", rate_limit_info: { status: "rejected", resets_at: "2026-12-20T10:00:00Z" } }));
+  expect(rejected).toHaveLength(1);
+  expect(rejected[0]).toMatchObject({ kind: "notice", tone: "warning" });
+  expect((rejected[0] as { text: string }).text).toMatch(/^Rate limit reached · resets /);
+  expect(items(e(2, "provider.other", { method: "rate_limit_event", status: "allowed_warning" }))[0]).toMatchObject({ text: "Rate limit warning" });
+  expect(items(e(2, "provider.other", { method: "status", error: "overloaded" }))[0]).toMatchObject({ kind: "notice", text: "Status: overloaded", tone: "warning" });
+});
+
+test("the full_access warning is sticky, other warnings are not", () => {
+  const turns = timeline([e(1, "session.warning", { code: "full_access", text: "Full access." }), e(2, "session.warning", { code: "dirty_checkout", text: "Dirty." })]);
+  expect(turns[0].items[0]).toMatchObject({ sticky: true });
+  expect(turns[0].items[1]).not.toHaveProperty("sticky");
 });

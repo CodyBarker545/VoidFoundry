@@ -79,24 +79,28 @@ export function imageFiles(list: FileList | File[] | null | undefined): File[] {
   return Array.from(list ?? []).filter(file => file.type.startsWith("image/") || file.type === "");
 }
 
+const PAPERCLIP = "M13.5 7.5l-5.6 5.6a3 3 0 01-4.2-4.2l6-6a2 2 0 012.9 2.8l-6 6a1 1 0 01-1.4-1.4l5.3-5.3";
+/** The attach icon button, the hidden file input and the thumbnails. The form lays the button beside the message box. */
 export function AttachmentTray({ url, items, uploading, disabled, provider, onPick, onRemove }: {
   url: string; items: Attachment[]; uploading: number; disabled: boolean; provider: string;
   onPick: (files: File[]) => void; onRemove: (id: string) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
-  return <div className="wb-attachments">
-    <div className="wb-attach-bar">
-      <button type="button" disabled={disabled || items.length + uploading >= MAX_ATTACHMENTS} onClick={() => input.current?.click()}>Attach images</button>
-      <input ref={input} type="file" accept={IMAGE_TYPES.join(",")} multiple hidden aria-label="Choose images"
-        onChange={e => { onPick(imageFiles(e.target.files)); e.target.value = ""; }} />
-      <small className="muted wb-attach-note">Attached images are sent to {provider}'s service with your message. Up to {MAX_ATTACHMENTS}; paste or drop works too.</small>
-    </div>
+  return <>
+    <button type="button" className="wb-attach-btn" aria-label="Attach images" disabled={disabled || items.length + uploading >= MAX_ATTACHMENTS}
+      title={"Attached images are sent to " + provider + "'s service with your message. Up to " + MAX_ATTACHMENTS + "; paste or drop works too."}
+      onClick={() => input.current?.click()}>
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d={PAPERCLIP} stroke="currentColor" strokeWidth="1.3" fill="none" strokeLinecap="round" /></svg>
+    </button>
+    <input ref={input} type="file" accept={IMAGE_TYPES.join(",")} multiple hidden aria-label="Choose images"
+      onChange={e => { onPick(imageFiles(e.target.files)); e.target.value = ""; }} />
     {(items.length > 0 || uploading > 0) && <ul className="wb-thumbs" aria-label="Attached images">
       {items.map(item => <li key={item.id} className="wb-thumb-item">
         <Thumbnail src={url + "/attachments/" + encodeURIComponent(item.id)} alt={item.name || "Attached image"} />
         <button type="button" disabled={disabled} aria-label={"Remove " + (item.name || "image")} onClick={() => onRemove(item.id)}>Remove</button>
       </li>)}
       {uploading > 0 && <li>Uploading {uploading} image{uploading === 1 ? "" : "s"}…</li>}
+      <li className="wb-attach-note">Sent to {provider}'s service with your message.</li>
     </ul>}
-  </div>;
+  </>;
 }

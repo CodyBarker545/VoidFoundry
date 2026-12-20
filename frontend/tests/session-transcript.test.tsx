@@ -83,7 +83,7 @@ test("an edit is one line with counts that expands to the diff; the plan is a ch
 
 test("failures and unknown events are visible inline, nothing is dropped", () => {
   expect(screen.getByText("Turn failed · provider exploded")).toBeTruthy();
-  const other = screen.getByText("Other events").closest("details")!;
+  const other = screen.getByText("1 background event").closest("details")!;
   expect(other.hasAttribute("open")).toBe(false);
   expect(other.textContent).toContain("some.future.kind");
 });

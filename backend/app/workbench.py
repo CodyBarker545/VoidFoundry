@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import audit, database as db
-from .adapters.base import EFFORTS
+from .adapters.base import EFFORTS, standard_models
 from .attachments import MAX_BASE64, AttachmentError
 from .chat import guard
 from .execution import OPERATOR
@@ -35,6 +35,12 @@ class Start(Strict):
     model: str | None = Field(default=None, min_length=1, max_length=128)
     effort: Literal["low", "medium", "high", "xhigh"] | None = None
     mode: Literal["plan", "ask", "auto"] = "plan"
+
+
+class Settings(Strict):
+    model: str | None = Field(default=None, min_length=1, max_length=128)
+    effort: Literal["low", "medium", "high", "xhigh"] | None = None
+    mode: Literal["plan", "ask", "auto"] | None = None
 
 
 class Message(Strict):
@@ -101,10 +107,19 @@ def choices(manager: SessionManager, spec):
                 continue
             factory = manager.adapters[name]
             models = sorted({p.model for p in spec.preferences.values() if p.provider == name and p.model})
+            catalog_pending = getattr(factory, "model_catalog_pending", None)
+            # Check before reading the models so a completing refresh can only trigger an extra refetch.
+            pending = not models and callable(catalog_pending) and catalog_pending()
+            labels = dict(standard_models(factory))
+            # Project policy determines the choices when it lists explicit models.
+            models = models or list(labels)
             entry = manager.runtime_agents.get(name) if manager.runtime_agents else None
             options[name] = dict(id=name, name=entry.name if entry else name,
                                  efforts=[level for level in getattr(factory, "efforts", ()) if level in EFFORTS],
-                                 models=[dict(id=model, modes=modes) for model in (None, *models)])
+                                 models=[dict(id=model, label=labels.get(model, model or "Provider default"), modes=modes)
+                                         for model in (None, *models)])
+            if pending:
+                options[name]["model_catalog_pending"] = True
     for binding in dict.fromkeys((b.agent, b.model) for b in spec.execution.agent_bindings.values()):
         name, model = binding
         allowed = []
@@ -118,7 +133,7 @@ def choices(manager: SessionManager, spec):
             entry = manager.runtime_agents.get(name) if manager.runtime_agents else None
             option = options.setdefault(name, dict(id=name, name=entry.name if entry else name,
                                                   efforts=[], models=[]))
-            option["models"].append(dict(id=model, modes=allowed))
+            option["models"].append(dict(id=model, label=model, modes=allowed))
     return list(options.values())
 
 
@@ -209,6 +224,10 @@ def router(engine):
         with lock:
             row = owned(manager.row(sid), project_id)
             idle(sid)
+            try:
+                manager.check_human_turn(sid, row, project(request, project_id))
+            except SessionError as exc:
+                fail(exc)
             operations[sid] = Operation(row.turns)
 
         def run():
@@ -320,6 +339,39 @@ def router(engine):
             audited("workbench.rewind_failed", project_id, sid,
                     dict(checkpoint=data.checkpoint, code=exc.code, outcome="failed",
                          files_changed={True: "possibly", False: "no"}.get(exc.changed, "unknown")))
+            fail(exc)
+        finally:
+            with lock:
+                operations.pop(sid, None)
+
+    @api.patch("/{sid}/settings")
+    def settings(request: Request, project_id: str, sid: str, data: Settings, spec=Depends(project)):
+        """Change model, effort or mode between turns. Same checks as start; applies from the next turn."""
+        manager = request.app.state.sessions
+        changes = {key: getattr(data, key) for key in data.model_fields_set}
+        with lock:
+            row = owned(manager.row(sid), project_id)
+            idle(sid)  # refused while a turn or another operation runs
+            spec = project(request, project_id)
+            operations[sid] = Operation()
+        try:
+            if not spec.permissions.agent_execution:
+                raise SessionError("disabled", "agent execution is disabled for this project")
+            if not changes:
+                raise SessionError("settings", "send model, effort or mode")
+            if "mode" in changes and changes["mode"] is None:
+                raise SessionError("mode", "mode cannot be cleared")
+            target = changes.get("model", row.model)
+            if target != row.model and not any(  # a model the session already runs stays, wherever it came from
+                    option["id"] == row.provider and any(item["id"] == target for item in option["models"])
+                    for option in choices(manager, spec)):
+                raise SessionError("provider", "model is not allowed for this project")
+            return manager.change_settings(sid, changes, spec)
+        except SessionError as exc:
+            audit_status = audited("workbench.settings_failed", project_id, sid,
+                                   dict(attempted=changes, code=exc.code))
+            if audit_status:
+                raise HTTPException(409, dict(code=exc.code, detail=exc.detail, **audit_status)) from None
             fail(exc)
         finally:
             with lock:

@@ -11,17 +11,27 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+/** The session actions live behind the "⋯" button: open it and return the menu items. */
+async function openMenu() {
+  fireEvent.click(await screen.findByRole("button", { name: "Session actions" }));
+  return screen.getByRole("menu");
+}
+async function chooseAction(name: string) {
+  await openMenu();
+  fireEvent.click(screen.getByRole("menuitem", { name }));
+}
+
 const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; images?: boolean; uploadRefusal?: { status: number; code: string }; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; images?: boolean; uploadRefusal?: { status: number; code: string }; escalation?: unknown; directoryProviders?: () => unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
   const uploads: { media_type: string; data: string; name?: string }[] = [];
   const thumbnails: string[] = [];
   const row = { id: "session", state: fixtures.failedKeep ? "failed" : fixtures.ended || fixtures.outcome ? "ended" : "active", outcome: fixtures.failedKeep ? "keep_failed" : fixtures.outcome ?? null, error: fixtures.failedKeep ? "keep_failed: git output limit" : null, branch: "vf/session",
     provider: "mock", model: "fixture", effort: "high", mode: "ask", turns: 0, images: fixtures.images ?? true,
-    running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 } } };
+    running, interruptible: running, telemetry: { output: 4, cache_read: null }, turn_telemetry: { 1: { output: 4 }, 2: { output: 4 } } };
   const result = (data: unknown) => ({ ok: true, json: async () => data });
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     const [target, query = ""] = url.split("?");
@@ -29,7 +39,7 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
     const data = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ path: target, method, data });
     if (target === base && method === "GET") return result({  sessions: [row, { ...row, id: "second", branch: "vf/second", model: "another", provider: "other", state: "ended" }], enabled: true,
-      providers: [{ id: "mock", name: "Mock", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }] });
+      providers: fixtures.directoryProviders?.() ?? [{ id: "mock", name: "Mock", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }] });
     if (target === base + "/second") return result({ ...row, id: "second" });
     if (target === base + "/second/events") return result({ events: [] });
     if (target === base || target === path) return result(row);
@@ -117,7 +127,7 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   const composer = await screen.findByRole("textbox", { name: "Message" });
   fireEvent.change(composer, { target: { value: "Synthetic prompt" } });
   // Image input: picker, thumbnails served by the GET route, remove one, disclosure that images go to the provider's service.
-  expect(screen.getByText(/sent to Mock's service/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Attach images" }).getAttribute("title")).toMatch(/sent to Mock's service/);
   fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("a.png"), image("b.png")] } });
   await screen.findByAltText("b.png");
   // The guarded GET is fetched with the header (the fake answers 403 without it) and shown from a blob URL, revoked on remove.
@@ -148,8 +158,14 @@ test("creates and sends, then renders streamed output, tools, diffs, plans and u
   expect(screen.getByText("Completed · Exit 0")).toBeTruthy();
   expect(screen.getByText("+pass")).toBeTruthy();
   expect(screen.getByText(/Verify fixture/)).toBeTruthy();
-  expect(screen.getByText("Turn 1 usage")).toBeTruthy();
-  expect(screen.getAllByText("Unavailable").length).toBeGreaterThan(0);
+  // Usage lives behind the menu, shows only what was reported, and is not repeated inline after every turn.
+  expect(screen.queryByText("Turn 1 usage")).toBeNull();
+  const menu = await openMenu();
+  expect(within(menu).getByText("Turn 1 usage")).toBeTruthy();
+  expect(within(menu).getAllByText("Output")).toHaveLength(2);
+  expect(within(menu).queryByText("Cache read")).toBeNull();
+  expect(screen.queryByText("Unavailable")).toBeNull();
+  fireEvent.keyDown(window, { key: "Escape" });
   await waitFor(() => expect((composer as HTMLTextAreaElement).disabled).toBe(false));
   // Files-only rewind: an inline confirm that says the agent still remembers, then a strict POST and a marker.
   fireEvent.click(await screen.findByRole("button", { name: "Rewind files to here" }));
@@ -194,7 +210,7 @@ test("hides the rewind control while a turn runs", async () => {
   fake([{ sequence: 1, kind: "turn.started", data: {} },
     { sequence: 2, kind: "turn.checkpoint", data: { checkpoint: 1, turn: 1, reason: "turn_end" } }], true);
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  await screen.findByText("Turn 1 usage");
+  await screen.findByRole("heading", { name: "Turn 1" });
   expect(screen.queryByRole("button", { name: /Rewind files|Undo that rewind/ })).toBeNull();
 });
 
@@ -208,7 +224,10 @@ test("reattaches after refresh and submits approval scopes and both interrupt co
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   const cards = await screen.findAllByRole("region", { name: "Approval request" });
   await waitFor(() => expect(screen.getAllByRole("region", { name: "Approval request" })).toHaveLength(4));
-  expect(within(cards[3]).getByText("Approval · other")).toBeTruthy();
+  expect(within(cards[3]).getByText("Allow WebSearch?")).toBeTruthy();
+  expect(within(cards[3]).getByText("Tool WebSearch is not supported for approval")).toBeTruthy();
+  expect(within(cards[0]).getByText("Allow command?")).toBeTruthy();
+  expect(within(cards[0]).getByText("first", { selector: "code" })).toBeTruthy();
   expect(within(cards[3]).getByText(/"tool": "WebSearch"/)).toBeTruthy();
   cards[0].focus();
   fireEvent.keyDown(cards[0], { key: "a" });
@@ -275,12 +294,13 @@ test("shows session markers and filters sessions", async () => {
   fake(kinds.map((kind, index) => ({ sequence: index + 1, kind, data: kind === "context.usage" ? { compacted: true, tokens: 42 } : kind === "attachment.added" ? { name: "fixture.png" } : kind === "checkpoint.created" ? { id: "cp1" } : kind === "provider.other" ? { text: "provider payload" } : {} })));
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context compacted · tokens: 42");
-  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "Other events · 3"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
-  expect(screen.queryByText("unknown.future")).toBeNull();
+  for (const label of ["Session started", "Session resumed", "Session ended", "Attachment added · name: fixture.png", "Checkpoint created · id: cp1", "3 background events"]) expect(screen.getByText(label, { exact: true })).toBeTruthy();
+  // Background events stay folded: one plain line each, inside the closed group.
+  expect(screen.getByText("unknown.future").closest("details")!.hasAttribute("open")).toBe(false);
   expect(screen.queryByText("provider.other", { exact: true })).toBeNull();
-  fireEvent.click(screen.getByText("Other events · 3"));
+  fireEvent.click(screen.getByText("3 background events"));
   expect(screen.getAllByText(/provider payload/)).toHaveLength(2);
-  expect(screen.getByText("Other events · 3").parentElement?.hasAttribute("open")).toBe(true);
+  expect(screen.getByText("3 background events").parentElement?.hasAttribute("open")).toBe(true);
   fireEvent.change(screen.getByLabelText("Search sessions"), { target: { value: "another" } });
   expect(within(screen.getByRole("complementary", { name: "Workbench sessions" })).queryByText("mock \u00b7 fixture", { exact: true })).toBeNull();
   expect(screen.getByText("other \u00b7 another", { exact: true })).toBeTruthy();
@@ -305,7 +325,7 @@ test("review findings and per-file patches handle varied fields and file changes
     { severity: "medium", path: "gone", future: { value: true } }
   ] });
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await chooseAction("Session diff");
   const panel = await screen.findByRole("region", { name: "Session diff" });
   await within(panel).findByText("proof");
   for (const value of ["high", "low", "medium", "problem", "minimal"]) expect(within(panel).getByText(value)).toBeTruthy();
@@ -343,7 +363,7 @@ test("timeline handles uncompacted usage and collapses CLI events", async () => 
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText("Context usage");
   expect(screen.getByText("session.cli").parentElement?.hasAttribute("open")).toBe(false);
-  expect(screen.getByText("Other events · 3").parentElement?.hasAttribute("open")).toBe(false);
+  expect(screen.getByText("3 background events").parentElement?.hasAttribute("open")).toBe(false);
 });
 
 test("a turn keeps one Other events group and the latest context line at its end", async () => {
@@ -363,13 +383,14 @@ test("a turn keeps one Other events group and the latest context line at its end
     { sequence: 12, kind: "turn.started", data: {} },
     { sequence: 13, kind: "message.completed", data: { text: "Quiet turn" } }]);
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  const group = (await screen.findByText("Other events · 5")).closest("details")!;
+  const group = (await screen.findByText("5 background events")).closest("details")!;
   const turn = group.closest("section")!;
   expect(within(turn).queryByText("Context 1,000 / 258,400 (0%)")).toBeNull();
   expect(within(turn).getAllByText(/^Context \d/)).toHaveLength(1);
-  expect(group.querySelectorAll("pre")).toHaveLength(5);
+  expect(group.querySelectorAll("li")).toHaveLength(5);
+  expect(group.querySelector("pre")).toBeNull();
   expect(group.textContent).toMatch(/first payload[\s\S]*context\.usage[\s\S]*second payload[\s\S]*context\.usage[\s\S]*unknown\.future/);
-  expect(screen.getAllByText(/^Other events/)).toHaveLength(1);
+  expect(screen.getAllByText(/background events?$/)).toHaveLength(1);
   const order = [screen.getByText("First reply"), within(turn).getByText("shell"), screen.getByText("Last reply"), group, within(turn).getByText("Context 48,114 / 258,400 (19%)")];
   order.slice(1).forEach((node, index) => expect(order[index].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy());
   expect(within(turn).queryByText("Quiet turn")).toBeNull();
@@ -392,7 +413,7 @@ test("withheld and truncated patches remain visible, and missing findings are sa
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   fake([], false, { patch: "[Diff withheld because it contains a credential]", missingFindings: true });
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await chooseAction("Session diff");
   expect((await screen.findByText("[Diff withheld because it contains a credential]")).closest("details")).toBeNull();
   expect(screen.getByText("0 review findings")).toBeTruthy();
 });
@@ -401,7 +422,7 @@ test("truncated patches preserve file names and hunk counts", async () => {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   fake([], false, { patch: 'Preamble\ndiff --git "a/x y.txt" "b/x y.txt"\n--- "a/x y.txt"\n+++ "b/x y.txt"\n@@ -1 +1 @@\n--old\n++new\n\\ No newline at end of file\n[Diff truncated]' });
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await chooseAction("Session diff");
   expect(await screen.findByText("x y.txt +1 -1")).toBeTruthy();
   expect(screen.getByText("[Diff truncated]").closest("details")).toBeNull();
   expect(screen.getByText("Preamble")).toBeTruthy();
@@ -412,7 +433,7 @@ const binding = { required: true, state: "missing", stale: false, approved: fals
 async function openSessionDiff() {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await chooseAction("Session diff");
   return within(await screen.findByRole("region", { name: "Session diff" }));
 }
 
@@ -516,8 +537,9 @@ test("a Keep that could not be checked says the work is kept and offers discard,
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   await screen.findByText(/The branch could not be checked \(git output limit\)/);
   expect(screen.getByText(/Your work is kept on vf\/session/)).toBeTruthy();
-  expect((screen.getByRole("button", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByRole("button", { name: "Discard" })).toBeTruthy();
+  await openMenu();
+  expect((screen.getByRole("menuitem", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByRole("menuitem", { name: "Discard" })).toBeTruthy();
 });
 
 const glb = { path: "frog.glb", size: 5_300_000, sha256: "c".repeat(64), valid: true, too_large: false, reason: null };
@@ -537,7 +559,7 @@ function renderWithQuery() {
 test("the session diff panel sits outside the header with reachable Approve and Merge buttons", async () => {
   withAssets({ outcome: "blocked", approval: { ...binding, state: "approved", approved: true } });
   renderWithQuery();
-  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await chooseAction("Session diff");
   const panel = await screen.findByRole("region", { name: "Session diff" });
   expect(panel.closest("header")).toBeNull();
   expect(panel.closest(".wb-panels")).toBeTruthy();
@@ -549,7 +571,7 @@ test("the session diff panel sits outside the header with reachable Approve and 
 test("a blocked kept session mounts the 3D asset preview and flags only the GP-ASSET-1 path", async () => {
   withAssets({ outcome: "blocked" });
   renderWithQuery();
-  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await chooseAction("Session diff");
   const panel = await screen.findByRole("region", { name: "Session diff" });
   const frog = (await within(panel).findByRole("button", { name: "Preview frog.glb" })).closest("li");
   expect(within(panel).getByRole("button", { name: "Preview assets/other.glb" }).closest("li")?.textContent).not.toContain("GP-ASSET-1");
@@ -560,7 +582,7 @@ test("a blocked kept session mounts the 3D asset preview and flags only the GP-A
 test.each([["discarded"], ["keep_failed"]])("a %s session does not mount the asset preview", async outcome => {
   const calls = withAssets({ outcome });
   renderWithQuery();
-  fireEvent.click(await screen.findByRole("button", { name: "Session diff" }));
+  await chooseAction("Session diff");
   await screen.findByRole("region", { name: "Session diff" });
   await waitFor(() => expect(calls.some(c => c.path === path + "/review")).toBe(true));
   expect(calls.some(c => c.path.endsWith("/assets"))).toBe(false);
@@ -577,7 +599,7 @@ test("a keep_failed poll during an in-flight Keep shows Checking, then reason no
     return row;
   } });
   renderWithQuery();
-  fireEvent.click(await screen.findByRole("button", { name: "Keep branch" }));
+  await chooseAction("Keep branch");
   fireEvent.click(within(screen.getByRole("group", { name: "Confirm end session" })).getByRole("button", { name: "Confirm" }));
   await screen.findByText("Checking the branch…", {}, { timeout: 4000 });
   expect(screen.queryByRole("alert")).toBeNull();
@@ -683,4 +705,257 @@ test("pastes and drops images, caps at four, shows refusal messages, and hides t
   await screen.findByRole("textbox", { name: "Message" });
   expect(screen.queryByRole("button", { name: "Attach images" })).toBeNull();
   expect(screen.queryByLabelText("Choose images")).toBeNull();
+});
+
+test("the header is one line and the actions sit in the ⋯ menu", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const menuButton = await screen.findByRole("button", { name: "Session actions" });
+  for (const name of ["Keep branch", "Discard", "Session diff", "Review branch", "Copy session id"]) {
+    expect(screen.queryByRole("button", { name })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name })).toBeNull();
+  }
+  expect(screen.queryByText("Session usage")).toBeNull();
+  const line = screen.getByRole("heading", { name: "mock" }).parentElement!;
+  expect(line.textContent).toContain("active");
+  expect(screen.getByRole("group", { name: "Session settings" }).textContent).toContain("fixture");
+  expect(screen.getByRole("group", { name: "Session settings" }).textContent).toContain("high effort");
+  fireEvent.click(menuButton);
+  const menu = screen.getByRole("menu");
+  for (const name of ["Keep branch", "Discard", "Session diff", "Review branch", "Copy session id"]) expect(within(menu).getByRole("menuitem", { name })).toBeTruthy();
+  expect(within(menu).getByText("Session usage")).toBeTruthy();
+  // Picking an item closes the menu and keeps its confirmation.
+  fireEvent.click(within(menu).getByRole("menuitem", { name: "Discard" }));
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(within(screen.getByRole("group", { name: "Confirm end session" })).getByText("Discard this session’s workspace and branch?")).toBeTruthy();
+});
+
+test("the ⋯ menu keeps disabled states and Escape closes it without interrupting", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const calls = fake([{ sequence: 1, kind: "turn.started", data: {} }], true);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await openMenu();
+  expect((screen.getByRole("menuitem", { name: "Keep branch" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("menuitem", { name: "Review branch" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(calls.filter(call => call.path === path + "/interrupt")).toHaveLength(0);
+});
+
+test("the branch and provider session ids are hidden but on the header tooltip, and the menu copies the session id", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "session.started", data: { provider: "mock", provider_session: "prov-123", mode: "ask" } }]);
+  const writeText = vi.fn(async () => {});
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  render(<Workbench embedded projectId="synthetic" sessionId="session" />);
+  await screen.findByText("Session started");
+  expect(screen.queryByText(/vf\/session/)).toBeNull();
+  expect(screen.queryByText(/prov-123/)).toBeNull();
+  expect(screen.queryByText(/provider session/)).toBeNull();
+  const tip = screen.getByRole("heading", { name: "mock" }).parentElement!.getAttribute("title") ?? "";
+  expect(tip).toContain("Session session");
+  expect(tip).toContain("Branch vf/session");
+  expect(tip).toContain("Provider session prov-123");
+  // The lifecycle line is one muted line; the details stay on hover.
+  expect(screen.getByText("Session started").getAttribute("title")).toContain("provider session: prov-123");
+  await chooseAction("Copy session id");
+  expect(writeText).toHaveBeenCalledWith("session");
+});
+
+test("Interrupt is a visible button only while a turn is running", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} }], true);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  expect(await screen.findByRole("button", { name: "Interrupt" })).toBeTruthy();
+  cleanup();
+  fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByRole("button", { name: "Session actions" });
+  expect(screen.queryByRole("button", { name: "Interrupt" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "Interrupt" })).toBeNull();
+});
+
+test("a warning is a compact line that can be dismissed, per session", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "session.warning", data: { text: "The main checkout has uncommitted changes." } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("The main checkout has uncommitted changes.");
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
+  expect(screen.queryByText("The main checkout has uncommitted changes.")).toBeNull();
+  // Another session keeps its own warnings; coming back does not bring this one back.
+  fireEvent.click(screen.getByRole("button", { name: "Open session 1" }));
+  expect(screen.queryByText("The main checkout has uncommitted changes.")).toBeNull();
+});
+
+test("an error sits above the composer, stays red, and can be dismissed", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([], false, { refuseSend: true });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const composer = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(composer, { target: { value: "hello" } });
+  fireEvent.keyDown(composer, { key: "Enter" });
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("The message contains a credential.");
+  const form = composer.closest("form")!;
+  expect(alert.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(alert.closest("header")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect((composer as HTMLTextAreaElement).value).toBe("hello");
+});
+
+test("Enter sends and Shift+Enter is a new line", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const calls = fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const composer = await screen.findByRole("textbox", { name: "Message" });
+  fireEvent.change(composer, { target: { value: "line one" } });
+  expect(fireEvent.keyDown(composer, { key: "Enter", shiftKey: true })).toBe(true); // not prevented: the browser inserts the newline
+  expect(calls.filter(call => call.path === path + "/messages")).toHaveLength(0);
+  expect(fireEvent.keyDown(composer, { key: "Enter" })).toBe(false);
+  await waitFor(() => expect(calls.filter(call => call.path === path + "/messages").map(call => call.data)).toEqual([{ text: "line one" }]));
+});
+
+test("Attach images is an icon button with the help as its tooltip", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake();
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const attach = await screen.findByRole("button", { name: "Attach images" });
+  expect(attach.textContent).toBe("");
+  expect(attach.getAttribute("title")).toMatch(/Up to 4; paste or drop works too/);
+  expect(screen.queryByText(/paste or drop works too/)).toBeNull();
+});
+
+test("a pending approval is pinned above the message box, then becomes a one-line record", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const events: EventData[] = [{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "approval.requested", data: { request_id: "ap", kind: "command", details: { call_id: "c1", command: "echo synthetic-approval" } } }];
+  const calls = fake(events, true);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const card = await screen.findByRole("region", { name: "Approval request" });
+  const log = screen.getByLabelText("Session timeline");
+  expect(log.contains(card)).toBe(false);
+  expect(card.compareDocumentPosition(screen.getByRole("textbox", { name: "Message" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(within(card).getByText("Allow command?")).toBeTruthy();
+  expect(within(card).getByText("echo synthetic-approval", { selector: "code" })).toBeTruthy();
+  expect(within(card).getByText("Details").closest("details")!.hasAttribute("open")).toBe(false);
+  const approvalPosts = () => calls.filter(call => call.method === "POST" && call.path.includes("/approvals/"));
+  card.focus();
+  fireEvent.keyDown(card, { key: "Enter" });
+  expect(approvalPosts()).toEqual([]);
+
+  fireEvent.click(within(card).getByRole("button", { name: "Allow once" }));
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Approval request" })).toBeNull());
+  expect(approvalPosts()).toEqual([{ path: path + "/approvals/ap", method: "POST", data: { decision: "allow" } }]);
+  expect(within(log).getByText("Allowed: echo synthetic-approval")).toBeTruthy();
+});
+
+test("a fenced code block is a code block with a copy button, and money and numbers are formatted", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "message.completed", data: { text: "Run this:\n```bash\nls -a\n```\ndone" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const code = await screen.findByText("ls -a");
+  expect(code.closest("pre")).toBeTruthy();
+  expect(screen.queryByText(/```/)).toBeNull();
+  expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
+});
+
+test("the picker is mounted in the header, /model changes settings instead of sending, and refusals show inline", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const patches: unknown[] = [];
+  let refuse = false;
+  let catalogReady = false;
+  fake([], false, {
+    directoryProviders: () => [{
+      id: "mock", name: "Mock", efforts: ["high"], model_catalog_pending: !catalogReady,
+      models: [{ id: null, modes: ["ask"] }, ...(catalogReady ? [{ id: "another", modes: ["ask"] }] : [])],
+    }],
+    extra: (target, method, data) => {
+      if (target !== path + "/settings" || method !== "PATCH") return undefined;
+      patches.push(data);
+      return refuse ? Response.json({ detail: "Cannot change now." }, { status: 409 }) : Response.json({});
+    },
+  });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const settings = await screen.findByRole("group", { name: "Session settings" });
+  const chip = within(settings).getByRole<HTMLButtonElement>("button", { name: "fixture" });
+  await waitFor(() => expect(chip.disabled).toBe(false));
+  fireEvent.click(chip);
+  const models = within(settings).getByRole("listbox", { name: "model" });
+  expect(within(models).getByRole("option").textContent).toBe("Provider default");
+  catalogReady = true;
+  await within(models).findByRole("option", { name: "another" }, { timeout: 6_000 });
+  const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  fireEvent.change(box, { target: { value: "/effort high" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(patches).toEqual([{ effort: "high" }]));
+  await waitFor(() => expect(box.value).toBe(""));
+  fireEvent.change(box, { target: { value: "/model nope" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect((await screen.findByRole("alert")).textContent).toMatch(/Unknown model/);
+  expect(box.value).toBe("/model nope");
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+  refuse = true;
+  fireEvent.change(box, { target: { value: "/mode ask" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect((await screen.findByRole("alert")).textContent).toBe("Cannot change now.");
+  expect(box.value).toBe("/mode ask");
+});
+
+test("a Switched-to line is one muted line, and an other-kind tool shows its own name", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "settings.changed", data: { model: "sonnet", effort: "high", mode: "ask" } },
+    { sequence: 3, kind: "tool.started", data: { call_id: "t", tool: "other", summary: "ToolSearch" } },
+    { sequence: 4, kind: "tool.completed", data: { call_id: "t", status: "Completed" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const line = await screen.findByText("Switched to Sonnet · high effort · Ask mode");
+  expect(line.className).toContain("ss-lifecycle");
+  expect(screen.getByText("ToolSearch", { selector: ".ss-tool-name" })).toBeTruthy();
+  expect(screen.queryByText("other", { selector: ".ss-tool-name" })).toBeNull();
+});
+
+test("the full_access warning has no dismiss button, a dirty_checkout warning does", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "session.warning", data: { code: "full_access", text: "Full access is on." } },
+    { sequence: 2, kind: "session.warning", data: { code: "dirty_checkout", text: "The main checkout has uncommitted changes." } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Full access is on.");
+  expect(screen.getAllByRole("button", { name: "Dismiss warning" })).toHaveLength(1);
+});
+
+test("a run of tool rows folds into one collapsed line; text, file edits, errors and a pending approval stay visible", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const tool = (n: number, name: string, summary: string, exit = 0) => [
+    { sequence: n, kind: "tool.started", data: { call_id: "c" + n, tool: name, summary } },
+    { sequence: n + 1, kind: "tool.completed", data: { call_id: "c" + n, exit_code: exit } }];
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    ...tool(2, "shell", "git ls-files"), ...tool(4, "shell", "ls -la"), ...tool(6, "read", "src/a.ts"), ...tool(8, "search", "TODO"),
+    { sequence: 10, kind: "file.changed", data: { path: "src/a.ts", change: "update", diff: "+x" } },
+    { sequence: 11, kind: "message.completed", data: { text: "All done here" } },
+    ...tool(12, "shell", "false", 1),
+    { sequence: 14, kind: "approval.requested", data: { request_id: "pend", kind: "command", details: { command: "rm -rf build" } } },
+    { sequence: 15, kind: "turn.failed", data: { error: "provider exploded" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const fold = (await screen.findByText("Ran 2 commands, read 1 file, searched 1 time")).closest("details")!;
+  expect(fold.hasAttribute("open")).toBe(false);
+  expect(fold.querySelectorAll("details.ss-tool")).toHaveLength(4);
+  // Visible without expanding: assistant text, the edited file, the failure, and the pinned approval.
+  expect(screen.getByText("All done here").closest("details.ss-fold")).toBeNull();
+  expect(screen.getByText("src/a.ts", { selector: "code.ss-path" }).closest("details.ss-fold")).toBeNull();
+  expect(screen.getByText("Turn failed · provider exploded")).toBeTruthy();
+  expect(screen.getByText("Ran 1 command, 1 failed")).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Approval request" })).toBeTruthy();
+  expect(screen.getByText("rm -rf build", { selector: "code" })).toBeTruthy();
+});
+
+test("while a turn runs the fold shows the latest activity and stays collapsed", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "tool.started", data: { call_id: "c", tool: "shell", summary: "npm test" } }], true);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const line = await screen.findByText("Running: npm test");
+  expect(line.closest("details")!.hasAttribute("open")).toBe(false);
 });

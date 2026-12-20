@@ -83,7 +83,7 @@ test("shows and updates the meter in the workbench session header as events arri
   });
 
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  const heading = await screen.findByRole("heading", { name: "codex · fixture" });
+  const heading = await screen.findByRole("heading", { name: "codex" });
   const header = within(heading.closest("header")!);
   await header.findByText("Context 253,707 / 475,000 (53%)");
   expect(header.getByRole("meter", { name: "Context used" })).toBeTruthy();

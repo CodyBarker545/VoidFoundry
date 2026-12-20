@@ -257,16 +257,17 @@ test("a scene too large to save shows a short message and is not retried", async
   expect(on("GET", "big")).toHaveLength(1);
 });
 
-test("hiding a card patches hidden, removes it and lists it under Show hidden", async () => {
+test("minimizing a card keeps it on the board as its header bar and saves its height", async () => {
   boards.hide = { scene: [], viewport: null, revision: 0, items: [item("a", "note", { title: "Keep" }), item("b", "note", { title: "Drop" })] };
   await mount("hide");
-  fireEvent.click(screen.getByRole("button", { name: "Hide Drop" }));
-  await waitFor(() => expect(screen.queryByText("Drop")).toBeNull());
-  expect(screen.getByText("Keep")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Minimize Drop" }));
+  await waitFor(() => expect(screen.queryByText("b text")).toBeNull()); // the body is gone, the header stays
+  expect(screen.getByText("Drop")).toBeTruthy();
+  expect(screen.getByText("a text")).toBeTruthy();
   await waitFor(() => expect(on("PATCH", "hide")).toHaveLength(1));
-  expect(on("PATCH", "hide")[0]).toMatchObject({ url: base("hide") + "/items/b", body: { hidden: true } });
-  expect(h.els.find((e) => e.id === "item-b").isDeleted).toBe(true);
-  expect(screen.getByRole("button", { name: "Show hidden (1)" })).toBeTruthy();
+  expect(on("PATCH", "hide")[0]).toMatchObject({ url: base("hide") + "/items/b", body: { height: 40 } });
+  expect(h.els.find((e) => e.id === "item-b").isDeleted).toBe(false);
+  expect(screen.queryByRole("button", { name: /Show hidden/ })).toBeNull();
 });
 
 test("+ Note posts a note at the centre of the board beside the panels, off any existing card, and renders it", async () => {
@@ -371,7 +372,7 @@ test("a viewer that breaks shows a message in its card and the rest of the board
   await mount("broken");
   expect(await screen.findByText("Can't show this item")).toBeTruthy();
   expect(screen.getByText("ok text")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Hide Odd" })).toBeTruthy(); // the card's own controls still work
+  expect(screen.getByRole("button", { name: "Minimize Odd" })).toBeTruthy(); // the card's own controls still work
   quiet.mockRestore();
 });
 

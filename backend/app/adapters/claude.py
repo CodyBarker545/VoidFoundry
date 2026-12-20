@@ -107,6 +107,8 @@ def board_name_taken(worktree: str | None = None) -> bool:
 class ClaudeAdapter(Wire):
     name = "claude"
     efforts = EFFORTS
+    # Aliases the CLI resolves itself; no model call is needed to list them.
+    models = (("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"))
     version = "2.1.347"
 
     def __init__(self, *, resume=None, fork=False):
@@ -120,6 +122,7 @@ class ClaudeAdapter(Wire):
         self.cli_version = None
         self.board = True  # the platform board tool is ours (False once its name is found taken)
         self.notices = []
+        self.used = False  # True once a user message was written: only then can the CLI resume the session
 
     def control(self, subtype, **fields):
         self.sequence += 1
@@ -187,6 +190,16 @@ class ClaudeAdapter(Wire):
         except Exception:
             self.abort()
             raise
+
+    def apply_settings(self, ctx, changed):
+        """Operator changed model, effort or mode between turns: the CLI takes these as launch flags, so
+        the idle process is replaced by one that resumes the same conversation (a fresh start with the
+        same session id when no message was sent yet). Not a model call."""
+        self.close(ctx)
+        self.failed, self.process, self.early = False, None, []
+        if self.used:  # otherwise keep a constructor-given resume/fork id: nothing new exists to resume
+            self.resume, self.fork = self.session, False
+        yield from self.start(ctx)
 
     def set_mode(self, ctx, mode):
         require(mode in MODES and list(MODES).index(mode) <= list(MODES).index(self.ceiling))
@@ -313,7 +326,16 @@ class ClaudeAdapter(Wire):
                                  verified=version == self.version, fixture_version=self.version)
         if msg["subtype"] == "compact_boundary":
             return event("context.usage", compacted=True)
+        if msg["subtype"] == "status":
+            return self.status_notice(msg)
         return event("provider.other", method=string(msg["subtype"]))
+
+    @staticmethod
+    def status_notice(msg):
+        error = msg.get("error")
+        if (isinstance(error, (str, dict)) and error) or msg.get("status") in ("error", "failed"):
+            return event("provider.other", method="status", error="provider error")
+        return event("provider.other", method="status")
 
     def assistant(self, ctx, msg, calls):
         require(not msg.get("error"))
@@ -358,6 +380,20 @@ class ClaudeAdapter(Wire):
                 except ValueError:
                     pass
 
+    @staticmethod
+    def rate_limit(msg):
+        """The user-relevant part of a rate-limit notice: status, reset time and kind, as plain values."""
+        info = msg.get("rate_limit_info")
+        info = info if isinstance(info, dict) else {}
+        fields = {}
+        for key, name in (("status", "status"), ("resetsAt", "resets_at"), ("rateLimitType", "limit_type")):
+            value = info.get(key)
+            if isinstance(value, str) and 0 < len(value) <= 60 and "\0" not in value:
+                fields[name] = value
+            elif type(value) in (int, float) and 0 <= value < 2**53:
+                fields[name] = value
+        return event("provider.other", method="rate_limit_event", **fields)
+
     def clear_images(self):
         self.images.clear()
 
@@ -375,6 +411,7 @@ class ClaudeAdapter(Wire):
                                                           data=base64.b64encode(data).decode("ascii"))))
             yield event("attachment.added", attachment_id=key, media_type=mime, sha256=sha256(data).hexdigest())
         self.images.clear()
+        self.used = True
         self.write(dict(type="user", uuid=turn, session_id=self.session, parent_tool_use_id=None,
                         message=dict(role="user", content=blocks)))
         calls, interrupted, requests = {}, None, 0
@@ -441,5 +478,9 @@ class ClaudeAdapter(Wire):
                 else:
                     yield event("turn.completed", turn_id=turn, reason=msg.get("stop_reason"))
                 return
+            elif kind == "rate_limit_event":
+                yield self.rate_limit(msg)
+            elif kind == "status":
+                yield self.status_notice(msg)
             else:
                 yield event("provider.other", method=kind)

@@ -947,3 +947,101 @@ def test_the_hashing_pass_has_a_total_byte_cap_and_a_time_budget(app, monkeypatc
         monkeypatch.setattr(onboarding, "HASH_SECONDS", 60)
         assert "too_large" not in c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()["problems"]
     assert tree(folder) == before
+
+@pytest.mark.parametrize("platform_probe", ["--git-common-dir", "--is-shallow-repository", "rev-list"])
+def test_confirmation_refuses_when_platform_git_identity_is_incomplete(app, monkeypatch, platform_probe):
+    base, catalog, build, _ = app
+    foundry = repo_at(base / "foundry")
+    monkeypatch.setattr(projects, "ROOT", foundry)
+    candidate = repo_at(base / "candidate")
+    real = onboarding.readiness.run
+
+    def incomplete(root, args, config=None):
+        if root == foundry and platform_probe in args:
+            if platform_probe == "--is-shallow-repository":
+                return 0, "true\n"
+            return -1, ""
+        return real(root, args, config)
+
+    before = catalog.read_bytes()
+    with build() as c:
+        preview = c.post("/api/projects/register/preview", json=link(candidate)).json()
+        assert "foundry_checkout" not in preview["problems"]
+        with monkeypatch.context() as patch:
+            patch.setattr(onboarding.readiness, "run", incomplete)
+            stale = c.post("/api/projects/register", json=link(candidate, preview_token=preview["token"]))
+            assert (stale.status_code, error(stale)) == (409, "preview_changed")
+            blocked = c.post("/api/projects/register/preview", json=link(candidate)).json()
+            assert "foundry_checkout" in blocked["problems"]
+            rejected = c.post("/api/projects/register", json=link(candidate, preview_token=blocked["token"]))
+            assert (rejected.status_code, error(rejected)) == (409, "foundry_checkout")
+        assert catalog.read_bytes() == before
+        ok(c, **link(candidate))
+
+
+@pytest.mark.parametrize("fault", ["size_drift", "read_finishes_late", "hash_finishes_late", "short_reads"])
+def test_first_commit_hash_checks_the_actual_read_budget(tmp_path, monkeypatch, fault):
+    path = tmp_path / "data.txt"
+    path.write_bytes(b"abc")
+    monkeypatch.setattr(onboarding, "HASH_TOTAL", 4)
+    now = 0
+    monkeypatch.setattr(onboarding, "time", type("Clock", (), {"monotonic": lambda: now}))
+    budget = onboarding.HashBudget()
+    real = type(path).open
+    read_sizes: list[int] = []
+
+    class ReadFault:
+        def __init__(self, source):
+            self.source = source
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.source.close()
+
+        def fileno(self):
+            return self.source.fileno()
+
+        def read(self, size):
+            nonlocal now
+            raw = self.source.read(min(size, 2))
+            read_sizes.append(len(raw))
+            if fault == "read_finishes_late":
+                now = budget.deadline + 1
+            return raw
+
+    def open_with_fault(target, *args, **kwargs):
+        if target != path or args != ("rb",):
+            return real(target, *args, **kwargs)
+        if fault == "size_drift":
+            with real(target, "ab") as out:
+                out.write(b"grown")
+        return ReadFault(real(target, *args, **kwargs))
+
+    real_hash = onboarding.blob_ids
+
+    def hash_with_fault(raw):
+        nonlocal now
+        result = real_hash(raw)
+        if fault == "hash_finishes_late":
+            now = budget.deadline + 1
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "open", open_with_fault)
+        patch.setattr(onboarding, "blob_ids", hash_with_fault)
+        if fault == "short_reads":
+            entry = onboarding.first_commit_file(tmp_path, path.name, True, budget)
+            assert entry.blobs == real_hash(b"abc")
+        else:
+            with pytest.raises(onboarding.Refusal) as refused:
+                onboarding.first_commit_file(tmp_path, path.name, True, budget)
+            assert refused.value.code == "too_large"
+    assert read_sizes == {
+        "size_drift": [2, 2],
+        "read_finishes_late": [2],
+        "hash_finishes_late": [2, 1, 0],
+        "short_reads": [2, 1, 0],
+    }[fault]
+    assert budget.left == 4 - sum(read_sizes)

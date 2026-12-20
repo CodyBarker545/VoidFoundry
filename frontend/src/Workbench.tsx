@@ -8,9 +8,12 @@ import { ReviewPanel, type ReviewRequest } from "./workbench/ReviewPanel";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ITEM_DRAG_TYPE, deliver, useReferenceBridge } from "./shell/reference";
 import type { FormEvent } from "react";
-import { Transcript } from "./session/Transcript";
-import { Usage } from "./session/Usage";
-import { timeline, object, text, type Entry, type Telemetry } from "./session/timeline";
+import { ApprovalCard, Transcript } from "./session/Transcript";
+import { Usage, formatMoney } from "./session/Usage";
+import { ActionsMenu, DismissButton } from "./session/ActionsMenu";
+import { ModelPicker } from "./session/ModelPicker";
+import { parseSlash } from "./session/slash";
+import { timeline, object, text, type ApprovalItem, type Entry, type Telemetry } from "./session/timeline";
 import "./workbench.css";
 
 type AgentSession = {
@@ -19,8 +22,8 @@ type AgentSession = {
   running: boolean; interruptible: boolean; telemetry: Telemetry; error?: string | null; images?: boolean;
 };
 type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
-type Model = { id: string | null; modes: string[] };
-type Provider = { id: string; name: string; efforts: string[]; models: Model[] };
+type Model = { id: string | null; label?: string; modes: string[] };
+type Provider = { id: string; name: string; efforts: string[]; models: Model[]; model_catalog_pending?: boolean };
 type Directory = { sessions: AgentSession[]; providers: Provider[]; enabled: boolean };
 type Decision = "allow" | "allow_session" | "deny";
 
@@ -156,8 +159,10 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   const [confirming, setConfirming] = useState<Record<string, "keep" | "discard" | undefined>>({});
   const [rewinding, setRewinding] = useState<Record<string, number | undefined>>({});
   const [pending, setPending] = useState<Set<string>>(new Set());
+  const [dismissedWarnings, setDismissedWarnings] = useState<Record<string, number[]>>({});
   const actions = useRef(new Set<string>());
   const bottom = useRef<HTMLDivElement>(null);
+  const [atBottom, setAtBottom] = useState(true);
   const composer = useRef<HTMLTextAreaElement>(null);
   const bridge = useReferenceBridge();
   const selected = session?.id === id ? session : undefined;
@@ -170,16 +175,42 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   const working = selected?.running || pending.has("send:" + id);
   const ending = pending.has("end:" + id);
   const active = selected?.state === "active";
+  const dismissed = useMemo(() => new Set(dismissedWarnings[id] ?? []), [dismissedWarnings, id]);
+  const pendingApprovals = active ? turns.flatMap(turn => turn.items).filter((item): item is ApprovalItem => item.kind === "approval" && !item.outcome) : [];
+  const sessionProvider = directory?.providers.find(p => p.id === selected?.provider);
+  const sessionOptions = sessionProvider && { efforts: sessionProvider.efforts, models: sessionProvider.models };
+  const note = error || pollError;
+  const noteView = note ? <div className="wb-note">
+    <p className="wb-alert" role="alert">{note}</p>
+    <DismissButton label="Dismiss error" onClick={() => { setError(""); setPollError(""); }} />
+  </div> : null;
+  const providerSession = text(entries.find(entry => entry.kind === "session.started")?.data.provider_session);
   const canAttach = selected?.state === "active" && selected.images !== false && !working && !ending;
 
   useEffect(() => {
     const control = new AbortController();
-    void request<Directory>(base, { signal: control.signal }).then(data => {
-      if (!control.signal.aborted) setDirectory(data);
-    }, e => {
-      if (!control.signal.aborted) setError(failure(e));
-    });
-    return () => control.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 500;
+    let pendingCatalog = false;
+    async function loadDirectory() {
+      try {
+        const data = await request<Directory>(base, { signal: control.signal });
+        if (control.signal.aborted) return;
+        setDirectory(data);
+        pendingCatalog = data.providers.some(provider => provider.model_catalog_pending);
+      } catch (error) {
+        if (!control.signal.aborted && !pendingCatalog) setError(failure(error));
+      }
+      if (!control.signal.aborted && pendingCatalog) {
+        timer = setTimeout(loadDirectory, delay);
+        delay = Math.min(delay * 2, 5_000);
+      }
+    }
+    void loadDirectory();
+    return () => {
+      control.abort();
+      clearTimeout(timer);
+    };
   }, [base, version]);
 
   useEffect(() => {
@@ -231,7 +262,7 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   }, [id, url, version]);
 
   const follow = useRef(true);
-  useEffect(() => { follow.current = true; }, [id]);
+  useEffect(() => { follow.current = true; setAtBottom(true); }, [id]);
   useEffect(() => { if (follow.current) bottom.current?.scrollIntoView?.({ block: "end" }); }, [id, entries.length]);
 
   function select(value: string) {
@@ -282,6 +313,22 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   function send(e: FormEvent) {
     e.preventDefault();
     const input = message.trim();
+    const slash = parseSlash(input, { models: sessionProvider?.models, efforts: sessionProvider?.efforts,
+      modes: Array.from(new Set(sessionProvider?.models.flatMap(m => m.modes) ?? [])) });
+    if (slash.kind === "error") { setError(slash.message); return; }
+    if (slash.kind === "change") {
+      void act("settings:" + id, async () => {
+        const response = await fetch(url + "/settings", { method: "PATCH", cache: "no-store",
+          headers: { "X-Void-Foundry": "local", "Content-Type": "application/json" }, body: JSON.stringify(slash.change) });
+        if (!response.ok) {
+          const detail = object(await response.json().catch(() => null)).detail;
+          throw new Error(text(detail) || text(object(detail).detail) || "The change was refused.");
+        }
+        setMessage("");
+        refresh(value => value + 1);
+      });
+      return;
+    }
     if (input.startsWith("/")) {
       setMessage("");
       if (input === "/clear") setCuts(previous => ({ ...previous, [id]: entries.at(-1)?.sequence ?? 0 }));
@@ -456,7 +503,7 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
           Open session {index + 1}
         </button>)}
       </div>}
-      {(error || pollError) && <p className="wb-alert" role="alert">{error || pollError}</p>}
+      {!selected && noteView}
       {!id && <>
         <h3>New session</h3>
         {directory && !directory.enabled && <p>Agent execution is disabled for this project.</p>}
@@ -467,39 +514,47 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
             setProvider(e.target.value); setModel(""); setEffort(""); setMode("plan");
           }}>{directory.providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
           <label>Model<select value={model?.id ?? ""} onChange={e => setModel(e.target.value)}>
-            {provider.models.map(m => <option key={m.id ?? ""} value={m.id ?? ""}>{m.id ?? "Provider default"}</option>)}
+            {provider.models.map(m => <option key={m.id ?? ""} value={m.id ?? ""}>{m.label ?? m.id ?? "Provider default"}</option>)}
           </select></label>
           <label>Effort<select disabled={!provider.efforts.length} value={provider.efforts.includes(effort) ? effort : ""}
             onChange={e => setEffort(e.target.value)}>
             <option value="">{provider.efforts.length ? "Provider default" : "Unavailable"}</option>
             {provider.efforts.map(level => <option key={level}>{level}</option>)}
           </select></label>
-          <label>Mode<select value={selectedMode} onChange={e => setMode(e.target.value)}>
-            {model?.modes.map(value => <option key={value} value={value}>{MODE_NAMES[value]}</option>)}
-          </select></label>
           <button className="primary" disabled={pending.has("create") || !selectedMode}>Start session</button>
         </form>}
       </>}
       {id && !selected && !pollError && <p>Loading session…</p>}
       {selected && <>
-        <header>
-          <h3>{selected.provider}{selected.model ? " · " + selected.model : ""}</h3>
-          <p className="wb-meta">{MODE_NAMES[selected.mode]} · {selected.effort ? selected.effort + " effort · " : ""}
-            {selected.outcome || selected.state} · {selected.turns} turns {selected.branch && " · " + selected.branch}</p>
-          {selected.outcome === "keep_failed" && ending && <p role="status">Checking the branch…</p>}
-          {selected.outcome === "keep_failed" && !ending && <p role="alert">The branch could not be checked ({selected.error?.replace("keep_failed: ", "").replace(/_/g, " ").trim() || "reason not recorded"}). Your work is kept on {selected.branch}; discard it when you are done.</p>}
-          <ContextMeter events={entries} />
-          <div className="wb-actions">
-            {selected.state === "active" && <>
-              <button disabled={!selected.interruptible || pending.has("interrupt:" + id)} onClick={() =>
+        <header className="wb-head">
+          <div className="wb-head-line" title={[
+            "Session " + id, selected.branch ? "Branch " + selected.branch : "", providerSession ? "Provider session " + providerSession : "",
+            "Mode " + (MODE_NAMES[selected.mode] ?? selected.mode), selected.turns + " turns"].filter(Boolean).join(" · ")}>
+            <h3>{selected.provider}</h3>
+            <span className="wb-meta">{selected.outcome || selected.state}</span>
+            <ContextMeter events={entries} />
+          </div>
+          <div className="wb-head-actions">
+            {selected.state === "active" && (selected.running || selected.interruptible) &&
+              <button type="button" disabled={!selected.interruptible || pending.has("interrupt:" + id)} onClick={() =>
                 void act("interrupt:" + id, async () => { await request(url + "/interrupt", { data: {} }); })}>
                 Interrupt
-              </button>
-              <button disabled={!selected.branch || working || ending} onClick={() => setConfirming(previous => ({ ...previous, [id]: "keep" }))}>Keep branch</button>
-            </>}
-            {(selected.state === "active" || selected.branch) &&
-              <button disabled={working || ending} onClick={() => setConfirming(previous => ({ ...previous, [id]: "discard" }))}>Discard</button>}
+              </button>}
+            <ModelPicker projectId={projectId} session={selected} options={sessionOptions} onChanged={() => refresh(value => value + 1)} />
+            <ActionsMenu>
+              {selected.state === "active" &&
+                <button type="button" role="menuitem" disabled={!selected.branch || working || ending} onClick={() => setConfirming(previous => ({ ...previous, [id]: "keep" }))}>Keep branch</button>}
+              {(selected.state === "active" || selected.branch) &&
+                <button type="button" role="menuitem" disabled={working || ending} onClick={() => setConfirming(previous => ({ ...previous, [id]: "discard" }))}>Discard</button>}
+              <button type="button" role="menuitem" onClick={openDiff} disabled={!selected.branch}>Session diff</button>
+              <button type="button" role="menuitem" onClick={() => startReview("")} disabled={!selected.branch || selected.state !== "ended" || (selected.outcome !== "proposed" && selected.outcome !== "blocked")}>Review branch</button>
+              <Usage label="Session usage" telemetry={selected.telemetry} always />
+              {turns.filter(turn => turn.number !== undefined).map(turn => <Usage key={turn.key} label={"Turn " + turn.number + " usage"} telemetry={selected.turn_telemetry[turn.key]} />)}
+              <button type="button" role="menuitem" onClick={() => void navigator.clipboard?.writeText(id)?.catch(() => {})}>Copy session id</button>
+            </ActionsMenu>
           </div>
+          {selected.outcome === "keep_failed" && ending && <p role="status">Checking the branch…</p>}
+          {selected.outcome === "keep_failed" && !ending && <p role="alert">The branch could not be checked ({selected.error?.replace("keep_failed: ", "").replace(/_/g, " ").trim() || "reason not recorded"}). Your work is kept on {selected.branch}; discard it when you are done.</p>}
           {confirming[id] && <div className="wb-actions" role="group" aria-label="Confirm end session">
             <p>{confirming[id] === "keep"
               ? "End this session and keep its branch for review? Empty branches are discarded."
@@ -507,9 +562,6 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
             <button disabled={working || ending} onClick={() => end(confirming[id]!)}>Confirm</button>
             <button onClick={() => setConfirming(previous => ({ ...previous, [id]: undefined }))}>Cancel</button>
           </div>}
-          <button onClick={openDiff} disabled={!selected.branch}>Session diff</button>
-          <button onClick={() => startReview("")} disabled={!selected.branch || selected.state !== "ended" || (selected.outcome !== "proposed" && selected.outcome !== "blocked")}>Review branch</button>
-          <Usage label="Session usage" telemetry={selected.telemetry} />
         </header>
         <div className={embedded && (panel[id] === "diff" || panel[id] === "review") ? "wb-overlay" : "wb-panel-host"}>
         {embedded && (panel[id] === "diff" || panel[id] === "review") && <header>
@@ -523,19 +575,27 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
           </section>}
           {panel[id] === "review" && reviews[id] && <ReviewPanel key={url} url={url} request={reviews[id]} openApproval={openDiff} />}
           {panel[id] === "cost" && <section className="wb-card">
-            CLI cost (USD) {selected.telemetry.cli_cost_usd ?? "Unavailable"}
+            CLI cost (USD) {typeof selected.telemetry.cli_cost_usd === "number" ? formatMoney(selected.telemetry.cli_cost_usd) : "Unavailable"}
           </section>}
           {panel[id] === "help" && <p>/help · /diff · /review [claude|codex] · /cost · /clear. Enter sends, Shift+Enter adds a new line, Esc interrupts, A or D acts on a focused approval.</p>}
         </div>
         </div>
+        <div className="wb-log-wrap">
         <div className="wb-log" aria-label="Session timeline" aria-live="polite"
-          onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
-          <Transcript turns={turns} attachments={url + "/attachments"} usage={selected.turn_telemetry}
+          onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; setAtBottom(follow.current); }}>
+          <Transcript turns={turns} attachments={url + "/attachments"} running={!!working}
             canApprove={selected.state === "active"} approve={approve} busy={approval => pending.has("approval:" + approval)}
+            dismissed={dismissed} dismiss={key => setDismissedWarnings(previous => ({ ...previous, [id]: [...(previous[id] ?? []), key] }))}
             rewind={{ canRewind: selected.state === "active" && !working && !ending, open: rewinding[id], busy: pending.has("rewind:" + id),
               ask: checkpoint => setRewinding(previous => ({ ...previous, [id]: checkpoint })), confirm: rewind }} />
           <div ref={bottom} />
         </div>
+        {!atBottom && <button type="button" className="wb-jump" onClick={() => { follow.current = true; setAtBottom(true); bottom.current?.scrollIntoView?.({ block: "end" }); }}>Jump to latest</button>}
+        </div>
+        {noteView}
+        {pendingApprovals.length > 0 && <div className="wb-pinned">
+          {pendingApprovals.map(item => <ApprovalCard key={item.key} item={item} approve={approve} busy={approval => pending.has("approval:" + approval)} />)}
+        </div>}
         <form className="wb-composer" onSubmit={send}
           onPaste={e => { const files = imageFiles(e.clipboardData?.files); if (files.length) { e.preventDefault(); addImages(files); } }}
           onDragOver={e => {
@@ -546,13 +606,6 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
             const card = Array.from(e.dataTransfer?.types ?? []).includes(ITEM_DRAG_TYPE) ? e.dataTransfer.getData(ITEM_DRAG_TYPE) : "";
             if (card) { e.preventDefault(); void deliver(bridge, bridge?.resolve?.(card) ?? null); return; }
             const files = imageFiles(e.dataTransfer?.files); if (files.length) { e.preventDefault(); addImages(files); } }}>
-          <label>Message<textarea ref={composer} disabled={!active || working || ending} rows={3} maxLength={90_000}
-            value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                e.preventDefault();
-                e.currentTarget.form?.requestSubmit();
-              }
-            }} /></label>
           {query !== undefined && suggestions.length > 0 && <ul aria-label="Workspace suggestions">
             {suggestions.map(item => <li key={item.path}><button type="button" onClick={() => {
               const path = item.path + (item.folder ? "/" : "");
@@ -562,8 +615,15 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
           {active && selected.images !== false && <AttachmentTray url={url} items={attachments} uploading={uploading} disabled={!canAttach}
             provider={directory?.providers.find(p => p.id === selected.provider)?.name ?? selected.provider} onPick={addImages}
             onRemove={removed => setAttached(previous => ({ ...previous, [id]: (previous[id] ?? []).filter(item => item.id !== removed) }))} />}
-          {!active && <p className="ss-composer-note">This session has {selected.outcome ? "ended (" + selected.outcome.replaceAll("_", " ") + ")" : "ended"}, so the transcript is read-only.</p>}
+          <textarea ref={composer} aria-label="Message" placeholder={active ? "Message the agent" : ""} disabled={!active || working || ending} rows={2} maxLength={90_000}
+            value={message} onChange={e => setMessage(e.target.value)} onKeyDown={e => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                e.currentTarget.form?.requestSubmit();
+              }
+            }} />
           <button className="primary" disabled={!active || working || ending || uploading > 0 || !message.trim()}>{working ? "Running…" : "Send"}</button>
+          {!active && <p className="ss-composer-note">This session has {selected.outcome ? "ended (" + selected.outcome.replaceAll("_", " ") + ")" : "ended"}, so the transcript is read-only.</p>}
         </form>
       </>}
     </section>

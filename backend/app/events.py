@@ -29,6 +29,8 @@ Kind = Literal[
     "session.warning", "session.cli",
     # T-DIR-5: a completed show_on_board or show_comparison call (validated fields only).
     "board.posted",
+    # The operator changed model, effort or mode between turns (applies from the next turn).
+    "settings.changed",
 ]
 ToolKind = Literal["shell", "read", "search", "edit", "write", "web", "mcp", "todo", "subagent", "other"]
 ApprovalKind = Literal["command", "file_change", "network", "mode_change", "mcp", "other"]

@@ -10,6 +10,7 @@ import textwrap
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1351,3 +1352,119 @@ def test_a_checkpoint_does_not_hold_the_lock_other_sessions_need_but_one_session
     assert not first.is_alive() and not second.is_alive() and not overlap
     lo.local.discard(ref_b)
     lo.local.discard(ref_a)
+
+# ---------------------------------------------------------------- T-READY-GIT: checkpoint review follow-up
+
+def test_rewind_refuses_a_checkpoint_link_when_the_live_leaf_is_absent(lo):
+    """A synthetic Git tree carries a link without requiring Windows to create one."""
+    ref, wt = worktree(lo)
+    before, state = files_of(wt), wt_state(wt)
+    oid = git(["hash-object", "-w", "--stdin"], cwd=wt, input=b"other.txt").strip()
+    listing = git(["ls-tree", "HEAD"], cwd=wt)
+    tree = git(["mktree"], cwd=wt, input=(listing + f"120000 blob {oid}\tlink.txt\n").encode()).strip()
+    assert not (wt / "link.txt").exists()
+    with pytest.raises(lm.RestoreRefused):
+        lo.local.restore(ref, tree)
+    assert files_of(wt) == before and wt_state(wt) == state
+
+
+def test_dropping_checkpoint_refs_preserves_a_symbolic_refs_target(lo):
+    ref, _ = worktree(lo)
+    main = head(lo.repo)
+    name = f"refs/vf/checkpoints/{ref.session_id}/1"
+    git(["symbolic-ref", name, "refs/heads/main"], cwd=lo.repo)
+    lo.local.checkpoint(ref, 2)
+    other = f"refs/vf/checkpoints/{uuid.uuid4()}/1"
+    git(["update-ref", other, main], cwd=lo.repo)
+    lo.local.drop_checkpoints(ref)
+    assert git(["for-each-ref", "--format=%(refname)", lm.CHECKPOINTS], cwd=lo.repo).split() == [other]
+    assert head(lo.repo) == main
+
+
+def test_discard_cleans_refs_after_an_in_progress_checkpoint(lo, monkeypatch):
+    """Hold a real checkpoint at its ref write until the discard tries to take the session lock."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ref, wt = worktree(lo)
+    publishing, discarding, release = threading.Event(), threading.Event(), threading.Event()
+    order: list[str] = []
+    real_git, real_lock = lm.git, lo.local.session_lock
+    real_cleanup = lm.drop_checkpoints
+
+    def block_publication(args, **kwargs):
+        if args[0] == "update-ref" and "--stdin" not in args and args[2].startswith(lm.CHECKPOINTS):
+            publishing.set()
+            assert release.wait(30)
+            order.append("publish")
+        return real_git(args, **kwargs)
+
+    def announce_lock(session_id):
+        if publishing.is_set():
+            discarding.set()
+        return real_lock(session_id)
+
+    def log_cleanup(root, session_id):
+        order.append("cleanup")
+        return real_cleanup(root, session_id)
+
+    monkeypatch.setattr(lm, "git", block_publication)
+    monkeypatch.setattr(lo.local, "session_lock", announce_lock)
+    monkeypatch.setattr(lm, "drop_checkpoints", log_cleanup)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        checkpoint = pool.submit(lo.local.checkpoint, ref, 1)
+        try:
+            assert publishing.wait(30)
+            discard = pool.submit(lo.local.discard, ref)
+            assert discarding.wait(30)
+        finally:
+            release.set()
+        assert checkpoint.result(timeout=30)
+        discard.result(timeout=30)
+    assert order == ["publish", "cleanup"]
+    assert not wt.exists()
+    assert not git(["for-each-ref", lm.CHECKPOINTS], cwd=lo.repo).strip()
+
+
+@pytest.mark.parametrize("failed_command", ["diff-tree", "cat-file"])
+def test_rewind_git_validation_failure_is_refused(tmp_path, monkeypatch, failed_command):
+    oid = "a" * 40
+    monkeypatch.setattr(lm, "verify_worktree", lambda *args: None)
+    monkeypatch.setattr(lm, "snapshot_tree", lambda path: "b" * 40)
+    monkeypatch.setattr(lm, "_apply", lambda *args: pytest.fail("rewind started applying files"))
+
+    def fail_validation(args, **kwargs):
+        if args[1] == failed_command:
+            raise GitError("validation failed")
+        assert args[1] == "diff-tree"
+        return f":000000 100644 {'0' * 40} {oid} A\0added.txt\0".encode("ascii")
+
+    monkeypatch.setattr(lm, "git_bytes", fail_validation)
+    with pytest.raises(lm.RestoreRefused):
+        lm.restore_tree(tmp_path, "c" * 40, project_id="project", session_id="session")
+
+
+def test_failed_rewind_recreates_preexisting_empty_directories(lo, monkeypatch):
+    """A file has vanished after the current snapshot. Undo still restores its empty parents."""
+    ref, wt = worktree(lo)
+    target = wt / "only/empty/leaf.txt"
+    put(wt / "src/edit.py", "checkpoint\n")
+    selected = lo.local.checkpoint(ref, 1)
+    put(wt / "src/edit.py", "live\n")
+    put(target, "removed by another process\n")
+    current = lm.snapshot_tree(wt)
+    target.unlink()
+    before, state = files_of(wt), wt_state(wt)
+    real = lm._index_git
+
+    def fail_after_prune(args, **kwargs):
+        if args[0] == "checkout-index":
+            assert not (wt / "only").exists()
+            raise GitError("checkout failed")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(lm, "snapshot_tree", lambda path: current)
+    monkeypatch.setattr(lm, "_index_git", fail_after_prune)
+    with pytest.raises(lm.RestoreUndone):
+        lo.local.restore(ref, selected)
+    assert target.parent.is_dir() and not target.exists()
+    assert files_of(wt) == before and wt_state(wt) == state

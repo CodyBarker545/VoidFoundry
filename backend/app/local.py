@@ -339,7 +339,8 @@ class LocalWorker:
                                 branch=ref.branch, project_root=self.roots.get(ref.project_id), deny=tuple(deny))
 
     def drop_checkpoints(self, ref) -> None:
-        drop_checkpoints(self._root(ref), ref.session_id)
+        with self.session_lock(ref.session_id):
+            drop_checkpoints(self._root(ref), ref.session_id)
 
     def agent_write(self, ref, rel, text):
         """Mock adapter only: the equivalent of an agent's own edit tool."""
@@ -398,11 +399,11 @@ class LocalWorker:
         root, path = self._root(ref), Path(ref.path)
         if not _contained(path.resolve(), WORKTREES.resolve()):
             raise PermissionError("not a session worktree")
-        try:
-            drop_checkpoints(root, ref.session_id)
-        except (OSError, GitError, subprocess.SubprocessError):
-            pass  # a leftover ref only pins objects; the worktree and branch are still removed
         with self.session_lock(ref.session_id), self.lock:
+            try:
+                drop_checkpoints(root, ref.session_id)
+            except (OSError, GitError, subprocess.SubprocessError):
+                pass  # a leftover ref only pins objects; the worktree and branch are still removed
             # Junctions (asset links, or any an agent made) are unlinked first, so nothing below
             # can follow them into live folders.
             if path.is_dir():
@@ -691,17 +692,24 @@ def restore_tree(path: Path, tree: str, *, project_id: str, session_id: str, bra
     the tree may then be partly restored and the caller says so)."""
     if not REV.fullmatch(tree):
         raise ValueError("invalid tree")
-    verify_worktree(path, project_id, session_id, branch, project_root)
     try:
+        verify_worktree(path, project_id, session_id, branch, project_root)
         root = path.resolve()
         current = snapshot_tree(path)
-        raw = git_bytes(["--no-replace-objects", "diff-tree", "-r", "--name-status", "--no-renames", "-z", current, tree],
-                        cwd=path)
+        raw = git_bytes(["--no-replace-objects", "diff-tree", "-r", "--raw", "--no-abbrev",
+                         "--no-renames", "-z", current, tree], cwd=path)
         fields = raw.decode("utf-8", errors="surrogateescape").split("\0")
-        pairs = [(fields[i][:1], fields[i + 1]) for i in range(0, len(fields) - 1, 2)]
-        removed = [rel for status, rel in pairs if status == "D"]
-        written = [rel for status, rel in pairs if status != "D"]
-        added = [rel for status, rel in pairs if status == "A"]
+        removed, written, added = [], [], []
+        destinations: list[tuple[str, str]] = []
+        for meta, rel in zip(fields[0:-1:2], fields[1::2], strict=True):
+            _, mode, _, oid, status = meta.split()
+            if status == "D":
+                removed.append(rel)
+            else:
+                written.append(rel)
+                destinations.append((mode, oid))
+                if status == "A":
+                    added.append(rel)
         for rel in (*removed, *written):
             if not _safe_relative(rel):
                 raise RestoreRefused("unsafe path in checkpoint")
@@ -725,6 +733,23 @@ def restore_tree(path: Path, tree: str, *, project_id: str, session_id: str, bra
         for rel in added:
             if _info(path / rel) is not None:
                 raise RestoreRefused("a file that Git ignores is in the way: " + PurePosixPath(rel).name)
+        # The selected tree can contain a special entry even if the live path is absent.
+        oids = set()
+        for mode, oid in destinations:
+            if mode not in ("100644", "100755") or not REV.fullmatch(oid):
+                raise RestoreRefused("checkpoint entry is not a regular file")
+            oids.add(oid)
+        if oids:
+            kinds = git_bytes(["--no-replace-objects", "cat-file", "--batch-check=%(objecttype)"], cwd=path,
+                              input="".join(f"{oid}\n" for oid in oids).encode("ascii"))
+            if kinds.splitlines() != [b"blob"] * len(oids):
+                raise RestoreRefused("checkpoint entry is not a regular file")
+    except RestoreRefused:
+        raise
+    except (OSError, GitError, ValueError, subprocess.SubprocessError):
+        raise RestoreRefused("checkpoint validation failed") from None
+
+    try:
         return _apply(path, tree, removed, written, added)
     except RestoreFailed:
         raise
@@ -738,10 +763,11 @@ def _writable(target: Path) -> None:
 
 def _apply(path: Path, tree: str, removed: list[str], written: list[str], added: list[str]) -> tuple[int, int]:
     """Do the restore with an undo: files that will be removed or overwritten are saved first."""
-    new_dirs = []
+    new_dirs: list[Path] = []
+    pruned_dirs: list[Path] = []
     for rel in added:
         for parent in reversed((path / rel).parents):
-            if parent != path and path in parent.parents and not parent.exists() and parent not in new_dirs:
+            if parent != path and path in parent.parents and not parent.is_dir() and parent not in new_dirs:
                 new_dirs.append(parent)
     with tempfile.TemporaryDirectory(prefix="vf-undo-") as keep:
         saved = []
@@ -762,6 +788,7 @@ def _apply(path: Path, tree: str, removed: list[str], written: list[str], added:
                         break
                     try:
                         parent.rmdir()  # only empty folders
+                        pruned_dirs.append(parent)
                     except OSError:
                         break
             if written:
@@ -778,10 +805,10 @@ def _apply(path: Path, tree: str, removed: list[str], written: list[str], added:
                         _writable(target)
                         target.unlink()
                 for folder in reversed(new_dirs):
-                    try:
+                    if folder.is_dir():
                         folder.rmdir()
-                    except OSError:
-                        pass
+                for folder in reversed(pruned_dirs):
+                    folder.mkdir(exist_ok=True)
                 for target, copy in saved:  # files it removed or overwrote
                     target.parent.mkdir(parents=True, exist_ok=True)
                     if _info(target) is not None:
@@ -801,7 +828,8 @@ def drop_checkpoints(root: Path, session_id: str) -> None:
         raise ValueError("invalid session id")
     names = git(["for-each-ref", "--format=%(refname)", f"{CHECKPOINTS}{session_id}/"], cwd=root).split()
     if names:
-        git(["update-ref", "--stdin"], cwd=root, input="".join(f"delete {n}\n" for n in names).encode())
+        git(["update-ref", "--no-deref", "--stdin"], cwd=root,
+            input="".join(f"delete {n}\n" for n in names).encode())
 
 
 class AssetError(Exception):

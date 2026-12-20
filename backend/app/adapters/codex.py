@@ -1,14 +1,23 @@
 """Codex app-server v2. IDs are correlated per process, thread, turn and item."""
+import json
 import os
+import subprocess
+import tempfile
+import threading
+import tomllib
+from contextlib import ExitStack
 from itertools import chain
 from pathlib import Path
+from time import monotonic
 
+from .. import policy
 from ..events import event
-from ..local import is_push, same_path
+from ..local import is_push, local_env, resolve_cli, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
-from .base import EFFORTS
-from .wire import Wire, counts, identifier, model_name, relative, require, string
+from ..worker import MAX_LINE
+from .base import EFFORTS, SessionContext
+from .wire import ProtocolError, Wire, counts, frame, identifier, model_name, relative, require, string
 
 
 def failure(error):
@@ -66,18 +75,126 @@ def changes(ctx, data):
     return result
 
 
+_models: tuple[tuple[str, str], ...] | None = None
+_model_fallback: tuple[tuple[str, str], ...] = ()
+_model_lock = threading.Lock()
+_model_refresh: threading.Thread | None = None
+_model_retry_at = 0.0
+MODEL_RETRY_SECONDS = 5.0
+
+
+def _ask_models(timeout=5.0) -> list[tuple[str, str]]:
+    """Ask app-server for its catalog in a neutral directory."""
+    argv = [*resolve_cli("codex"), "app-server", "--listen", "stdio://"]
+    with tempfile.TemporaryDirectory(dir=policy.WORKSPACES, prefix="codex-models-") as cwd, ExitStack() as pipes:
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   cwd=cwd, env=local_env(), text=True, encoding="utf8",
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        pipes.callback(process.stdin.close)
+        pipes.callback(process.stdout.close)
+        expired = threading.Event()
+
+        def expire():
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(timeout, expire)
+        try:
+            timer.start()
+            for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"}}),
+                            dict(method="initialized"), dict(id=2, method="model/list", params={})):
+                process.stdin.write(json.dumps(message) + "\n")
+                process.stdin.flush()
+            while not expired.is_set():
+                line = process.stdout.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                reply = frame(line)
+                if type(reply.get("id")) is int and reply["id"] == 2 and not expired.is_set():
+                    return [(model_name(item["model"]), str(item.get("displayName") or item["model"])[:60])
+                            for item in reply["result"]["data"] if not item.get("hidden")]
+            if expired.is_set():
+                raise TimeoutError("model catalog")
+            raise ProtocolError("exit")
+        finally:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join()
+            try:
+                if process.poll() is None:
+                    process.kill()
+            finally:
+                process.wait(timeout=timeout)
+
+
+def _configured_model() -> list[tuple[str, str]]:
+    """The `model = "..."` line of the user's own Codex config: the fallback when the CLI cannot be asked."""
+    try:
+        value = tomllib.loads((codex_home() / "config.toml").read_text(encoding="utf8")).get("model")
+        return [(model_name(value), value)] if isinstance(value, str) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _refresh_models():
+    global _models, _model_fallback, _model_refresh, _model_retry_at
+    try:
+        models = tuple(_ask_models())
+    except Exception:  # Any probe failure leaves the provider default usable.
+        models = ()
+    fallback = ()
+    if not models:
+        try:
+            fallback = tuple(_configured_model())
+        except Exception:
+            pass  # Even an unexpected fallback error must allow the next probe.
+    with _model_lock:
+        if models:
+            ids = {model for model, _ in models}
+            # Keep an already advertised fallback selectable across the refresh.
+            _models = models + tuple(pair for pair in _model_fallback if pair[0] not in ids)
+        else:
+            _model_fallback = fallback or _model_fallback
+            _model_retry_at = monotonic() + MODEL_RETRY_SECONDS
+        _model_refresh = None
+
+
 class CodexAdapter(Wire):
     name = "codex"
     efforts = EFFORTS
     version = "0.130.0"
 
+    @classmethod
+    def model_catalog_pending(cls) -> bool:
+        with _model_lock:
+            return _models is None
+
+    @classmethod
+    def list_models(cls) -> tuple[tuple[str, str], ...]:
+        """Return cached options while one background probe fills the catalog."""
+        global _model_refresh, _model_retry_at
+        with _model_lock:
+            if _models is not None:
+                return _models
+            if _model_refresh is None and monotonic() >= _model_retry_at:
+                thread = threading.Thread(target=_refresh_models, name="codex-model-catalog", daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError:
+                    _model_retry_at = monotonic() + MODEL_RETRY_SECONDS
+                else:
+                    _model_refresh = thread
+            return _model_fallback
+
     def __init__(self, *, resume=None, fork=False):
         self.resume = identifier(resume) if resume else None
         require(not fork or self.resume)
         self.fork = fork
+        self.awaiting_resumed_turn = False
         self.sequence = 0
         self.seen = set()
         self.turn_ids = set()
+        self.used = False  # True once turn/start was sent: only then can the thread be resumed
         self.totals = {}  # cumulative thread usage at the end of the previous turn
 
     def request(self, method, params):
@@ -136,7 +253,8 @@ class CodexAdapter(Wire):
             self.thread = identifier(reply["thread"]["id"])
             if self.resume:
                 require((self.thread != self.resume) == self.fork)
-            yield event("session.resumed" if method == "thread/resume" else "session.started",
+            self.awaiting_resumed_turn = method == "thread/resume"
+            yield event("session.resumed" if self.awaiting_resumed_turn else "session.started",
                         provider=self.name, provider_session=self.thread, model=string(reply["model"]), mode=ctx.mode)
             if ctx.local:
                 yield event("session.cli", provider=self.name, version=version,
@@ -144,6 +262,25 @@ class CodexAdapter(Wire):
         except Exception:
             self.abort()
             raise
+
+    @staticmethod
+    def settings_preflight(ctx: SessionContext, *, model: str | None, effort: str | None) -> str | None:
+        # TurnStartParams documents persistent overrides and provides no reset operation.
+        if (ctx.model is not None and model is None) or (ctx.effort is not None and effort is None):
+            return "Start a new session to use the provider default for Codex model or effort."
+        return None
+
+    def apply_settings(self, ctx, changed):
+        """Model and effort ride on every turn/start. A mode change needs new sandbox and approval
+        settings, which Codex only takes when a thread starts: the idle process is replaced by one
+        that resumes the same thread (or starts one when no turn was sent yet). Not a model call."""
+        if "mode" not in changed:
+            return
+        self.close(ctx)
+        self.failed, self.process = False, None
+        if self.used:  # otherwise keep a constructor-given resume/fork id: nothing new exists to resume
+            self.resume, self.fork = self.thread, False
+        yield from self.start(ctx)
 
     def approval(self, ctx, request, method, params):
         require(type(request) in (str, int) and request not in self.seen)
@@ -209,7 +346,11 @@ class CodexAdapter(Wire):
 
     def exchange(self, ctx, text):
         pending = []
+        awaiting_resumed_turn = self.awaiting_resumed_turn
+        self.awaiting_resumed_turn = False
         params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}
+        if ctx.model:
+            params["model"] = model_name(ctx.model)
         if ctx.effort:
             require(ctx.effort in EFFORTS)
             params["effort"] = ctx.effort
@@ -217,6 +358,7 @@ class CodexAdapter(Wire):
         turn = identifier(result["turn"]["id"])
         require(turn not in self.turn_ids and result["turn"]["status"] == "inProgress")
         self.turn_ids.add(turn)
+        self.used = True
         self.files = {}
         usage, interrupt_id, updates = None, None, 0
 
@@ -225,7 +367,7 @@ class CodexAdapter(Wire):
             interrupt_id = self.request("turn/interrupt", dict(threadId=self.thread, turnId=turn))
 
         yield event("turn.started", turn_id=turn)
-        for msg in chain(pending, self.receive(ctx, interrupt=interrupt)):
+        for index, msg in enumerate(chain(pending, self.receive(ctx, interrupt=interrupt))):
             if "method" not in msg:
                 require(interrupt_id is not None and msg.get("id") == interrupt_id
                         and "result" in msg and "error" not in msg)
@@ -235,8 +377,12 @@ class CodexAdapter(Wire):
             require(isinstance(p, dict) and "result" not in msg and "error" not in msg)
             if method in SCOPED or method in ("turn/started", "turn/completed"):
                 require(p.get("threadId") == self.thread)
-                if method not in ("turn/started", "turn/completed"):
-                    require(p.get("turnId") == turn)
+                if method not in ("turn/started", "turn/completed") and p.get("turnId") != turn:
+                    # Resume can replay previous-turn usage before the first turn/start reply.
+                    require(awaiting_resumed_turn and index < len(pending)
+                            and method == "thread/tokenUsage/updated")
+                    identifier(p.get("turnId"))
+                    continue
             if "id" in msg:
                 other = self.approval(ctx, msg["id"], method, p)
                 if other:
