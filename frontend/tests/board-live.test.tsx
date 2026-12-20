@@ -61,7 +61,7 @@ const auto = (id: string, kind: string, path: string, turn: number, extra: Recor
 });
 
 let board: { scene: any[]; viewport: any; revision: number; items: any[] };
-const files: Record<string, { status: number; body?: string }> = {}; // keyed by the full request url
+const files: Record<string, { status: number; body?: string | Uint8Array<ArrayBuffer> }> = {}; // keyed by the full request url
 const calls: { url: string; headers: any; method: string }[] = [];
 const boardGets = () => calls.filter((c) => c.url.endsWith("/board")).length;
 const created: string[] = [];
@@ -72,7 +72,9 @@ beforeAll(() => {
     if (url.endsWith("/board")) return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(board)) };
     if (url.startsWith(FILES)) {
       const f = files[url] ?? { status: 404 };
-      return { ok: f.status < 300, status: f.status, text: async () => f.body ?? "", blob: async () => new Blob([f.body ?? ""]) };
+      return { ok: f.status < 300, status: f.status, text: async () => typeof f.body === "string" ? f.body : "",
+        blob: async () => new Blob([f.body ?? ""]),
+        arrayBuffer: async () => typeof f.body === "string" ? new TextEncoder().encode(f.body).buffer : f.body?.buffer };
     }
     throw new Error("Unexpected request " + url);
   });
@@ -182,11 +184,21 @@ test("a hidden page does not poll", async () => {
   spy.mockRestore();
 });
 
+function glb(document: object) {
+  const json = JSON.stringify(document);
+  const chunk = new TextEncoder().encode(json.padEnd(Math.ceil(json.length / 4) * 4));
+  const data = new Uint8Array(20 + chunk.length);
+  const header = new DataView(data.buffer);
+  [0x46546c67, 2, data.length, chunk.length, 0x4e4f534a].forEach((word, i) => header.setUint32(i * 4, word, true));
+  data.set(chunk, 20);
+  return data;
+}
+
 test("images and models load from the files route with the guard header", async () => {
   board = { scene: [], viewport: null, revision: 1, items: [
     auto("img", "image", "art/pic.png", 1), auto("mod", "model", "art/ship.glb", 1, { x: 400 })] };
   files[`${FILES}?path=art%2Fpic.png&revision=t1`] = { status: 200, body: "png" };
-  files[`${FILES}?path=art%2Fship.glb&revision=t1`] = { status: 200, body: "glb" };
+  files[`${FILES}?path=art%2Fship.glb&revision=t1`] = { status: 200, body: glb({ asset: { version: "2.0" } }) };
   await mount();
   const img = (await screen.findByRole("img", { name: "pic.png" })) as HTMLImageElement;
   expect(img.src).toMatch(/^blob:fake\//);
@@ -197,11 +209,20 @@ test("images and models load from the files route with the guard header", async 
   }
 });
 
+test("glTF and GLB dependencies are rejected before mounting the 3D viewer", async () => {
+  board = { scene: [], viewport: null, revision: 1, items: [auto("g", "model", "m/scene.gltf", 1), auto("b", "model", "m/scene.glb", 1)] };
+  files[`${FILES}?path=m%2Fscene.gltf&revision=t1`] = { status: 200, body: JSON.stringify({ asset: { version: "2.0" }, buffers: [{ uri: "mesh.bin" }] }) };
+  files[`${FILES}?path=m%2Fscene.glb&revision=t1`] = { status: 200, body: glb({ asset: { version: "2.0" }, images: [{ uri: "https://example.invalid/dummy.png" }] }) };
+  await mount();
+  await waitFor(() => expect(screen.getAllByText("This model references other files")).toHaveLength(2));
+  expect(document.querySelector("model-viewer")).toBeNull();
+  expect(created).toHaveLength(0);
+});
+
 test("a model that fails to load says a glTF references other files", async () => {
   board = { scene: [], viewport: null, revision: 1, items: [auto("g", "model", "m/scene.gltf", 1)] };
-  files[`${FILES}?path=m%2Fscene.gltf&revision=t1`] = { status: 200, body: "{}" };
+  files[`${FILES}?path=m%2Fscene.gltf&revision=t1`] = { status: 200, body: '{"asset":{"version":"2.0"}}' };
   await mount();
-  // The error listener is attached in an effect that can run a moment after the element appears: fire until it is heard.
   await waitFor(() => {
     act(() => { document.querySelector("model-viewer")?.dispatchEvent(new Event("error")); });
     expect(screen.getByText("This glTF references other files")).toBeTruthy();

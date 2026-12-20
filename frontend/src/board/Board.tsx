@@ -50,6 +50,24 @@ function cardElement(item: BoardItem): ExcalidrawElement {
 const byOrder = (a: BoardItem, b: BoardItem) => a.z - b.z || a.created_at.localeCompare(b.created_at);
 const viewportOf = (s: Pick<AppState, "scrollX" | "scrollY" | "zoom">): Viewport => ({ x: s.scrollX, y: s.scrollY, zoom: s.zoom.value });
 
+type Drawing = Pick<ExcalidrawElement, "id" | "version" | "versionNonce" | "index">;
+
+/** Apply this tab's changes since its last save to the server's latest scene. */
+function mergeDrawings<T extends Drawing>(base: readonly T[], local: readonly T[], remote: readonly T[]): readonly T[] {
+  if (base === remote) return local;
+  const previous = new Map(base.map((el) => [el.id, el]));
+  const current = new Map(remote.map((el) => [el.id, el]));
+  const localIds = new Set(local.map((el) => el.id));
+  const additions = remote.filter((el) => !previous.has(el.id) && !localIds.has(el.id));
+  const merged = local.flatMap((el) => {
+    const old = previous.get(el.id);
+    if (!old || old.version !== el.version || old.versionNonce !== el.versionNonce || old.index !== el.index) return [el];
+    const updated = current.get(el.id);
+    return updated ? [updated] : [];
+  });
+  return [...additions, ...merged];
+}
+
 function Scene({ projectId, sessionId, data, reload, live }: {
   projectId: string; sessionId: string; data: BoardData; reload: () => Promise<BoardData>; live: boolean;
 }) {
@@ -59,7 +77,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const localAdded = useRef(new Map<string, number>()); // protect cards created while a refresh was in flight
   const mutations = useRef({ active: 0, generation: 0 });
   const reopening = useRef(new Set<string>());
-  const boardReads = useRef({ next: 0, applied: 0, revision: data.revision });
+  const boardReads = useRef({ next: 0, applied: 0, scene: { revision: data.revision, elements: data.scene as ExcalidrawElement[] } });
   const [{ count: closedCount, open: closedOpen }, setClosedView] = useState({ count: data.closed_count ?? 0, open: false });
   const closedRequest = useRef(0);
   const [closedRefresh, refreshClosed] = useReducer((n: number) => n + 1, 0);
@@ -99,8 +117,9 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const patches = useRef(new Map<string, { patch: ItemPatch; timer: ReturnType<typeof setTimeout> }>());
   const itemWrites = useRef(new Map<string, Promise<BoardItem>>());
   const sceneTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latest = useRef<{ scene: unknown[]; viewport: Viewport } | null>(null);
-  const revision = useRef(data.revision);
+  const latest = useRef<{ scene: readonly ExcalidrawElement[]; viewport: Viewport } | null>(null);
+  const saved = useRef({ revision: data.revision, scene: structuredClone(data.scene) as readonly ExcalidrawElement[] });
+  const localBase = useRef(saved.current.scene);
   const signature = useRef<string | null>(null);
   const chain = useRef<Promise<void>>(Promise.resolve());
   const leaving = useRef(false); // set by flush: the scene save may outlive the page (keepalive)
@@ -132,24 +151,31 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     patches.current.set(id, { patch: { ...pending?.patch, ...patch }, timer });
   }, [sendPatch]);
 
-  /** Put the human's latest scene on the server; on a stale revision reload once, keep our change, save again. */
+  /** Save local edits and rebase once if another tab saved first. */
   const writeScene = useCallback(async () => {
-    const mine = latest.current;
-    if (!mine) return;
+    if (!latest.current) return;
+    // Excalidraw may update its element objects in place while a request is in flight.
+    const mine = structuredClone(latest.current);
     latest.current = null;
     const keepalive = leaving.current;
     leaving.current = false;
+    const put = async (edit: typeof mine, remote: typeof saved.current, keep = false) => {
+      const scene = mergeDrawings(localBase.current, edit.scene, remote.scene);
+      const revision = await saveScene(projectId, sessionId, { scene: [...scene], viewport: edit.viewport, revision: remote.revision }, keep);
+      saved.current = { revision, scene };
+      localBase.current = edit.scene;
+    };
     try {
-      revision.current = await saveScene(projectId, sessionId, { ...mine, revision: revision.current }, keepalive);
+      await put(mine, saved.current, keepalive);
     } catch (error) {
       if (error instanceof TooLarge) return setProblem("Board too large to save; remove some drawings.");
       if (!(error instanceof StaleBoard)) return fail("The drawing");
       try {
-        revision.current = await readBoard();
+        const { revision, elements } = await readBoard();
         // Take what we send out of the queue before waiting, so a change made during the save is not discarded.
-        const again = latest.current ?? mine;
+        const again = latest.current ? structuredClone(latest.current) : mine;
         latest.current = null;
-        revision.current = await saveScene(projectId, sessionId, { ...again, revision: revision.current });
+        await put(again, { revision, scene: elements });
       } catch (again) {
         if (again instanceof TooLarge) setProblem("Board too large to save; remove some drawings.");
         else fail("The drawing");
@@ -222,10 +248,10 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     const request = ++reads.next;
     const { active, generation } = mutations.current;
     const snapshot = await reload();
-    const sceneRevision = Math.max(snapshot.revision, reads.revision);
-    if (!mounted.current || request < reads.applied || active || generation !== mutations.current.generation) return sceneRevision;
+    // Scene reads are monotonic by revision, independent of the card mutation guards.
+    if (snapshot.revision > reads.scene.revision) reads.scene = { revision: snapshot.revision, elements: snapshot.scene as ExcalidrawElement[] };
+    if (!mounted.current || request < reads.applied || active || generation !== mutations.current.generation) return reads.scene;
     reads.applied = request;
-    reads.revision = snapshot.revision;
 
     if (typeof snapshot.closed_count === "number") {
       const count = snapshot.closed_count;
@@ -249,7 +275,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         changed = true;
       }
     }
-    if (!changed) return sceneRevision;
+    if (!changed) return reads.scene;
     applyItems(false);
     bump();
     // The first cards of a board that started empty get the first fit; later ones are brought into view unless the user moved the view.
@@ -259,7 +285,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
       setFresh((s) => new Set([...s, ...added]));
       setTimeout(() => mounted.current && setFresh((s) => new Set([...s].filter((id) => !added.includes(id)))), FRESH_MS);
     }
-    return sceneRevision;
+    return reads.scene;
   }
 
   const pollOnce = useCallback(async () => {
@@ -403,10 +429,15 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     // Pasted images would carry base64 files past the size cap: images belong on the board as items, not in the scene.
     const scene = elements.filter((el) => !el.isDeleted && !isCard(el) && el.type !== "image");
     setHumanCount((n) => (n === scene.length ? n : scene.length));
-    if (signature.current === null) { signature.current = sig; if (viewMark.current === null) viewMark.current = [appState.scrollX, appState.scrollY, appState.zoom.value].join(","); return; } // the first call is the loaded state
+    if (signature.current === null) {
+      signature.current = sig;
+      localBase.current = structuredClone(scene);
+      if (viewMark.current === null) viewMark.current = [appState.scrollX, appState.scrollY, appState.zoom.value].join(",");
+      return;
+    }
     if (sig === signature.current) return;
     signature.current = sig;
-    latest.current = { scene: scene as unknown[], viewport };
+    latest.current = { scene, viewport };
     if (sceneTimer.current) clearTimeout(sceneTimer.current);
     sceneTimer.current = setTimeout(sendScene, SAVE_SCENE_MS);
   }, [queuePatch, sendScene]);
@@ -554,7 +585,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
   const renderEmbeddable = useCallback((element: NonDeleted<ExcalidrawEmbeddableElement>) => {
     const id = itemIdOf(element.link);
     const item = id ? items.current.get(id) : undefined;
-    if (!item) return null;
+    if (!item) return <div />;
     return <ItemCard item={item} fileUrl={fileUrl(item)} diffUrl={diffUrl(item)} compareUrls={compareUrls(item)} fresh={fresh.has(item.id)}
       onEnlarge={() => { setHistoryOpen(false); setEnlargedId(item.id); }} onHistory={() => { setHistoryOpen(true); setEnlargedId(item.id); }} onHide={() => setHidden(item.id, true)} onClose={() => closeItem(item.id)} onSend={() => void sendToChat(item)} />;
   }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -618,7 +649,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
         initialData={initialData}
         onChange={onChange as never}
         theme="dark"
-        validateEmbeddable={(link) => (link.startsWith(SCHEME) ? true : undefined)}
+        validateEmbeddable={(link) => link.startsWith(SCHEME)}
         renderEmbeddable={renderEmbeddable}
         onLinkOpen={(el, event) => { if (isCard(el)) event.preventDefault(); }}
         UIOptions={{
