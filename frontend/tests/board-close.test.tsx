@@ -167,6 +167,9 @@ test("Closed (N) counts closed cards from the board response and the list reopen
   const rows = await within(list).findAllByRole("listitem");
   expect(rows).toHaveLength(2);
   expect(rows[0].textContent).toContain("z title");
+  // Layout is CSS-only (jsdom has none); this checks the hooks it relies on: a full-title tooltip and a Reopen button inside the closed list.
+  expect(within(rows[0]).getByText("z title").getAttribute("title")).toBe("z title");
+  expect(within(rows[0]).getByRole("button", { name: "Reopen z title" }).closest(".bd-closed-list")).not.toBeNull();
   expect(rows[0].textContent).toContain("Turn 3");
   expect(rows[0].textContent).toContain("Posted by agent");
   expect(rows[1].textContent).toContain("You");

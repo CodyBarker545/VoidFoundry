@@ -606,7 +606,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
             : closedRows.length === 0 ? <p className="muted">Nothing closed.</p>
             : <ul>{closedRows.map((r) => <li key={r.id}>
               <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[r.kind]}</span>
-              <span className="bd-title">{r.title}</span>
+              <span className="bd-title" title={r.title}>{r.title}</span>
               {(r.origin === "auto" || r.origin === "agent") && r.source.turn != null && <span className="bd-turn">Turn {r.source.turn}</span>}
               <span className="bd-agent-by">{r.origin === "agent" ? "Posted by agent" : r.origin === "human" ? "You" : ""}</span>
               <button type="button" className="bd-control" aria-label={`Reopen ${r.title}`} onClick={() => void reopen(r)}>Reopen</button>
