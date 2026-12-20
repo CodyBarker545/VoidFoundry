@@ -42,23 +42,30 @@ MAX_CLAUDE_CONFIG = 20 * 1024 * 1024
 MAX_CONFIG_DEPTH = 64
 
 
+_NOT_BRACKET = bytes(set(range(256)) - set(b"[]{}"))
+_SAME_BRACKET = bytes.maketrans(b"{}", b"[]")
+
+
 def _too_deep(raw: bytes) -> bool:
-    """True when JSON bracket nesting in `raw` passes MAX_CONFIG_DEPTH (strings skipped)."""
+    """True when JSON bracket nesting in `raw` passes MAX_CONFIG_DEPTH (strings skipped).
+
+    Built from C-speed bytes operations only (no per-byte Python loop): escaped backslashes and quotes
+    are dropped, the text between quotes is cut out, only brackets are kept (both kinds as one), and
+    empty pairs are then removed one level per pass. The bracket kind never mattered to the limit."""
     if raw.count(b"[") + raw.count(b"{") <= MAX_CONFIG_DEPTH:
         return False
-    depth, quoted, escaped = 0, False, False
-    for byte in raw:
-        if quoted:
-            quoted, escaped = (byte != 0x22 or escaped) and True, (byte == 0x5C and not escaped)
-        elif byte == 0x22:
-            quoted = True
-        elif byte in (0x5B, 0x7B):
-            depth += 1
-            if depth > MAX_CONFIG_DEPTH:
-                return True
-        elif byte in (0x5D, 0x7D):
-            depth -= 1
-    return False
+    text = raw.replace(b"\\\\", b"").replace(b'\\"', b"")
+    text = b"".join(text.split(b'"')[::2])  # an unterminated string runs to the end of the file
+    text = text.translate(_SAME_BRACKET, _NOT_BRACKET)
+    height = 0
+    while height <= MAX_CONFIG_DEPTH:
+        peeled = text.replace(b"[]", b"")
+        if len(peeled) == len(text):
+            break
+        text, height = peeled, height + 1
+    # Valid JSON leaves nothing behind, so `height` is its depth. Brackets that never close can only
+    # add to the depth, so they count against the limit too (never fail open on odd input).
+    return height + text.count(b"[") > MAX_CONFIG_DEPTH
 
 
 def _board_scan(path: Path) -> dict | None:

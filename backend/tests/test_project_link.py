@@ -879,3 +879,71 @@ def test_an_index_failure_after_the_catalog_is_replaced_leaves_live_state_cohere
             c.post("/api/projects/register", json=link(folder, init_git=True))
         assert (dict(state.active), dict(state.indexes), list(state.projects)) == before
     assert catalog_entry(catalog, "Linked")["root"] == str(folder) and (folder / ".git").is_dir()
+
+
+# ---------------------------------------------------------------- T-FIX-3: review fixes (cand10)
+
+def foundry_with_history(base):
+    foundry = repo_at(base / "foundry")
+    (foundry / "second.txt").write_text("second\n")
+    run_git(["add", "-A"], foundry)
+    run_git(["commit", "-q", "-m", "second"], foundry)
+    return foundry
+
+
+def test_a_shallow_clone_of_foundry_is_refused(app, monkeypatch):
+    """T-FIX-3 S1: a --depth 1 clone reports its boundary commit as a root, so it shares no root
+    with Foundry; a shallow repository's identity cannot be established, so it is refused."""
+    base, _, build, _ = app
+    foundry = foundry_with_history(base)
+    monkeypatch.setattr(projects, "ROOT", foundry)
+    shallow = base / "shallow"
+    run_git(["clone", "-q", "--depth", "1", foundry.as_uri(), str(shallow)], base)
+    assert run_git(["rev-parse", "--is-shallow-repository"], shallow).strip() == "true"
+    unrelated = repo_at(base / "unrelated")
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(shallow))
+        assert (r.status_code, error(r)) == (409, "foundry_checkout")
+        assert "foundry_checkout" in c.post("/api/projects/register/preview", json=link(shallow)).json()["problems"]
+        ok(c, **link(unrelated))
+
+
+@pytest.mark.parametrize("blocked", ["rev-list", "--is-shallow-repository"])
+def test_a_probe_that_times_out_refuses_instead_of_allowing(app, monkeypatch, blocked):
+    """T-FIX-3 S1: a timed-out identity probe (readiness.run answers -1) fails closed."""
+    base, _, build, _ = app
+    foundry = foundry_with_history(base)
+    monkeypatch.setattr(projects, "ROOT", foundry)
+    clone = base / "clone"
+    run_git(["clone", "-q", str(foundry), str(clone)], base)
+    real = onboarding.readiness.run
+
+    def flaky(root, args, config=None):
+        if blocked in args and os.path.samefile(root, clone):
+            return -1, ""
+        return real(root, args, config)
+
+    monkeypatch.setattr(onboarding.readiness, "run", flaky)
+    with build() as c:
+        assert "foundry_checkout" in c.post("/api/projects/register/preview", json=link(clone)).json()["problems"]
+        r = c.post("/api/projects/register", json=link(clone))
+        assert (r.status_code, error(r)) == (409, "foundry_checkout")
+
+
+@pytest.mark.parametrize("limit", ["bytes", "seconds"])
+def test_the_hashing_pass_has_a_total_byte_cap_and_a_time_budget(app, monkeypatch, limit):
+    """T-FIX-3 S2: preview and register stop hashing a folder that is big in total or slow to read."""
+    base, _, build, _ = app
+    folder = plain(base / "plain", {f"f{i}.txt": "x" * 100 for i in range(10)})
+    before = tree(folder)
+    monkeypatch.setattr(onboarding, "HASH_TOTAL" if limit == "bytes" else "HASH_SECONDS", 350 if limit == "bytes" else -1)
+    with build() as c:
+        p = c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()
+        assert "too_large" in p["problems"]
+        r = c.post("/api/projects/register", json=link(folder, init_git=True, preview_token=p["token"]))
+        assert (r.status_code, error(r)) == (422, "too_large")
+        # the cap is a ceiling, not a rule against ordinary folders
+        monkeypatch.setattr(onboarding, "HASH_TOTAL", 4096)
+        monkeypatch.setattr(onboarding, "HASH_SECONDS", 60)
+        assert "too_large" not in c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()["problems"]
+    assert tree(folder) == before

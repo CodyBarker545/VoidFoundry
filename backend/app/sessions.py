@@ -607,6 +607,13 @@ class SessionManager:
             worker, ref = live.ctx.worker, live.ctx.ref
             tree = worker.checkpoint(ref, number)
             files = worker.changed_files(ref, live.last_tree or row.start_tree or tree, tree)
+        except localmode.RestoreRefused as exc:
+            # The folder failed its own-worktree checks: say which, not the generic failure.
+            reason = str(exc)
+            reason = "a guard refused it" if find_secret(reason) else reason
+            self._record(sid, event("session.warning", code="checkpoint_refused",
+                                    text=f"The files were not checkpointed after this turn: {reason}."))
+            return None
         except (OSError, GitError, ValueError, subprocess.SubprocessError):
             self._record(sid, event("session.warning", code="checkpoint_failed",
                                     text="The files could not be checkpointed after this turn."))
