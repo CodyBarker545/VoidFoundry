@@ -386,11 +386,9 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
   );
 }
 
-/** Full-screen viewer over everything. Esc (handled by the board) or the close button closes it. */
-export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose, onCloseItem, onHistory, wrap }: {
+/** Full-screen viewer over everything. Esc (handled by the board), the one ✕ and the backdrop only shrink the card back to normal size; the card itself is closed from its title bar on the board. */
+export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose, onHistory, wrap }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; onClose: () => void;
-  /** Closes the item itself (it leaves the board); `onClose` only closes this viewer. */
-  onCloseItem?: () => void;
   /** Toggles the history panel; `wrap` puts that panel (when open) around the item body. */
   onHistory?: () => void; wrap?: (body: ReactNode) => ReactNode;
 }) {
@@ -407,8 +405,7 @@ export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null
           <span className="bd-kind">{KIND_LABEL[item.kind]}</span>
           <span className="bd-hint">Esc to close</span>
           {onHistory && <button type="button" className="bd-btn" aria-label={`History of ${item.title}`} title="History" onClick={onHistory}><HistoryIcon size={14} /></button>}
-          <button type="button" className="bd-btn" aria-label="Close" onClick={onClose}><X size={14} /></button>
-          {onCloseItem && <button type="button" className="bd-btn" aria-label={`Close ${item.title}`} title="Close this card" onClick={onCloseItem}><X size={14} /></button>}
+          <button type="button" className="bd-btn" aria-label="Close" title="Back to the board" onClick={onClose}><X size={14} /></button>
         </div>
         {(wrap ?? ((body: ReactNode) => body))(<Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} enlarged /></Body>)}
       </div>

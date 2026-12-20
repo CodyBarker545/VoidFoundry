@@ -228,16 +228,24 @@ test("Closed (N) counts closed cards from the board response and the list reopen
   expect(closedList()).toBeNull();
 });
 
-test("closing from the enlarged view closes the card and the viewer", async () => {
+test("the enlarged view has one close control, and it only shrinks the card back", async () => {
   open = [item("a")];
   await mount();
   fireEvent.click(screen.getByRole("button", { name: "Enlarge a title" }));
-  const dialog = await screen.findByRole("dialog", { name: "a title enlarged" });
-  fireEvent.click(within(dialog).getByRole("button", { name: "Close a title" }));
+  let dialog = await screen.findByRole("dialog", { name: "a title enlarged" });
+  const closers = within(dialog).getAllByRole("button").filter((b) => /close/i.test(b.getAttribute("aria-label") ?? ""));
+  expect(closers.map((b) => b.getAttribute("aria-label"))).toEqual(["Close"]); // no second control that closes the card
+  expect(within(dialog).queryByRole("button", { name: "Close a title" })).toBeNull();
+  fireEvent.click(closers[0]);
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  await waitFor(() => expect(cardsShown()).toEqual([]));
-  await waitFor(() => expect(JSON.parse(patches()[0].body)).toEqual({ closed: true }));
-  expect(await screen.findByText("Closed a title")).toBeTruthy();
+  expect(cardsShown()).toEqual(["a"]);       // the card is still on the board
+  expect(patches()).toHaveLength(0);          // and nothing was closed on the server
+  fireEvent.click(screen.getByRole("button", { name: "Enlarge a title" }));
+  await screen.findByRole("dialog", { name: "a title enlarged" });
+  fireEvent.keyDown(window, { key: "Escape" }); // Esc does the same
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(cardsShown()).toEqual(["a"]);
+  expect(patches()).toHaveLength(0);
 });
 
 test("a poll does not bring a closed card back, even while the server still lists it", async () => {
