@@ -812,12 +812,16 @@ def router(engine):
             if text is not None:
                 if row.kind != "note":
                     raise HTTPException(422, "text can be edited on notes only")
-                old = row.content.get("text") if isinstance(row.content, dict) else None
+                content = row.content if isinstance(row.content, dict) else {}
+                backed = item_path(row) is not None or isinstance(content.get("upload"), str)
+                if backed or not text.strip():
+                    raise HTTPException(422, "text edits require an inline note and nonblank text")
+                old = content.get("text")
                 derived = isinstance(old, str) and row.title == (old.split("\n")[0][:60] or "Note")
                 if derived and "title" not in changes:
                     row.title = text.split("\n")[0][:60] or "Note"  # the title was the first line: it follows the text
-                edited = row.content.get("edited") if isinstance(row.content.get("edited"), dict) else {}
-                row.content = {**row.content, "text": text, "edited": dict(
+                edited = content.get("edited") if isinstance(content.get("edited"), dict) else {}
+                row.content = {**content, "text": text, "edited": dict(
                     by="human", at=datetime.now(timezone.utc).isoformat(), count=min(int(edited.get("count", 0)) + 1, 1_000_000))}
             for name, value in changes.items():
                 setattr(row, name, value)

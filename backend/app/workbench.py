@@ -106,14 +106,20 @@ def choices(manager: SessionManager, spec):
             if name not in manager.adapters:
                 continue
             factory = manager.adapters[name]
+            models = sorted({p.model for p in spec.preferences.values() if p.provider == name and p.model})
+            catalog_pending = getattr(factory, "model_catalog_pending", None)
+            # Check before reading the models so a completing refresh can only trigger an extra refetch.
+            pending = not models and callable(catalog_pending) and catalog_pending()
             labels = dict(standard_models(factory))
-            # The project catalog's models for this provider win (unchanged policy); without any, the adapter's own.
-            models = sorted({p.model for p in spec.preferences.values() if p.provider == name and p.model}) or list(labels)
+            # Project policy determines the choices when it lists explicit models.
+            models = models or list(labels)
             entry = manager.runtime_agents.get(name) if manager.runtime_agents else None
             options[name] = dict(id=name, name=entry.name if entry else name,
                                  efforts=[level for level in getattr(factory, "efforts", ()) if level in EFFORTS],
                                  models=[dict(id=model, label=labels.get(model, model or "Provider default"), modes=modes)
                                          for model in (None, *models)])
+            if pending:
+                options[name]["model_catalog_pending"] = True
     for binding in dict.fromkeys((b.agent, b.model) for b in spec.execution.agent_bindings.values()):
         name, model = binding
         allowed = []

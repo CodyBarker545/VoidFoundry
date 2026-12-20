@@ -1,4 +1,9 @@
 """T-MODEL-SWITCH: standard model lists, and changing model, effort and mode between turns."""
+import io
+import json
+import threading
+from pathlib import Path
+
 import pytest
 
 from backend.app import database as db
@@ -10,8 +15,6 @@ from backend.tests.test_adapters import SID, events, frames, setup
 from backend.tests.test_local import lo  # noqa: F401 - fixture
 from backend.tests.test_orchestration import HEADERS  # noqa: F401
 from backend.tests.test_workbench import audit_rows, create, hanging_sends, wait_for, workbench  # noqa: F401 - fixtures
-
-import json
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -273,53 +276,156 @@ def test_a_constructor_given_resume_id_survives_a_relaunch_before_any_message():
 def fresh_codex(monkeypatch, tmp_path):
     from backend.app.adapters import codex
     monkeypatch.setattr(codex, "_models", None)
+    monkeypatch.setattr(codex, "_model_fallback", ())
+    monkeypatch.setattr(codex, "_model_retry_at", 0.0)
+    monkeypatch.setattr(codex, "_model_refresh", None)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setattr(codex, "resolve_cli", lambda name: ["codex.exe"])
     return codex
 
 
-def test_codex_models_come_from_the_cli_catalog_once(fresh_codex, monkeypatch):
-    calls = []
+@pytest.fixture
+def model_process(fresh_codex, monkeypatch):
+    class Output(io.StringIO):
+        def __init__(self, replies, reading, release):
+            super().__init__("".join(json.dumps(reply) + "\n" for reply in replies))
+            self.reading = reading
+            self.release = release
 
-    def ask():
-        calls.append(1)
-        return [("gpt-6.3-astra", "GPT 6.3 Astra"), ("gpt-6.2-sol", "GPT 6.2 Sol")]
-
-    monkeypatch.setattr(fresh_codex, "_ask_models", ask)
-    assert fresh_codex.CodexAdapter.list_models() == (("gpt-6.3-astra", "GPT 6.3 Astra"), ("gpt-6.2-sol", "GPT 6.2 Sol"))
-    fresh_codex.CodexAdapter.list_models()
-    assert len(calls) == 1
-
-
-def test_codex_models_fall_back_to_the_config_model(fresh_codex, monkeypatch, tmp_path):
-    def broken():
-        raise TimeoutError
-
-    monkeypatch.setattr(fresh_codex, "_ask_models", broken)
-    (tmp_path / "config.toml").write_text('model = "gpt-6.3-astra"\n[other]\nmodel = "x"\n', encoding="utf8")
-    assert fresh_codex.CodexAdapter.list_models() == (("gpt-6.3-astra", "gpt-6.3-astra"),)
-
-
-def test_codex_models_are_empty_when_nothing_is_known(fresh_codex, monkeypatch):
-    monkeypatch.setattr(fresh_codex, "_ask_models", lambda: (_ for _ in ()).throw(FileNotFoundError()))
-    assert fresh_codex.CodexAdapter.list_models() == ()
-
-
-def test_the_cli_catalog_reply_is_parsed_and_hidden_models_dropped(fresh_codex, monkeypatch):
-    import io
-    sent = []
-    reply = [{"id": 1, "result": {}}, {"id": 2, "result": {"data": [
-        {"id": "a", "model": "gpt-6.3-astra", "displayName": "Astra", "hidden": False},
-        {"id": "b", "model": "old", "displayName": "Old", "hidden": True}]}}]
+        def readline(self, size=-1):
+            self.reading.set()
+            if not self.release.wait(5):
+                raise TimeoutError("fake process did not release")
+            return super().readline(size)
 
     class Process:
-        stdin = type("In", (), {"write": lambda self, s: sent.append(json.loads(s)), "flush": lambda self: None})()
-        stdout = io.StringIO("".join(json.dumps(r) + "\n" for r in reply))
-        def kill(self): pass
+        def __init__(self, replies):
+            self.stdin = io.StringIO()
+            self.reading = threading.Event()
+            self.release = threading.Event()
+            self.stdout = Output(replies, self.reading, self.release)
+            self.kills = self.waits = 0
+            self.sent = []
 
-    monkeypatch.setattr(fresh_codex, "resolve_cli", lambda name: ["codex.exe"])
-    monkeypatch.setattr(fresh_codex.subprocess, "Popen", lambda *a, **k: Process())
+        def poll(self):
+            return 1 if self.kills else None
+
+        def kill(self):
+            self.kills += 1
+            self.release.set()
+
+        def wait(self, *, timeout):
+            assert timeout > 0 and self.kills == 1
+            self.sent = [json.loads(line) for line in self.stdin.getvalue().splitlines()]
+            self.waits += 1
+
+    process = None
+    launched = []
+
+    def fake_popen(argv, **kwargs):
+        assert process is not None
+        launched.append((argv, kwargs))
+        cwd = Path(kwargs["cwd"])
+        assert cwd.parent == fresh_codex.policy.WORKSPACES and list(cwd.iterdir()) == []
+        return process
+
+    def arrange(*items):
+        nonlocal process
+        replies = [{"id": 1, "result": {}}]
+        if items:
+            replies.append({"id": 2, "result": {"data": items}})
+        process = Process(replies)
+        return process, launched
+
+    monkeypatch.setattr(fresh_codex.subprocess, "Popen", fake_popen)
+    try:
+        yield arrange
+    finally:
+        if process:
+            process.release.set()
+        refresh = fresh_codex._model_refresh
+        if refresh:
+            refresh.join(6)
+            assert not refresh.is_alive()
+
+
+def finish_refresh(codex, process):
+    assert process.reading.wait(3)
+    refresh = codex._model_refresh
+    assert refresh is not None
+    process.release.set()
+    refresh.join(3)
+    assert not refresh.is_alive()
+
+
+def test_codex_models_come_from_the_cli_catalog_once(fresh_codex, model_process):
+    process, launched = model_process({"model": "gpt-6.3-astra", "displayName": "Astra"})
+    assert fresh_codex.CodexAdapter.list_models() == ()
+    assert process.reading.wait(3)
+    # A second options request returns while the first probe still waits on I/O.
+    assert fresh_codex.CodexAdapter.list_models() == ()
+    assert not process.release.is_set()
+    finish_refresh(fresh_codex, process)
+    assert fresh_codex.CodexAdapter.list_models() == (("gpt-6.3-astra", "Astra"),)
+    assert len(launched) == 1
+
+
+def test_codex_models_fall_back_to_the_config_model(fresh_codex, model_process, monkeypatch, tmp_path):
+    clock = iter([100.0, 100.0, 101.0, 106.0])
+    monkeypatch.setattr(fresh_codex, "monotonic", lambda: next(clock))
+    (tmp_path / "config.toml").write_text('model = "custom-model"\n[other]\nmodel = "x"\n', encoding="utf8")
+    failed, launched = model_process()
+    assert fresh_codex.CodexAdapter.list_models() == ()
+    finish_refresh(fresh_codex, failed)
+    fallback = (("custom-model", "custom-model"),)
+    assert fresh_codex.CodexAdapter.list_models() == fallback
+    assert len(launched) == 1
+
+    recovered, _ = model_process({"model": "gpt-6.3-astra", "displayName": "Astra"})
+    assert fresh_codex.CodexAdapter.list_models() == fallback
+    finish_refresh(fresh_codex, recovered)
+    assert fresh_codex.CodexAdapter.list_models() == (("gpt-6.3-astra", "Astra"), *fallback)
+    assert len(launched) == 2
+
+
+def test_codex_models_are_empty_when_nothing_is_known(fresh_codex, model_process, monkeypatch):
+    def broken_config():
+        raise RuntimeError("synthetic parser failure")
+
+    for read_failure in (False, True):
+        if read_failure:
+            monkeypatch.setattr(fresh_codex, "_configured_model", broken_config)
+        monkeypatch.setattr(fresh_codex, "_model_retry_at", 0.0)
+        process, launched = model_process()
+        assert fresh_codex.CodexAdapter.list_models() == ()
+        finish_refresh(fresh_codex, process)
+        assert fresh_codex._model_refresh is None
+        assert fresh_codex.CodexAdapter.list_models() == ()
+        assert len(launched) == (2 if read_failure else 1) and process.waits == 1
+
+
+def test_the_cli_catalog_reply_is_parsed_and_hidden_models_dropped(fresh_codex, model_process, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-billing-key")
+    monkeypatch.setenv("VF_MODEL_TEST_MARKER", "synthetic-marker")
+    process, launched = model_process(
+        {"id": "a", "model": "gpt-6.3-astra", "displayName": "Astra", "hidden": False},
+        {"id": "b", "model": "old", "displayName": "Old", "hidden": True})
+    process.release.set()
     assert fresh_codex._ask_models() == [("gpt-6.3-astra", "Astra")]
-    assert [m.get("method") for m in sent] == ["initialize", "initialized", "model/list"]
+    [(argv, kwargs)] = launched
+    assert argv == ["codex.exe", "app-server", "--listen", "stdio://"]
+    assert all(key not in kwargs["env"] for key in ("OPENAI_API_KEY", "VF_MODEL_TEST_MARKER"))
+    assert "CODEX_HOME" in kwargs["env"]
+    assert not Path(kwargs["cwd"]).exists()
+    assert [m.get("method") for m in process.sent] == ["initialize", "initialized", "model/list"]
+    assert process.waits == process.kills == 1 and process.stdin.closed and process.stdout.closed
+
+    timed_out, _ = model_process()
+    with pytest.raises(TimeoutError):
+        fresh_codex._ask_models(timeout=0.1)
+    assert timed_out.waits == timed_out.kills == 1
+    assert timed_out.stdin.closed and timed_out.stdout.closed
+    assert not Path(launched[-1][1]["cwd"]).exists()
 
 
 def test_the_form_lists_the_cli_models_for_codex(switch, monkeypatch):
@@ -327,13 +433,25 @@ def test_the_form_lists_the_cli_models_for_codex(switch, monkeypatch):
 
     class Listed(Recording):
         models = ()
+        pending = True
+
+        @classmethod
+        def model_catalog_pending(cls):
+            return cls.pending
+
         @classmethod
         def list_models(cls):
-            return (("gpt-6.3-astra", "GPT 6.3 Astra"),)
+            return () if cls.pending else (("gpt-6.3-astra", "GPT 6.3 Astra"),)
 
     monkeypatch.setitem(client.app.state.sessions.adapters, "mock", Listed)
-    models = client.get(base).json()["providers"][0]["models"]
-    assert [(m["id"], m["label"]) for m in models] == [(None, "Provider default"), ("gpt-6.3-astra", "GPT 6.3 Astra")]
+    pending = client.get(base).json()["providers"][0]
+    assert pending["model_catalog_pending"] is True
+    assert [(m["id"], m["label"]) for m in pending["models"]] == [(None, "Provider default")]
+    Listed.pending = False
+    ready = client.get(base).json()["providers"][0]
+    assert "model_catalog_pending" not in ready
+    assert [(m["id"], m["label"]) for m in ready["models"]] == [
+        (None, "Provider default"), ("gpt-6.3-astra", "GPT 6.3 Astra")]
 
 
 def test_a_rejected_rate_limit_event_carries_its_status_and_reset_time():
@@ -342,7 +460,17 @@ def test_a_rejected_rate_limit_event_carries_its_status_and_reset_time():
     sent.insert(-1, {"type": "rate_limit_event", "rate_limit_info": {
         "status": "rejected", "resetsAt": 1766000000, "rateLimitType": "five_hour", "secret": "ignored"},
         "session_id": SID})
+    sent[-1:-1] = [
+        {"type": "system", "subtype": "status", "status": "compacting", "session_id": SID},
+        {"type": "system", "subtype": "status", "error": {"message": "synthetic private text"}, "session_id": SID},
+        {"type": "status", "status": "failed", "message": "synthetic private text", "session_id": SID},
+    ]
     worker.incoming = sent
-    notices = [e for e in events(adapter, ctx) if e.kind == "provider.other" and e.data.get("method") == "rate_limit_event"]
-    assert [e.data for e in notices] == [dict(method="rate_limit_event", status="rejected",
-                                              resets_at=1766000000, limit_type="five_hour")]
+    notices = [e.data for e in events(adapter, ctx)
+               if e.kind == "provider.other" and e.data.get("method") in ("rate_limit_event", "status")]
+    assert notices == [
+        dict(method="rate_limit_event", status="rejected", resets_at=1766000000, limit_type="five_hour"),
+        dict(method="status"),
+        dict(method="status", error="provider error"),
+        dict(method="status", error="provider error"),
+    ]

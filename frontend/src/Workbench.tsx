@@ -23,7 +23,7 @@ type AgentSession = {
 };
 type Detail = AgentSession & { turn_telemetry: Record<number, Telemetry> };
 type Model = { id: string | null; label?: string; modes: string[] };
-type Provider = { id: string; name: string; efforts: string[]; models: Model[] };
+type Provider = { id: string; name: string; efforts: string[]; models: Model[]; model_catalog_pending?: boolean };
 type Directory = { sessions: AgentSession[]; providers: Provider[]; enabled: boolean };
 type Decision = "allow" | "allow_session" | "deny";
 
@@ -189,12 +189,28 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
 
   useEffect(() => {
     const control = new AbortController();
-    void request<Directory>(base, { signal: control.signal }).then(data => {
-      if (!control.signal.aborted) setDirectory(data);
-    }, e => {
-      if (!control.signal.aborted) setError(failure(e));
-    });
-    return () => control.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let delay = 500;
+    let pendingCatalog = false;
+    async function loadDirectory() {
+      try {
+        const data = await request<Directory>(base, { signal: control.signal });
+        if (control.signal.aborted) return;
+        setDirectory(data);
+        pendingCatalog = data.providers.some(provider => provider.model_catalog_pending);
+      } catch (error) {
+        if (!control.signal.aborted && !pendingCatalog) setError(failure(error));
+      }
+      if (!control.signal.aborted && pendingCatalog) {
+        timer = setTimeout(loadDirectory, delay);
+        delay = Math.min(delay * 2, 5_000);
+      }
+    }
+    void loadDirectory();
+    return () => {
+      control.abort();
+      clearTimeout(timer);
+    };
   }, [base, version]);
 
   useEffect(() => {

@@ -279,3 +279,16 @@ def test_note_text_edit(rig):
     edited = history(rig, sid, plain["id"]).json()["edited"]
     assert edited["by"] == "human" and edited["count"] == 2 and edited["at"]
     assert history(rig, sid, code["id"]).json().get("edited") is None
+    for invalid in ("", " \t\n"):
+        assert patch(plain["id"], dict(text=invalid)).status_code == 422
+    assert history(rig, sid, plain["id"]).json()["edited"] == edited
+
+    for content in (dict(path="keep.py", revision=rig.start), dict(upload="f" * 64)):
+        file_note = new("File note", "body").json()
+        with Session(rig.engine) as s, s.begin():
+            s.get(db.BoardItem, file_note["id"]).content = content
+        assert patch(file_note["id"], dict(text="replacement", title="Replacement")).status_code == 422
+        renamed = patch(file_note["id"], dict(title="New title"))
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "New title" and renamed.json()["content"] == content
+        assert history(rig, sid, file_note["id"]).json().get("edited") is None

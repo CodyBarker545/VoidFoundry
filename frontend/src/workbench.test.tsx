@@ -25,7 +25,7 @@ const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 type EventData = { sequence: number; kind: string; data: Record<string, unknown> };
 
-function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; images?: boolean; uploadRefusal?: { status: number; code: string }; escalation?: unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
+function fake(events: EventData[] = [], running = false, fixtures: { findings?: unknown[]; patch?: string; missingFindings?: boolean; approval?: import("./workbench/approval").Review["approval"]; ended?: boolean; failedKeep?: boolean; outcome?: string; end?: (row: Record<string, unknown>) => Promise<unknown>; merge?: () => Response; refuseSend?: boolean; images?: boolean; uploadRefusal?: { status: number; code: string }; escalation?: unknown; directoryProviders?: () => unknown; extra?: (target: string, method: string, data: unknown) => Response | undefined } = {}) {
   const calls: { path: string; method: string; data: unknown }[] = [];
   const uploads: { media_type: string; data: string; name?: string }[] = [];
   const thumbnails: string[] = [];
@@ -39,7 +39,7 @@ function fake(events: EventData[] = [], running = false, fixtures: { findings?: 
     const data = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ path: target, method, data });
     if (target === base && method === "GET") return result({  sessions: [row, { ...row, id: "second", branch: "vf/second", model: "another", provider: "other", state: "ended" }], enabled: true,
-      providers: [{ id: "mock", name: "Mock", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }] });
+      providers: fixtures.directoryProviders?.() ?? [{ id: "mock", name: "Mock", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }] });
     if (target === base + "/second") return result({ ...row, id: "second" });
     if (target === base + "/second/events") return result({ events: [] });
     if (target === base || target === path) return result(row);
@@ -862,13 +862,27 @@ test("the picker is mounted in the header, /model changes settings instead of se
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   const patches: unknown[] = [];
   let refuse = false;
-  fake([], false, { extra: (target, method, data) => {
-    if (target !== path + "/settings" || method !== "PATCH") return undefined;
-    patches.push(data);
-    return refuse ? Response.json({ detail: "Cannot change now." }, { status: 409 }) : Response.json({});
-  } });
+  let catalogReady = false;
+  fake([], false, {
+    directoryProviders: () => [{
+      id: "mock", name: "Mock", efforts: ["high"], model_catalog_pending: !catalogReady,
+      models: [{ id: null, modes: ["ask"] }, ...(catalogReady ? [{ id: "another", modes: ["ask"] }] : [])],
+    }],
+    extra: (target, method, data) => {
+      if (target !== path + "/settings" || method !== "PATCH") return undefined;
+      patches.push(data);
+      return refuse ? Response.json({ detail: "Cannot change now." }, { status: 409 }) : Response.json({});
+    },
+  });
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
-  expect(await screen.findByRole("group", { name: "Session settings" })).toBeTruthy();
+  const settings = await screen.findByRole("group", { name: "Session settings" });
+  const chip = within(settings).getByRole<HTMLButtonElement>("button", { name: "fixture" });
+  await waitFor(() => expect(chip.disabled).toBe(false));
+  fireEvent.click(chip);
+  const models = within(settings).getByRole("listbox", { name: "model" });
+  expect(within(models).getByRole("option").textContent).toBe("Provider default");
+  catalogReady = true;
+  await within(models).findByRole("option", { name: "another" }, { timeout: 6_000 });
   const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
   fireEvent.change(box, { target: { value: "/effort high" } });
   fireEvent.keyDown(box, { key: "Enter" });

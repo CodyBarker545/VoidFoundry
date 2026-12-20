@@ -326,7 +326,16 @@ class ClaudeAdapter(Wire):
                                  verified=version == self.version, fixture_version=self.version)
         if msg["subtype"] == "compact_boundary":
             return event("context.usage", compacted=True)
+        if msg["subtype"] == "status":
+            return self.status_notice(msg)
         return event("provider.other", method=string(msg["subtype"]))
+
+    @staticmethod
+    def status_notice(msg):
+        error = msg.get("error")
+        if (isinstance(error, (str, dict)) and error) or msg.get("status") in ("error", "failed"):
+            return event("provider.other", method="status", error="provider error")
+        return event("provider.other", method="status")
 
     def assistant(self, ctx, msg, calls):
         require(not msg.get("error"))
@@ -471,5 +480,7 @@ class ClaudeAdapter(Wire):
                 return
             elif kind == "rate_limit_event":
                 yield self.rate_limit(msg)
+            elif kind == "status":
+                yield self.status_notice(msg)
             else:
                 yield event("provider.other", method=kind)

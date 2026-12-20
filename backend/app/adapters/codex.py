@@ -2,17 +2,22 @@
 import json
 import os
 import subprocess
+import tempfile
 import threading
 import tomllib
+from contextlib import ExitStack
 from itertools import chain
 from pathlib import Path
+from time import monotonic
 
+from .. import policy
 from ..events import event
-from ..local import is_push, resolve_cli, same_path
+from ..local import is_push, local_env, resolve_cli, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
+from ..worker import MAX_LINE
 from .base import EFFORTS
-from .wire import ProtocolError, Wire, counts, identifier, model_name, relative, require, string
+from .wire import ProtocolError, Wire, counts, frame, identifier, model_name, relative, require, string
 
 
 def failure(error):
@@ -70,40 +75,88 @@ def changes(ctx, data):
     return result
 
 
-_models: list | None = None  # the model list, asked for once per backend start
+_models: tuple[tuple[str, str], ...] | None = None
+_model_fallback: tuple[tuple[str, str], ...] = ()
+_model_lock = threading.Lock()
+_model_refresh: threading.Thread | None = None
+_model_retry_at = 0.0
+MODEL_RETRY_SECONDS = 5.0
 
 
-def _ask_models(timeout=5.0):
-    """The installed CLI's own catalog (app-server `model/list`): a catalog request, never a model call."""
+def _ask_models(timeout=5.0) -> list[tuple[str, str]]:
+    """Ask app-server for its catalog in a neutral directory."""
     argv = [*resolve_cli("codex"), "app-server", "--listen", "stdio://"]
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               text=True, encoding="utf8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    timer = threading.Timer(timeout, process.kill)
-    timer.start()
-    try:
-        for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"}}),
-                        dict(method="initialized"), dict(id=2, method="model/list", params={})):
-            process.stdin.write(json.dumps(message) + "\n")
-            process.stdin.flush()
-        for line in process.stdout:
-            reply = json.loads(line)
-            if reply.get("id") == 2:
-                return [(model_name(item["model"]), str(item.get("displayName") or item["model"])[:60])
-                        for item in reply["result"]["data"] if not item.get("hidden")]
-        raise ProtocolError("exit")
-    finally:
-        timer.cancel()
-        process.kill()
+    with tempfile.TemporaryDirectory(dir=policy.WORKSPACES, prefix="codex-models-") as cwd, ExitStack() as pipes:
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   cwd=cwd, env=local_env(), text=True, encoding="utf8",
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        pipes.callback(process.stdin.close)
+        pipes.callback(process.stdout.close)
+        expired = threading.Event()
+
+        def expire():
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(timeout, expire)
+        try:
+            timer.start()
+            for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"}}),
+                            dict(method="initialized"), dict(id=2, method="model/list", params={})):
+                process.stdin.write(json.dumps(message) + "\n")
+                process.stdin.flush()
+            while not expired.is_set():
+                line = process.stdout.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                reply = frame(line)
+                if type(reply.get("id")) is int and reply["id"] == 2 and not expired.is_set():
+                    return [(model_name(item["model"]), str(item.get("displayName") or item["model"])[:60])
+                            for item in reply["result"]["data"] if not item.get("hidden")]
+            if expired.is_set():
+                raise TimeoutError("model catalog")
+            raise ProtocolError("exit")
+        finally:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join()
+            try:
+                if process.poll() is None:
+                    process.kill()
+            finally:
+                process.wait(timeout=timeout)
 
 
-def _configured_model():
+def _configured_model() -> list[tuple[str, str]]:
     """The `model = "..."` line of the user's own Codex config: the fallback when the CLI cannot be asked."""
     try:
         value = tomllib.loads((codex_home() / "config.toml").read_text(encoding="utf8")).get("model")
         return [(model_name(value), value)] if isinstance(value, str) else []
-    except (OSError, ValueError, ProtocolError):
+    except (OSError, ValueError):
         return []
 
+
+def _refresh_models():
+    global _models, _model_fallback, _model_refresh, _model_retry_at
+    try:
+        models = tuple(_ask_models())
+    except Exception:  # Any probe failure leaves the provider default usable.
+        models = ()
+    fallback = ()
+    if not models:
+        try:
+            fallback = tuple(_configured_model())
+        except Exception:
+            pass  # Even an unexpected fallback error must allow the next probe.
+    with _model_lock:
+        if models:
+            ids = {model for model, _ in models}
+            # Keep an already advertised fallback selectable across the refresh.
+            _models = models + tuple(pair for pair in _model_fallback if pair[0] not in ids)
+        else:
+            _model_fallback = fallback or _model_fallback
+            _model_retry_at = monotonic() + MODEL_RETRY_SECONDS
+        _model_refresh = None
 
 
 class CodexAdapter(Wire):
@@ -112,15 +165,26 @@ class CodexAdapter(Wire):
     version = "0.130.0"
 
     @classmethod
-    def list_models(cls):
-        """The CLI's models (asked once, then cached); the config's own model when it cannot be asked."""
-        global _models
-        if _models is None:
-            try:
-                _models = _ask_models()
-            except Exception:  # noqa: BLE001 - any failure falls back, never blocks the form
-                _models = _configured_model()
-        return tuple(_models)
+    def model_catalog_pending(cls) -> bool:
+        with _model_lock:
+            return _models is None
+
+    @classmethod
+    def list_models(cls) -> tuple[tuple[str, str], ...]:
+        """Return cached options while one background probe fills the catalog."""
+        global _model_refresh, _model_retry_at
+        with _model_lock:
+            if _models is not None:
+                return _models
+            if _model_refresh is None and monotonic() >= _model_retry_at:
+                thread = threading.Thread(target=_refresh_models, name="codex-model-catalog", daemon=True)
+                try:
+                    thread.start()
+                except RuntimeError:
+                    _model_retry_at = monotonic() + MODEL_RETRY_SECONDS
+                else:
+                    _model_refresh = thread
+            return _model_fallback
 
     def __init__(self, *, resume=None, fork=False):
         self.resume = identifier(resume) if resume else None
