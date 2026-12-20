@@ -145,7 +145,7 @@ export function HistoryLayout({ item, projectId, sessionId, onClose, children }:
             return <VersionRow key={key} v={v} selected={picked === key} onSelect={() => setPicked(picked === key ? null : key)} />;
           })}</ul>
           : <OriginEntry origin={data.origin} />}
-        {data.truncated && <p className="bd-note-line muted">Only the most recent turns are listed.</p>}
+        {data.truncated && <p className="bd-note-line muted">History is limited to recent turns and sessions.</p>}
         <Others list={data.other_sessions} onOpen={onClose} />
       </>}
     </aside>

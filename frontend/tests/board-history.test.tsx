@@ -283,3 +283,10 @@ test("opening, browsing and closing history never sends a PATCH, PUT or POST", a
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(calls.filter((c) => c.method !== "GET")).toEqual([]);
 });
+
+test("a truncated history says it is limited to recent turns and sessions", async () => {
+  items = [fileItem()]; histories.f1 = fileHistory({ truncated: true });
+  const panel = await openHistory();
+  await within(panel).findByRole("list", { name: "Versions" });
+  expect(within(panel).getByText("History is limited to recent turns and sessions.")).toBeTruthy();
+});
