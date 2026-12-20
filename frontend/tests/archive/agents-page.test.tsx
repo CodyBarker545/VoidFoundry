@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { AgentsPage, type Agent } from "../src/agents/AgentsPage";
-import App from "../src/App";
+import { AgentsPage, type Agent } from "../../src/archive/agents/AgentsPage";
+import App from "../../src/App";
 
 afterEach(() => {
   cleanup();

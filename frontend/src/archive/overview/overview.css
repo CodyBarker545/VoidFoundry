@@ -1,0 +1,17 @@
+/* ARCHIVED 2026-12-20 (T-DIR-9a): moved out of src/style.css. Provider cards on the Overview page. */
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.card-head .dot {
+  margin-left: auto;
+}
+.card-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+  font-size: var(--fs-xs);
+}

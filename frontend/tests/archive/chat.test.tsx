@@ -1,8 +1,8 @@
 import { test, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
-import Chat from "../src/Chat";
-import Markdown from "../src/Markdown";
+import Chat from "../../src/archive/main-chat/Chat";
+import Markdown from "../../src/Markdown";
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 

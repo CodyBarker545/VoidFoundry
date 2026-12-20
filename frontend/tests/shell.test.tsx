@@ -106,7 +106,7 @@ test("the session screen: three columns, newest first, search, select, new sessi
   expect(localStorage.getItem("vf.sessions.hidden")).toBe("0");
 });
 
-test("the menu has seven entries in order and the retired pages sit under Older pages", async () => {
+test("the menu has seven entries in order and the retired pages are gone", async () => {
   const nav = screen.getByRole("navigation");
   // On the Sessions screen the menu is an icon rail: icons with accessible names and tooltips.
   expect(document.querySelector(".shell")!.classList.contains("rail")).toBe(true);
@@ -114,14 +114,11 @@ test("the menu has seven entries in order and the retired pages sit under Older 
   expect(sessionsButton.getAttribute("title")).toBe("Sessions");
   expect(names(nav).map(t => t.trim())).toEqual(["Sessions", "Projects", "Changes", "Validation", "Knowledge", "Analytics", "Settings"]);
   expect(screen.getByRole("button", { name: "Sessions", current: "page" })).toBeTruthy();
-  const toggle = screen.getByRole("button", { name: "Older pages" });
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(toggle);
-  expect(names(nav).slice(7).map(t => t.replace("Planned", "").trim())).toEqual(["Overview", "Main Chat", "Agents", "Tasks", "Assets"]);
-  fireEvent.click(within(nav).getByRole("button", { name: "Agents" }));
-  expect(screen.getByRole("heading", { name: "Agents" })).toBeTruthy();
-  fireEvent.click(within(nav).getByRole("button", { name: "Overview" }));
-  expect(screen.getByRole("heading", { name: "Overview" })).toBeTruthy();
+  // The retired pages are archived (src/archive): no "Older pages" toggle, no entry for any of them.
+  expect(screen.queryByRole("button", { name: "Older pages" })).toBeNull();
+  for (const name of ["Overview", "Main Chat", "Agents", "Tasks", "Assets"]) expect(within(nav).queryByRole("button", { name })).toBeNull();
+  fireEvent.click(within(nav).getByRole("button", { name: "Projects" }));
+  expect(screen.getByRole("heading", { name: "Projects" })).toBeTruthy();
   // Other pages keep the full menu, with the text labels.
   expect(document.querySelector(".shell")!.classList.contains("rail")).toBe(false);
   expect(screen.queryByRole("button", { name: "Expand menu" })).toBeNull();

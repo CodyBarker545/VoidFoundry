@@ -1,5 +1,4 @@
 import { useState } from "react";
-import Chat from "./Chat";
 import Projects from "./Projects";
 import { ReadinessPanel } from "./projects/ReadinessPanel";
 import { AddProject, type AddMode } from "./projects/AddProject";
@@ -7,18 +6,13 @@ import { ValidationPage } from "./Validation";
 import { AnalyticsPage } from "./Analytics";
 import { SettingsPage } from "./Settings";
 import { KnowledgePage } from "./Knowledge";
-import { AgentsPage, type Agent } from "./agents/AgentsPage";
 import { ChangesPage, TasksPage } from "./Execution";
 import { useQuery } from "@tanstack/react-query";
 import { SessionScreen } from "./shell/SessionScreen";
 import "./shell/shell.css";
 import {
-  LayoutDashboard,
-  MessagesSquare,
-  Users,
   Layers,
   FolderOpen,
-  Box,
   GitBranch,
   ShieldCheck,
   BookOpen,
@@ -26,13 +20,9 @@ import {
   Settings,
   RefreshCw,
   ChevronRight,
-  Terminal,
   Database,
-  FlaskConical,
-  Asterisk,
   LockKeyhole,
   Terminal as SessionsIcon,
-  History,
   PanelLeftOpen,
   PanelLeftClose,
 } from "lucide-react";
@@ -46,14 +36,7 @@ const nav = [
   ["Analytics", ChartColumn],
   ["Settings", Settings],
 ] as const;
-// Retired from the main menu, kept reachable until they are archived (T-DIR-9).
-const older = [
-  ["Overview", LayoutDashboard],
-  ["Main Chat", MessagesSquare],
-  ["Agents", Users],
-  ["Tasks", Layers],
-  ["Assets", Box],
-] as const;
+// The retired pages (Overview, Main Chat, Agents, Tasks, Assets) were archived in T-DIR-9a: see src/archive/README.md.
 type Project = {
   id: string;
   name: string;
@@ -63,18 +46,6 @@ type Project = {
   description: string;
   technologies: string[];
   specialties: string[];
-};
-type Provider = {
-  name: string;
-  version: string | null;
-  auth: string;
-  available: boolean;
-  capabilities: string[];
-};
-const names: Record<string, string> = {
-  codex: "Codex CLI",
-  claude: "Claude Code",
-  mock: "Mock",
 };
 function useData<T>(key: string, interval: number | false = false) {
   return useQuery({
@@ -116,23 +87,21 @@ function Mesh() {
 export default function App() {
   const [requested, set] = useState(""),
     [open, toggle] = useState("");
-  const [olderOpen, setOlderOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [taskRun, setTaskRun] = useState("");
   const [adding, setAdding] = useState<AddMode | null>(null);
   const health = useData<{ status: string; database: string }>("health", 15000);
-  const workspace = useData<{ agents: Agent[]; projects: Project[]; chat_available?: boolean }>(
+  const workspace = useData<{ projects: Project[]; chat_available?: boolean }>(
     "workspace",
   );
-  const providers = useData<Provider[]>("providers");
-  const page = requested || (workspace.data?.chat_available && workspace.data.projects.length ? "Sessions" : "Overview");
+  const providers = useData<unknown>("providers");
+  const page = requested || (workspace.data?.chat_available && workspace.data.projects.length ? "Sessions" : "Projects");
   const [selection, selectProject] = useState(() => localStorage.getItem("vf.project") ?? "");
   const projects = workspace.data?.projects ?? [];
   const active =
     projects.find((p) => p.id === selection) ?? projects.find((p) => p.default);
   const rail = page === "Sessions" && !menuOpen;
-  const overview = page === "Overview",
-    online = health.data?.status === "online" && !health.isError;
+  const online = health.data?.status === "online" && !health.isError;
   const busy = [health, workspace, providers].some((q) => q.isFetching);
   return (
     <div className={rail ? "shell rail" : "shell"}>
@@ -147,13 +116,10 @@ export default function App() {
           </div>
         </div>
         <nav>
-          {[...nav, ...(olderOpen ? older : [])].map(([label, Icon]) => {
-            const planned = !["Overview", "Projects", "Agents", "Settings"].includes(label)
-              && !(["Sessions", "Main Chat", "Tasks", "Changes", "Validation", "Analytics", "Knowledge"].includes(label) && workspace.data?.chat_available && active);
-            const isOlder = older.some(([name]) => name === label);
+          {nav.map(([label, Icon]) => {
+            const planned = !["Projects", "Settings"].includes(label) && !(workspace.data?.chat_available && active);
             return (
-              <div key={label} className={isOlder ? "older-item" : undefined}>
-                {label === "Overview" && olderOpen && <h4>Older pages</h4>}
+              <div key={label}>
                 <button
                   disabled={planned}
                   aria-current={page === label ? "page" : undefined}
@@ -168,9 +134,6 @@ export default function App() {
             );
           })}
         </nav>
-        <button className="older-toggle" {...(rail ? { "aria-label": "Older pages", title: "Older pages" } : {})} aria-expanded={olderOpen} onClick={() => setOlderOpen(v => !v)}>
-          <History /> <span className="nav-label">Older pages</span>
-        </button>
         {page === "Sessions" && <button className="menu-toggle" aria-label={menuOpen ? "Collapse menu" : "Expand menu"}
           title={menuOpen ? "Collapse menu" : "Expand menu"} onClick={() => setMenuOpen(v => !v)}>
           {menuOpen ? <PanelLeftClose /> : <PanelLeftOpen />} <span className="nav-label">{menuOpen ? "Collapse menu" : "Expand menu"}</span>
@@ -239,7 +202,6 @@ export default function App() {
             <>
               {page === "Sessions" && !active && <p className="muted">Select a project to see its sessions.</p>}
               {page === "Sessions" && active && <SessionScreen key={active.id} projectId={active.id} />}
-              {page === "Main Chat" && active && <Chat key={active.id} project={active} />}
               {page === "Tasks" && active && <TasksPage key={active.id} projectId={active.id} initialRunId={taskRun} />}
               {page === "Validation" && active && <ValidationPage key={active.id} projectId={active.id} />}
               {page === "Analytics" && active && <AnalyticsPage key={active.id} projectId={active.id} />}
@@ -256,9 +218,8 @@ export default function App() {
                   selectProject(id);
                   void workspace.refetch();
                 }} />}
-              {(overview || (page === "Projects" && !workspace.data?.chat_available)) &&
+              {page === "Projects" && !workspace.data?.chat_available &&
                 projects
-                  .filter((p) => !overview || p === active)
                   .map((p) => (
                     <section key={p.path} className="hero">
                       <Mesh />
@@ -270,17 +231,15 @@ export default function App() {
                         </h4>
                         <h2>{p.name}</h2>
                         <code>{p.path}</code>
-                        {!overview && (
-                          <div className="hero-details">
+                        <div className="hero-details">
                             <p>{p.description}</p>
                             <p>{p.technologies.join(" · ")}</p>
                             <p>
                               Specialties · {p.specialties.join(" · ")}
                             </p>
-                          </div>
-                        )}
+                        </div>
                         <div className="hero-meta">
-                          {(overview || p !== active) && <span>
+                          {p !== active && <span>
                             <LockKeyhole />{" "}
                             {p.execution_enabled === false
                               ? "Execution disabled"
@@ -295,80 +254,6 @@ export default function App() {
                       </div>
                     </section>
                   ))}
-              {overview && (
-                <>
-                  <h3>Providers</h3>
-                  {providers.isError ? (
-                    <p role="alert" className="error">Provider checks unavailable</p>
-                  ) : providers.isPending ? (
-                    <p className="muted">Checking local providers…</p>
-                  ) : (
-                    <div className="cards">
-                      {[...providers.data]
-                        .sort(
-                          (a, b) =>
-                            ["codex", "claude", "mock"].indexOf(a.name) -
-                            ["codex", "claude", "mock"].indexOf(b.name),
-                        )
-                        .map((p) => {
-                          const Icon =
-                            p.name === "mock"
-                              ? FlaskConical
-                              : p.name === "codex"
-                                ? Terminal
-                                : Asterisk;
-                          return (
-                            <section key={p.name}>
-                              <div className="card-head">
-                                <b className={"icon-badge " + p.name}>
-                                  <Icon />
-                                </b>
-                                <strong>{names[p.name]}</strong>
-                                <i
-                                  className={p.available ? "dot ok" : "dot"}
-                                  title={
-                                    p.available ? "Available" : "Unavailable"
-                                  }
-                                />
-                              </div>
-                              <div className="card-foot">
-                                <code>
-                                  {!p.available
-                                    ? "Unavailable"
-                                    : p.version
-                                      ? "v" + p.version
-                                      : "Built-in"}
-                                </code>
-                                <span
-                                  className={
-                                    p.auth === "signed out"
-                                      ? "badge badge-warning"
-                                      : "badge"
-                                  }
-                                >
-                                  {p.auth === "not required"
-                                    ? "No auth required"
-                                    : p.auth === "unknown"
-                                      ? "Auth unknown"
-                                      : p.auth === "signed in"
-                                        ? "Signed in"
-                                        : "Signed out"}
-                                </span>
-                              </div>
-                            </section>
-                          );
-                        })}
-                    </div>
-                  )}
-                </>
-              )}
-              {(overview || page === "Agents") && (
-                <AgentsPage
-                  agents={workspace.data?.agents ?? []}
-                  projectId={active?.id}
-                  full={page === "Agents"}
-                />
-              )}
             </>
           )}
         </article>

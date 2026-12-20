@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import Markdown from "./Markdown";
-import Workbench from "./Workbench";
-import { PlanActivity } from "./Execution";
-import Assignment, { AssignmentSummary, assignmentProblem, type AssignmentChoice, type TaskAssignment } from "./plan/Assignment";
-import WorkflowPicker from "./chat/WorkflowPicker";
+import Markdown from "../../Markdown";
+import Workbench from "../../Workbench";
+import { PlanActivity } from "../../Execution";
+import Assignment, { AssignmentSummary, assignmentProblem, type AssignmentChoice, type TaskAssignment } from "./Assignment";
+import WorkflowPicker from "./WorkflowPicker";
 import "./chat.css";
 
 type Project = { id: string; name: string; path: string };

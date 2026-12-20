@@ -1,0 +1,14 @@
+/* ARCHIVED 2026-12-20 (T-DIR-9a): moved out of src/shell/shell.css. Sidebar "Older pages" disclosure. */
+.older-toggle {
+  display: flex; align-items: center; gap: var(--space-3); width: 100%; margin-top: var(--space-4);
+  padding: var(--space-2) var(--space-3); background: transparent; border: 0; border-radius: var(--radius);
+  color: var(--text-muted); font-size: var(--fs-sm); text-align: left;
+}
+.older-toggle:hover { background: var(--surface-3); color: var(--text); }
+.older-toggle svg { width: 16px; height: 16px; }
+.shell nav .older-item button { padding-left: var(--space-5); }
+@media (max-width: 760px) {
+  .older-toggle { width: auto; margin-top: var(--space-2); white-space: nowrap; }
+}
+/* In the icon rail the toggle was added to the centred-button selector:
+   .shell.rail nav button, .shell.rail .older-toggle, .shell.rail .menu-toggle { ... } */
