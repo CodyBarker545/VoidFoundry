@@ -204,8 +204,7 @@ export default function App() {
             </select>
           )}
           <span className="add-project-buttons">
-            <button type="button" onClick={() => setAdding("link")}>Link folder</button>
-            <button type="button" onClick={() => setAdding("new")}>New project</button>
+            <button type="button" onClick={() => setAdding("link")}>New project</button>
           </span>
           <span className="topbar-status">
             <span className="status-pill">
