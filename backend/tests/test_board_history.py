@@ -208,3 +208,49 @@ def test_fifty_turns_answer_quickly(rig):
     assert len(body["versions"]) == 50 and len(body["other_sessions"]) == 1
     assert len(body["other_sessions"][0]["changes"]) == 20 and body["truncated"] is True
     assert took < 3.0
+
+
+def test_window_cut_seeds_from_the_checkpoint_before_it(rig):
+    t1 = rig.turn(rig.session(rig.start), 1, "seed", {"win/w.md": "1\n"})
+    t2 = rig.turn(rig.session(rig.start), 1, "seed", {"win/w.md": "2\n"})
+    # 205 checkpoints; the file changes only at checkpoint 3 (t1 -> t2 before that, then constant), so the
+    # window (checkpoints 6..205) holds no change and must not invent one at its first checkpoint
+    long = rig.session(rig.start)
+    for n in range(1, 206):
+        rig.event(long, "message.sent", text=f"p{n}", attachments=[])
+        rig.event(long, "turn.checkpoint", checkpoint=n, turn=n, tree=t1 if n < 3 else t2, files=1, reason="turn_end")
+    with Session(rig.engine) as s, s.begin():
+        row = db.BoardItem(session_id=long, kind="document", title="w", origin="auto", auto_key="win/w.md",
+                           source=dict(turn=3, prompt="p3", path="win/w.md", revision=t2),
+                           content=dict(path="win/w.md", revision=t2, previous=None), x=0, y=0, width=1, height=1,
+                           z=0, hidden=False)
+        s.add(row)
+        s.flush()
+        rid = row.id
+    body = history(rig, long, rid).json()
+    assert body["truncated"] is True and body["versions"] == []  # no start entry, no spurious change
+    # the same holds for another session of the project
+    mine = rig.session(rig.start)
+    rig.turn(mine, 1, "mine", {"win/w.md": "3\n"})
+    others = history(rig, mine, item(rig, mine, path="win/w.md")["id"]).json()["other_sessions"]
+    assert long not in [o["session_id"] for o in others]
+
+
+def test_current_falls_back_to_newest_and_missing_start_tree_baseline(rig):
+    sid = rig.session(rig.start)
+    rig.turn(sid, 1, "one", {"fb/f.md": "1\n"})
+    rig.turn(sid, 2, "two", {"fb/f.md": "2\n"})
+    card = item(rig, sid, path="fb/f.md")["id"]
+    with Session(rig.engine) as s, s.begin():  # a card whose revision is not one of the versions
+        s.get(db.BoardItem, card).content = dict(path="fb/f.md", revision=rig.start, previous=None)
+    body = history(rig, sid, card).json()
+    assert [(v["status"], v["current"]) for v in body["versions"]] == [("changed", True), ("added", False)]
+    # no start tree: the file already there at the first checkpoint is that checkpoint's "start", not an "added"
+    nostart = rig.session(None)
+    rig.turn(nostart, 1, "first", {"ns/n.md": "a\n"})
+    rig.turn(nostart, 2, "second", {"ns/n.md": "b\n"})
+    rig.turn(nostart, 3, "third", {"ns/n.md": None})
+    body = history(rig, nostart, item(rig, nostart, path="ns/n.md")["id"]).json()
+    assert [(v["status"], v["turn"], v["prompt"]) for v in body["versions"]] == [
+        ("deleted", 3, "third"), ("changed", 2, "second"), ("start", 1, "first")]
+    assert body["versions"][2]["previous"] is None and body["versions"][1]["previous"] == body["versions"][2]["revision"]

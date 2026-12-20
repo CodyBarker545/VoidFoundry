@@ -508,21 +508,28 @@ HISTORY_CHECKPOINTS, HISTORY_SESSIONS, HISTORY_CHANGES = 200, 20, 20
 
 
 def path_changes(root: Path, start: str | None, cps: list[dict], path: str):
-    """(changes oldest first, truncated) for `path` across one session's checkpoints, comparing blob ids
-    from the start tree on; None when a tree object is missing or the path is unsafe. Each change is
-    (status, checkpoint or None for the session start, revision, previous revision)."""
+    """(changes oldest first, truncated) for `path` across one session's checkpoints, comparing blob ids;
+    None when a tree object is missing or the path is unsafe. Each change is (status, checkpoint or None
+    for the session start, revision, previous revision). The baseline is the start tree; when the 200
+    checkpoint window cuts the list it is the checkpoint just before the window (no start entry); with no
+    start tree the first checkpoint's own state is the baseline and is reported as "start" at that checkpoint."""
     cut = len(cps) > HISTORY_CHECKPOINTS
-    cps = cps[-HISTORY_CHECKPOINTS:]
-    trees = ([start] if start else []) + [c["tree"] for c in cps]
-    ids = blob_ids(root, trees, path)
+    window = cps[-HISTORY_CHECKPOINTS:]
+    base = cps[-HISTORY_CHECKPOINTS - 1]["tree"] if cut else start
+    ids = blob_ids(root, ([base] if base else []) + [c["tree"] for c in window], path)
     if ids is None:
         return None
     previous_id, previous_tree, changes = None, None, []
-    if start:
-        previous_id, previous_tree = ids.pop(0), start
+    if base:
+        previous_id, previous_tree = ids.pop(0), base
+        if previous_id and not cut:
+            changes.append(("start", None, base, None))
+    elif window:  # no start tree: the first checkpoint is the baseline, never an invented "added"
+        previous_id, previous_tree = ids[0], window[0]["tree"]
         if previous_id:
-            changes.append(("start", None, start, None))
-    for c, oid in zip(cps, ids):
+            changes.append(("start", window[0], previous_tree, None))
+        window, ids = window[1:], ids[1:]
+    for c, oid in zip(window, ids):
         if oid != previous_id:
             status = "added" if previous_id is None else "deleted" if oid is None else "changed"
             changes.append((status, c, c["tree"], previous_tree if previous_id else None))
@@ -575,6 +582,8 @@ def item_history(engine, root: Path, session_id: str, project_id: str, row) -> d
         out["versions"] = [dict(revision=rev, previous=prev, status=status, turn=c["turn"] if c else None,
                                 prompt=c["prompt"] if c else None, at=c["at"] if c else None,
                                 current=rev == wanted) for status, c, rev, prev in reversed(changes)]
+        if out["versions"] and not any(v["current"] for v in out["versions"]):
+            out["versions"][0]["current"] = True  # the card's own revision is not a version: the newest stands for it
     for other, other_start, other_cps in others:
         try:
             found = path_changes(root, other_start, other_cps, path)
@@ -583,7 +592,7 @@ def item_history(engine, root: Path, session_id: str, project_id: str, row) -> d
         if not found:
             continue
         changes, cut = found
-        turns = [c for c in reversed(changes) if c[1] is not None]
+        turns = [c for c in reversed(changes) if c[1] is not None and c[0] != "start"]
         if not turns:
             continue
         if cut or len(turns) > HISTORY_CHANGES:
