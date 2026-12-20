@@ -10,13 +10,14 @@ from itertools import chain
 from pathlib import Path
 from time import monotonic
 
-from .. import policy
+from .. import board_mcp, policy
 from ..events import event
 from ..local import is_push, local_env, resolve_cli, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
 from ..worker import MAX_LINE
 from .base import EFFORTS, SessionContext
+from .claude import BOARD_SERVER, board_config
 from .wire import ProtocolError, Wire, counts, frame, identifier, model_name, relative, require, string
 
 
@@ -45,6 +46,38 @@ def local_root(root, worktree):
         return True
     home = os.path.normcase(os.path.abspath(codex_home()))
     return Path(os.path.normcase(os.path.abspath(root))).is_relative_to(home)
+
+MAX_CODEX_CONFIG = 1024 * 1024
+
+
+def _board_names(path) -> set[str] | None:
+    """Server names a Codex config file defines under [mcp_servers.*]; None when it cannot be read as
+    TOML (the caller then treats the name as taken). An absent file defines nothing."""
+    try:
+        with open(path, "rb") as file:
+            raw = file.read(MAX_CODEX_CONFIG + 1)
+        if len(raw) > MAX_CODEX_CONFIG:
+            return None
+        servers = tomllib.loads(raw.decode("utf8")).get("mcp_servers", {})
+    except FileNotFoundError:
+        return set()
+    except Exception:  # noqa: BLE001 - unreadable, not UTF-8, invalid TOML, a directory: fail closed
+        return None
+    return set(servers) if isinstance(servers, dict) else None
+
+
+def board_name_taken(worktree: str | None = None) -> bool:
+    """True when the operator's Codex configuration (user or worktree) may already own the board server
+    name, or cannot be read: then Foundry adds no server and auto-allows nothing."""
+    places = [codex_home() / "config.toml"] + ([Path(worktree) / ".codex" / "config.toml"] if worktree else [])
+    names = [_board_names(place) for place in places]
+    return any(found is None or BOARD_SERVER in found for found in names)
+
+
+def board_server() -> dict:
+    """The same command and args the Claude adapter registers (board_config), as a Codex server table."""
+    return json.loads(board_config())["mcpServers"][BOARD_SERVER]
+
 
 MODES = {"plan": ("read-only", "readOnly", "on-request"),
          "ask": ("workspace-write", "workspaceWrite", "untrusted"),
@@ -196,6 +229,10 @@ class CodexAdapter(Wire):
         self.turn_ids = set()
         self.used = False  # True once turn/start was sent: only then can the thread be resumed
         self.totals = {}  # cumulative thread usage at the end of the previous turn
+        self.board = True  # the platform board tool is ours (False once its name is found taken)
+        self.notices = []
+        self.mcp = {}  # in-flight MCP tool calls of the current turn: item id -> (server, tool)
+        self.current_turn = None
 
     def request(self, method, params):
         self.sequence += 1
@@ -227,6 +264,16 @@ class CodexAdapter(Wire):
             method = "thread/fork" if self.fork else "thread/resume"
             params["threadId"] = self.resume
         argv = ["codex", "app-server", "--listen", "stdio://"]
+        self.board = False
+        if ctx.local:
+            # T-CODEX-BOARD: the Foundry board server rides in this thread's config (never the user's
+            # config.toml), added next to the operator's own MCP servers.
+            self.board = not board_name_taken(getattr(ctx.ref, "path", None))
+            if self.board:
+                params["config"]["mcp_servers"] = {BOARD_SERVER: board_server()}
+            else:
+                self.notices.append(event("session.warning", code="board_tool_off",
+                                          text=f"The board tool is off: an MCP server named {BOARD_SERVER} already exists."))
         if not ctx.local:
             require(ctx.mode != "full")
             argv.extend(["--disable", "hooks", "--disable", "plugins", "--disable", "apps"])
@@ -259,6 +306,8 @@ class CodexAdapter(Wire):
             if ctx.local:
                 yield event("session.cli", provider=self.name, version=version,
                             verified=version == self.version, fixture_version=self.version)
+            yield from self.notices
+            self.notices.clear()
         except Exception:
             self.abort()
             raise
@@ -285,6 +334,10 @@ class CodexAdapter(Wire):
     def approval(self, ctx, request, method, params):
         require(type(request) in (str, int) and request not in self.seen)
         self.seen.add(request)
+        if method == "mcpServer/elicitation/request" and self.board_call(ctx, params):
+            # Posting to the board changes nothing in the project: allowed without asking, in every mode.
+            self.write({"id": request, "result": {"action": "decline" if ctx.cancel.is_set() else "accept"}})
+            return None
         if method not in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
             self.write({"id": request, "error": {"code": -32601, "message": "Unsupported request"}})
             return event("provider.other", method=method, denied=True)
@@ -316,9 +369,33 @@ class CodexAdapter(Wire):
         allow = eligible and decision == "allow" and not ctx.cancel.is_set()
         self.write({"id": request, "result": {"decision": "accept" if allow else "decline"}})
 
+    def board_call(self, ctx, params) -> bool:
+        """True when an MCP approval is for our own board server in this thread and turn. The request names
+        the server, not the tool, so the tool comes from the in-flight call items: every one of them must be
+        an exact board tool on our server (anything else in flight, or nothing in flight, is not ours)."""
+        return (ctx.local and self.board and isinstance(params, dict)
+                and params.get("serverName") == BOARD_SERVER and params.get("threadId") == self.thread
+                and params.get("turnId") in (None, self.current_turn)
+                and bool(self.mcp) and all(call[0] == BOARD_SERVER and call[1] in board_mcp.TOOLS
+                                           for call in self.mcp.values()))
+
     def item(self, ctx, item, started):
         key, kind = identifier(item["id"]), string(item["type"])
         if kind in TOOLS:
+            if kind == "mcpToolCall":
+                server, tool = item.get("server"), item.get("tool")
+                if started and isinstance(server, str) and isinstance(tool, str):
+                    self.mcp[key] = (server, tool)
+                else:
+                    self.mcp.pop(key, None)
+                if (not started and ctx.local and self.board and item.get("status") == "completed"
+                        and server == BOARD_SERVER and tool in board_mcp.TOOLS):
+                    try:  # only validated fields; a call the server refused already told the agent
+                        posted = board_mcp.validate_call(tool, item.get("arguments"))
+                    except ValueError:
+                        posted = None
+                    if posted:
+                        yield event("board.posted", **posted)
             if kind == "fileChange":
                 updates = changes(ctx, item["changes"])
                 if started:
@@ -358,8 +435,10 @@ class CodexAdapter(Wire):
         turn = identifier(result["turn"]["id"])
         require(turn not in self.turn_ids and result["turn"]["status"] == "inProgress")
         self.turn_ids.add(turn)
+        self.current_turn = turn
         self.used = True
         self.files = {}
+        self.mcp = {}
         usage, interrupt_id, updates = None, None, 0
 
         def interrupt():
