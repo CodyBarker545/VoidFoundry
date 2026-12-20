@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
-import { cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import Workbench from "../src/Workbench";
 import { ITEM_DRAG_TYPE, ReferenceProvider, useReferenceBridge, type BoardReference, type ReferenceBridge } from "../src/shell/reference";
 
@@ -12,11 +12,14 @@ vi.setConfig({ testTimeout: 20_000 });
 const base = "/api/projects/synthetic/sessions";
 const path = base + "/session";
 const uploads: { media_type: string; name?: string }[] = [];
+let crossSessionUploads = 0;
 let bridge: ReferenceBridge | null = null;
 const Probe = () => { bridge = useReferenceBridge(); return null; };
 
 const row = { id: "session", state: "active", outcome: null, error: null, branch: "vf/session", provider: "mock", model: "fixture", effort: "high",
   mode: "ask", turns: 0, images: true, running: false, interruptible: false, telemetry: {}, turn_telemetry: {} };
+const other = { ...row, id: "other", branch: "vf/other" };
+const otherPath = base + "/other";
 const result = (data: unknown) => ({ ok: true, status: 200, json: async () => data });
 
 beforeAll(() => {
@@ -26,11 +29,16 @@ beforeAll(() => {
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     const [target] = url.split("?");
     const method = init?.method ?? "GET";
-    if (target === base && method === "GET") return result({ sessions: [row], enabled: true,
+    if (target === base && method === "GET") return result({ sessions: [row, other], enabled: true,
       providers: [{ id: "mock", name: "Mock", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }] });
     if (target === path) return result(row);
-    if (target === path + "/events") return result({ events: [] });
-    if (target === path + "/tree") return result({ entries: [] });
+    if (target === otherPath) return result(other);
+    if (target === path + "/events" || target === otherPath + "/events") return result({ events: [] });
+    if (target === path + "/tree" || target === otherPath + "/tree") return result({ entries: [] });
+    if (target === otherPath + "/attachments" && method === "POST") {
+      crossSessionUploads++;
+      return { ok: false, status: 400 };
+    }
     if (target === path + "/attachments" && method === "POST") {
       const body = JSON.parse(String(init!.body));
       uploads.push(body);
@@ -41,12 +49,12 @@ beforeAll(() => {
   });
 });
 afterAll(() => vi.unstubAllGlobals());
-beforeEach(() => { uploads.length = 0; sessionStorage.setItem("vf.workbench.session.synthetic", "session"); });
+beforeEach(() => { crossSessionUploads = 0; uploads.length = 0; sessionStorage.setItem("vf.workbench.session.synthetic", "session"); });
 afterEach(() => cleanup());
 
 const picture = (name: string) => new File([new Uint8Array([137, 80, 78, 71])], name, { type: "image/png" });
 const text = (value: string): BoardReference => ({ text: value });
-const withImage = (value: string, name: string): BoardReference => ({ text: value, image: async () => picture(name) });
+
 
 async function mount() {
   render(<ReferenceProvider><Probe /><Workbench projectId="synthetic" onBack={() => {}} /></ReferenceProvider>);
@@ -84,11 +92,24 @@ test("dropping a card on the composer inserts its reference at the cursor, with 
 
 test("an image card also attaches its picture through the composer's upload path", async () => {
   const box = await mount();
-  bridge!.resolve = () => withImage("[Board: Shot — out/shot.png, turn 5]", "shot.png");
+  let release = (file: File) => {};
+  const delayed = () => new Promise<File>((resolve) => { release = resolve; });
+  bridge!.resolve = () => ({ text: "[Board: Shot — out/shot.png, turn 5]", image: delayed });
   dropCard(box, "img");
-  await waitFor(() => expect(box.value).toBe("[Board: Shot — out/shot.png, turn 5] "));
+  fireEvent.change(box, { target: { value: "Please check" } });
+  await act(async () => release(picture("shot.png")));
+  await waitFor(() => expect(box.value).toBe("Please check [Board: Shot — out/shot.png, turn 5] "));
   await screen.findByAltText("shot.png");
   expect(uploads).toEqual([expect.objectContaining({ media_type: "image/png", name: "shot.png" })]);
+
+  dropCard(box, "img");
+  fireEvent.click(screen.getByRole("button", { name: /vf\/other/ }));
+  const otherBox = await screen.findByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  await act(async () => release(picture("late.png")));
+  expect(otherBox.value).toBe("");
+  expect(crossSessionUploads).toBe(0);
+  expect(uploads).toHaveLength(1);
+  expect(screen.queryByAltText("late.png")).toBeNull();
 });
 
 test("at the 4-image limit the text goes in, the picture does not, and a notice says why", async () => {
@@ -109,8 +130,8 @@ test("a session that takes no images still gets the reference text, with a notic
     const [target] = url.split("?");
     if (target === base) return result({ sessions: [{ ...row, images: false }], enabled: true, providers: [] });
     if (target === path) return result({ ...row, images: false });
-    if (target === path + "/events") return result({ events: [] });
-    if (target === path + "/tree") return result({ entries: [] });
+    if (target === path + "/events" || target === otherPath + "/events") return result({ events: [] });
+    if (target === path + "/tree" || target === otherPath + "/tree") return result({ entries: [] });
     throw new Error("Unexpected request " + url);
   });
   const box = await mount();

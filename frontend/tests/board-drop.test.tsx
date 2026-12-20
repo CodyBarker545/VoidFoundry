@@ -215,16 +215,18 @@ test("an image comparison has a slider, both files, and says when Before is the 
 });
 
 test("a text comparison diffs the two /files responses; without before_from the label is plain Before", async () => {
-  filesBody["src/a.ts@t3"] = { type: "text/plain", text: "keep\nold line\nend\n" };
-  filesBody["src/b.ts@t3"] = { type: "text/plain", text: "keep\nnew line\nend\n" };
+  filesBody["src/a.gltf@t3"] = { type: "text/plain", text: '{"buffers":[{"uri":"fixture.bin"}]}\nold line\nend\n' };
+  filesBody["src/b.glb@t3"] = { type: "text/plain", text: '{"images":[{"uri":"https://example.invalid/dummy.png"}]}\nnew line\nend\n' };
   items = [item("cmp", "compare", { title: "Two files", origin: "agent", source: { turn: 1 },
-    content: { before: { path: "src/a.ts", revision: "t3" }, after: { path: "src/b.ts", revision: "t3" } } })];
+    content: { before: { path: "src/a.gltf", revision: "t3" }, after: { path: "src/b.glb", revision: "t3" } } })];
   await mount();
   const diff = await screen.findByTestId("diff");
-  expect(diff.textContent).toContain("-old line\n+new line");
-  expect(diff.textContent).toContain("--- a/src/b.ts");
+  expect(diff.textContent).toContain("-old line");
+  expect(diff.textContent).toContain("+new line");
+  expect(diff.textContent).toContain("--- a/src/b.glb");
+  expect(document.querySelector("model-viewer")).toBeNull();
   expect(calls.filter((c) => c.url.startsWith(F)).map((c) => c.url).sort())
-    .toEqual([`${F}?path=src%2Fa.ts&revision=t3`, `${F}?path=src%2Fb.ts&revision=t3`]);
+    .toEqual([`${F}?path=src%2Fa.gltf&revision=t3`, `${F}?path=src%2Fb.glb&revision=t3`]);
   expect(screen.getByText("Before")).toBeTruthy();
   expect(screen.queryByText(/session start/)).toBeNull();
 });

@@ -29,13 +29,35 @@ export const KIND_ICON: Record<ItemKind, ReactNode> = {
   diff: <FileDiff size={13} />, document: <FileText size={13} />, note: <StickyNote size={13} />, compare: <Columns2 size={13} />,
 };
 // Draco and KTX2 decoders are served from our own build, not the CDN model-viewer defaults to.
-ModelViewerElement.dracoDecoderLocation = "/board-assets/draco/";
-ModelViewerElement.ktx2TranscoderLocation = "/board-assets/basis/";
+const modelDecoders = { dracoDecoderLocation: "/board-assets/draco/", ktx2TranscoderLocation: "/board-assets/basis/" };
+// The installed element reads this configuration every time it constructs a viewer.
+(self as typeof self & { ModelViewerElement?: typeof modelDecoders }).ModelViewerElement = modelDecoders;
+Object.assign(ModelViewerElement, modelDecoders);
 export const NOT_AVAILABLE = "File not available";
 
+function modelHasExternalResources(bytes: ArrayBuffer) {
+  const header = new DataView(bytes);
+  let json = bytes;
+  if (header.byteLength >= 4 && header.getUint32(0, true) === 0x46546c67) {
+    if (header.byteLength < 20 || header.getUint32(4, true) !== 2 || header.getUint32(8, true) !== bytes.byteLength) {
+      throw new Error("Invalid GLB header");
+    }
+    const length = header.getUint32(12, true);
+    if (length % 4 || header.getUint32(16, true) !== 0x4e4f534a || length > header.byteLength - 20) {
+      throw new Error("Invalid GLB JSON chunk");
+    }
+    json = bytes.slice(20, 20 + length);
+  }
+  const model: { buffers?: { uri?: unknown }[]; images?: { uri?: unknown }[] } =
+    JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
+  const external = ({ uri }: { uri?: unknown }) =>
+    uri !== undefined && (typeof uri !== "string" || !/^data:/i.test(uri));
+  return model.buffers?.some(external) || model.images?.some(external);
+}
+
 /** The file bytes of a file-backed item, fetched with the guard header; `missing` while the route is absent. */
-export function useFile(url: string | null, binary: boolean) {
-  const [state, setState] = useState<{ text?: string; blobUrl?: string; missing?: boolean }>({});
+export function useFile(url: string | null, binary: boolean | "model") {
+  const [state, setState] = useState<{ text?: string; blobUrl?: string; missing?: boolean; externalModel?: boolean }>({});
   useEffect(() => {
     if (!url) return;
     const abort = new AbortController();
@@ -45,7 +67,13 @@ export function useFile(url: string | null, binary: boolean) {
       .then(async (r) => {
         if (!r.ok) throw new Error("missing");
         if (binary) {
-          const blob = await r.blob();
+          let blob: Blob;
+          if (binary === "model") {
+            const bytes = await r.arrayBuffer();
+            if (abort.signal.aborted) return;
+            if (modelHasExternalResources(bytes)) { setState({ externalModel: true }); return; }
+            blob = new Blob([bytes]);
+          } else blob = await r.blob();
           // Never create a URL after cleanup: nothing would revoke it.
           if (abort.signal.aborted) return;
           made = URL.createObjectURL(blob);
@@ -189,11 +217,12 @@ export type BodyProps = { item: BoardItem; enlarged?: boolean; fileUrl: string |
 
 function LiveBody({ item, enlarged, fileUrl, diffUrl = null, compareUrls = null }: BodyProps) {
   const backed = isFileBacked(item);
-  const binary = item.kind === "image" || item.kind === "model";
+  const binary = item.kind === "model" ? "model" : item.kind === "image";
   const file = useFile(backed ? fileUrl : null, binary);
   if (backed && file.missing) return <Missing />;
   if (item.kind === "model") {
     if (!backed) return <Missing />;
+    if (file.externalModel) return <p className="bd-missing muted">This model references other files</p>;
     if (!file.blobUrl) return <Loading />;
     return <Model src={file.blobUrl} title={item.title} path={item.content.path} />;
   }
@@ -310,5 +339,3 @@ export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null
       </div>
     </div>, document.body);
 }
-
-

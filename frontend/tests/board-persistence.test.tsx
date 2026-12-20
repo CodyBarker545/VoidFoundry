@@ -66,6 +66,7 @@ const hold: { rev?: number; gate?: Promise<void> } = {}; // a PUT with this base
 const calls: Call[] = [];
 const boards: Record<string, { scene: any[]; viewport: any; revision: number; items: any[] }> = {};
 const stale: Record<string, number> = {}; // how many PUTs to answer 409
+let firstMove: Promise<void> | undefined;
 const tooLarge: Record<string, boolean> = {};
 const res = (status: number, data: unknown = {}) => ({ ok: status < 300, status, json: async () => data, text: async () => "", blob: async () => new Blob() });
 const on = (method: string, sid: string) => calls.filter((c) => c.method === method && c.url.includes(`/${sid}/`));
@@ -96,6 +97,7 @@ beforeAll(() => {
     }
     const id = rest.split("/")[2];
     const found = b.items.find((i) => i.id === id)!;
+    if (sid === "move" && call.body.x === 120) await firstMove;
     Object.assign(found, call.body);
     return res(200, found);
   });
@@ -126,6 +128,9 @@ test("loads the scene and items: each kind has its viewer, hidden items wait, fi
   expect(on("GET", "load")[0].headers).toEqual({ "X-Void-Foundry": "local" });
   // initialData: cards for visible items first, then the human's own elements.
   expect(h.props.initialData.elements.map((e: any) => e.id)).toEqual(["item-note", "item-code", "item-doc", "item-diff", "item-file", "pen"]);
+  expect(h.props.validateEmbeddable("https://example.invalid/video")).toBe(false);
+  expect(h.props.validateEmbeddable("foundry://item/note")).toBe(true);
+  expect(h.props.renderEmbeddable({ link: "https://example.invalid/video" })).toBeTruthy();
   expect(h.props.initialData.elements[0]).toMatchObject({ type: "embeddable", link: "foundry://item/note", x: 10, y: 20, width: 300, height: 200 });
   expect(screen.getByText("Plan")).toBeTruthy();
   expect(screen.getByText(/ship it/).textContent).toBe("ship it\nsoon");
@@ -156,19 +161,26 @@ test("moving a card sends one debounced PATCH with only what changed", async () 
   boards.move = { scene: [], viewport: null, revision: 0, items: [item("a", "note")] };
   await mount("move");
   const moveTo = (x: number, y: number) => change((els) => els.map((e) => (e.id === "item-a" ? { ...e, x, y } : e)));
-  moveTo(50, 20); moveTo(80, 20); moveTo(120, 60);
-  expect(on("PATCH", "move")).toHaveLength(0);
-  await waitFor(() => expect(on("PATCH", "move")).toHaveLength(1));
-  await new Promise((r) => setTimeout(r, 1000)); // over twice the 400 ms item debounce
-  expect(on("PATCH", "move")).toHaveLength(1);
-  expect(on("PATCH", "move")[0]).toMatchObject({ url: base("move") + "/items/a", body: { x: 120, y: 60 } });
+  let release = () => {};
+  firstMove = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    moveTo(50, 20); moveTo(80, 20); moveTo(120, 60);
+    expect(on("PATCH", "move")).toHaveLength(0);
+    await waitFor(() => expect(on("PATCH", "move")).toHaveLength(1));
+    expect(on("PATCH", "move")[0]).toMatchObject({ url: base("move") + "/items/a", body: { x: 120, y: 60 } });
+    moveTo(150, 60);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 500)); });
+    expect(on("PATCH", "move")).toHaveLength(1);
+  } finally { release(); firstMove = undefined; }
+  await waitFor(() => expect(boards.move.items[0]).toMatchObject({ x: 150, y: 60 }));
+  expect(on("PATCH", "move")[1].body).toEqual({ x: 150 });
   // Resizing patches the size; deleting the card in Excalidraw hides the item.
   change((els) => els.map((e) => (e.id === "item-a" ? { ...e, width: 500 } : e)));
-  await waitFor(() => expect(on("PATCH", "move")).toHaveLength(2));
-  expect(on("PATCH", "move")[1].body).toEqual({ width: 500 });
-  change((els) => els.map((e) => (e.id === "item-a" ? { ...e, isDeleted: true } : e)));
   await waitFor(() => expect(on("PATCH", "move")).toHaveLength(3));
-  expect(on("PATCH", "move")[2].body).toEqual({ hidden: true });
+  expect(on("PATCH", "move")[2].body).toEqual({ width: 500 });
+  change((els) => els.map((e) => (e.id === "item-a" ? { ...e, isDeleted: true } : e)));
+  await waitFor(() => expect(on("PATCH", "move")).toHaveLength(4));
+  expect(on("PATCH", "move")[3].body).toEqual({ hidden: true });
   await screen.findByRole("button", { name: /Show hidden \(1\)/ });
 });
 
@@ -194,12 +206,13 @@ test("a stale revision reloads once, keeps the local drawing and saves again, ne
   boards.stale = { scene: [], viewport: null, revision: 1, items: [] };
   stale.stale = 1;
   await mount("stale");
+  boards.stale.scene = [sceneEl("other-tab")];
   change((els) => [...els, sceneEl("mine")]);
   await waitFor(() => expect(on("PUT", "stale")).toHaveLength(2));
   expect(on("GET", "stale")).toHaveLength(2); // opening + the one reload
   expect(on("PUT", "stale").map((c) => c.body.revision)).toEqual([1, 6]);
-  expect(on("PUT", "stale")[1].body.scene.map((e: any) => e.id)).toEqual(["mine"]);
-  expect(boards.stale.scene.map((e: any) => e.id)).toEqual(["mine"]);
+  expect(on("PUT", "stale")[1].body.scene.map((e: any) => e.id)).toEqual(["other-tab", "mine"]);
+  expect(boards.stale.scene.map((e: any) => e.id)).toEqual(["other-tab", "mine"]);
   // Stale twice in a row: one retry, then a message, no third attempt.
   stale.stale = 2;
   change((els) => els.map((e) => (e.id === "mine" ? { ...e, version: 2 } : e)));
@@ -215,14 +228,21 @@ test("a drawing made while the stale retry is saving is kept and saved after it"
   let release = () => {};
   hold.rev = 6; hold.gate = new Promise<void>((r) => { release = r; });
   await mount("race");
+  boards.race.scene = [sceneEl("other-tab")];
   change((els) => [...els, sceneEl("first")]);
   await waitFor(() => expect(on("PUT", "race")).toHaveLength(2)); // 409, then the retry (held on the server)
-  change((els) => [...els, sceneEl("late")]);
+  change((els) => {
+    const first = els.find((el) => el.id === "first");
+    first.version = 2;
+    first.x = 12;
+    return [...els, sceneEl("late")];
+  });
   await new Promise((r) => setTimeout(r, 1700)); // longer than the debounce: its save now waits behind the retry
   release();
   await waitFor(() => expect(on("PUT", "race")).toHaveLength(3));
   expect(on("PUT", "race").map((c) => c.body.revision)).toEqual([1, 6, 7]);
-  expect(on("PUT", "race")[2].body.scene.map((e: any) => e.id)).toEqual(["first", "late"]);
+  expect(on("PUT", "race")[2].body.scene.map((e: any) => e.id)).toEqual(["other-tab", "first", "late"]);
+  expect(on("PUT", "race")[2].body.scene[1]).toMatchObject({ id: "first", version: 2, x: 12 });
   hold.gate = undefined;
 });
 

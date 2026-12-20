@@ -344,10 +344,16 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
     if (selected?.images === false) setError("This session's provider does not accept images, so only the reference was added.");
     else addImages([image]);
   }
+  const composerSession = useMemo(() => ({}), [projectId, id]);
   useEffect(() => {
     if (!bridge) return;
     bridge.addReference = addReference;
-    return () => { if (bridge.addReference === addReference) bridge.addReference = null; };
+    bridge.composerSession = composerSession;
+    return () => {
+      if (bridge.addReference !== addReference) return;
+      bridge.addReference = null;
+      bridge.composerSession = undefined;
+    };
   });
 
   useEffect(() => {

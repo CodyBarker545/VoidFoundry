@@ -11,6 +11,7 @@ export type AddReference = (text: string, image?: File) => void;
 export type BoardReference = { text: string; image?: () => Promise<File | null> };
 export type ReferenceBridge = {
   addReference: AddReference | null;
+  composerSession?: object;
   resolve: ((itemId: string) => BoardReference | null) | null;
 };
 
@@ -26,10 +27,12 @@ export const useReferenceBridge = () => useContext(Context);
 /** Hand a board card to the composer. False when no chat is open to receive it. */
 export async function deliver(bridge: ReferenceBridge | null, reference: BoardReference | null): Promise<boolean> {
   if (!bridge?.addReference || !reference) return false;
+  const session = bridge.composerSession;
+  const composer = bridge.addReference;
   let image: File | null = null;
   try { image = (await reference.image?.()) ?? null; } catch { /* the text still goes in */ }
-  // The composer may have closed while the picture loaded.
-  if (!bridge.addReference) return false;
+  const stillOpen = session ? bridge.composerSession === session : bridge.addReference === composer;
+  if (!stillOpen || !bridge.addReference) return false;
   bridge.addReference(reference.text, image ?? undefined);
   return true;
 }
