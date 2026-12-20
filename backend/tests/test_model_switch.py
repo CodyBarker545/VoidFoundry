@@ -96,6 +96,38 @@ def test_model_can_go_back_to_the_provider_default(switch):
     assert patch(client, url, model=None).json()["model"] is None
 
 
+def test_codex_refuses_clearing_explicit_overrides_and_can_still_turn(switch, monkeypatch):
+    client, base = switch
+
+    class OfflineCodex(Recording, CodexAdapter):
+        @classmethod
+        def list_models(cls):
+            return cls.models
+
+        def apply_settings(self, ctx, changed):
+            assert "mode" not in changed
+            yield from super().apply_settings(ctx, changed)
+
+    monkeypatch.setitem(client.app.state.sessions.adapters, "mock", OfflineCodex)
+    url, _ = create(client, base, mode="plan")
+    assert patch(client, url, model=None, effort=None).status_code == 200
+    assert patch(client, url, model="alpha", effort="high").status_code == 200
+    assert patch(client, url, model="beta").status_code == 200
+    before = client.get(url).json()
+    accepted = audit_rows(client, "workbench.settings")
+    for key in ("model", "effort"):
+        refused = patch(client, url, **{key: None, "mode": "ask"})
+        assert refused.status_code == 409
+        assert refused.json()["detail"]["code"] == "provider_default"
+        assert "Start a new session" in refused.json()["detail"]["detail"]
+        after = client.get(url).json()
+        assert [after[k] for k in ("model", "effort", "mode")] == [before[k] for k in ("model", "effort", "mode")]
+    assert audit_rows(client, "workbench.settings") == accepted
+
+    assert client.post(url + "/messages", json={"text": "still usable"}).json()["outcome"] == "completed"
+    assert OfflineCodex.seen[-1] == ("beta", "high", "plan")
+
+
 @pytest.mark.parametrize("body", [
     dict(model="not-a-model"),
     dict(mode="auto"),            # above the project's ceiling (ask)
@@ -191,13 +223,33 @@ def test_codex_sends_model_and_effort_on_the_next_turn_without_a_relaunch():
     assert turn["params"]["model"] == "gpt-5" and turn["params"]["effort"] == "low"
 
 
-def test_codex_mode_change_resumes_the_same_thread_with_the_new_sandbox():
+@pytest.mark.parametrize(("replay_thread", "replay_turn", "before_reply", "outcome"), [
+    pytest.param("synthetic-thread", "t1", True, "turn.completed", id="same-thread"),
+    pytest.param("wrong-thread", "t1", True, "turn.failed", id="wrong-thread"),
+    pytest.param("synthetic-thread", "", True, "turn.failed", id="invalid-turn-id"),
+    pytest.param("synthetic-thread", "t1", False, "turn.failed", id="after-reply"),
+])
+def test_codex_mode_change_resumes_the_same_thread_with_the_new_sandbox(
+    replay_thread, replay_turn, before_reply, outcome,
+):
     adapter, ctx, worker, _ = setup(CodexAdapter)
-    events(adapter, ctx)
+    assert events(adapter, ctx)[-1].kind == "turn.completed"
     argvs = []
-    frames_ = frames(CodexAdapter)
-    frames_[1]["result"]["approvalPolicy"] = "on-request"
-    frames_[1]["result"]["sandbox"] = {"type": "readOnly"}
+    recorded = frames(CodexAdapter)
+    initialize, resume, turn_reply = recorded[:3]
+    resume["result"].update(approvalPolicy="on-request", sandbox={"type": "readOnly"})
+    turn_reply["result"]["turn"]["id"] = "t2"
+    prior_usage = next(f["params"]["tokenUsage"] for f in recorded
+                       if f.get("method") == "thread/tokenUsage/updated")
+    replay = dict(method="thread/tokenUsage/updated",
+                  params=dict(threadId=replay_thread, turnId=replay_turn, tokenUsage=prior_usage))
+    current_usage = prior_usage | {"total": {k: 2 * v for k, v in prior_usage["total"].items()}}
+    current = dict(method="thread/tokenUsage/updated",
+                   params=dict(threadId="synthetic-thread", turnId="t2", tokenUsage=current_usage))
+    completed = dict(method="turn/completed",
+                     params=dict(threadId="synthetic-thread", turn=dict(id="t2", status="completed")))
+    between = [replay, turn_reply] if before_reply else [turn_reply, replay]
+    frames_ = [initialize, resume, *between, current, completed]
 
     def spawn(ref, argv):
         argvs.append(argv)
@@ -213,6 +265,19 @@ def test_codex_mode_change_resumes_the_same_thread_with_the_new_sandbox():
     start = next(m for m in worker.sent if m.get("method") == "thread/resume")
     assert start["params"]["threadId"] == adapter.thread and start["params"]["approvalPolicy"] == "on-request"
     assert start["params"]["sandbox"] == "read-only"
+
+    ctx.model, ctx.effort = "gpt-5", "low"
+    second_turn = list(adapter.turn(ctx, "synthetic continuation"))
+    turn_request = next(m for m in worker.sent if m.get("method") == "turn/start")
+    assert turn_request["params"]["model"] == "gpt-5" and turn_request["params"]["effort"] == "low"
+    assert second_turn[-1].kind == outcome
+    if outcome == "turn.completed":
+        [context_usage] = [ev.data for ev in second_turn if ev.kind == "context.usage"]
+        assert context_usage["tokens"] == 26
+        [usage] = [ev.data for ev in second_turn if ev.kind == "usage"]
+        assert usage["input_tokens"] == 8 and usage["usage_updates"] == 1
+    else:
+        assert second_turn[-1].data["error"] == "protocol" and worker.killed
 
 
 # ---- review fixes: the CURRENT policy governs, failures are audited, a given resume id survives
