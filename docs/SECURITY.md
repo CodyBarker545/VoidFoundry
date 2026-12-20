@@ -74,3 +74,12 @@ The legacy tool-less mode (whole-file `vf-edits` proposals through the edit gate
 * The worker shares the host kernel through WSL2. A WSL or kernel escape is outside what Void Foundry can test.
 * Content the agent reads (project files, web pages if enabled, attachments) can contain prompt injection. The boundary limits the damage to the disposable workspace, a rejected patch and data sent to the provider.
 * Provider CLIs change between versions. Versions are pinned in the worker and re-tested on upgrade.
+
+## Dependency licence notes
+
+`frontend/package-lock.json` carries no licence field for two packages, so their licence files were read in `node_modules` after `npm ci` (T-FIX-3, 2026-12-20). Both are permissive and need no action.
+
+| Package | Version | Licence | Read from |
+|---|---|---|---|
+| `fuzzy` | 0.1.3 | MIT (Copyright (c) 2012 Matt York); `package.json` names no licence, the text is in the file | `node_modules/fuzzy/LICENSE-MIT` |
+| `khroma` | 2.1.0 | MIT (Copyright (c) 2019-present Fabio Spampinato, Andrew Maney) | `node_modules/khroma/license` |

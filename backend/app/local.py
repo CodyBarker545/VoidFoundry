@@ -191,6 +191,13 @@ class LocalWorker:
         if self.model_routes.keys() - self.registered_commands.keys():
             raise ValueError("model routes require registered commands")
         self.lock = threading.Lock()
+        self._session_locks: dict[str, threading.Lock] = {}
+
+    def session_lock(self, session_id: str) -> threading.Lock:
+        """One lock per session: a session's checkpoint, rewind and discard never overlap, while another
+        session's work (or workspace creation, under `self.lock`) is never blocked by a slow snapshot."""
+        with self.lock:
+            return self._session_locks.setdefault(session_id, threading.Lock())
 
     def status(self) -> WorkerStatus:
         ok = shutil.which("git") is not None
@@ -319,7 +326,7 @@ class LocalWorker:
     # ------------------------------------------------------------ checkpoints (T-WB-1)
     def checkpoint(self, ref, label) -> str:
         path = Path(ref.path)
-        with self.lock:
+        with self.session_lock(ref.session_id):
             verify_worktree(path, ref.project_id, ref.session_id, ref.branch, self._root(ref))
             return snapshot(path, ref.session_id, label)
 
@@ -327,7 +334,7 @@ class LocalWorker:
         return changed_count(Path(ref.path), old_tree, new_tree)
 
     def restore(self, ref, tree, deny=()) -> tuple[int, int]:
-        with self.lock:
+        with self.session_lock(ref.session_id):
             return restore_tree(Path(ref.path), tree, project_id=ref.project_id, session_id=ref.session_id,
                                 branch=ref.branch, project_root=self.roots.get(ref.project_id), deny=tuple(deny))
 
@@ -395,7 +402,7 @@ class LocalWorker:
             drop_checkpoints(root, ref.session_id)
         except (OSError, GitError, subprocess.SubprocessError):
             pass  # a leftover ref only pins objects; the worktree and branch are still removed
-        with self.lock:
+        with self.session_lock(ref.session_id), self.lock:
             # Junctions (asset links, or any an agent made) are unlinked first, so nothing below
             # can follow them into live folders.
             if path.is_dir():
@@ -460,7 +467,9 @@ class RestoreUndone(RestoreFailed):
 
 
 def _index_git(args, *, cwd, index, input=None, timeout=300) -> bytes:
-    proc = subprocess.run(["git", *safe_args(), *args], cwd=cwd, env={**git_env(), "GIT_INDEX_FILE": str(index)},
+    # --no-replace-objects: a replacement ref must not change what a checkpoint or rewind reads or writes.
+    proc = subprocess.run(["git", *safe_args(), "--no-replace-objects", *args], cwd=cwd,
+                          env={**git_env(), "GIT_INDEX_FILE": str(index)},
                           input=input, capture_output=True, timeout=timeout,
                           creationflags=subprocess.CREATE_NO_WINDOW)
     if proc.returncode != 0:
@@ -496,7 +505,8 @@ def snapshot(path: Path, session_id: str, label) -> str:
 def changed_count(path: Path, old_tree: str, new_tree: str) -> int:
     if not (REV.fullmatch(old_tree) and REV.fullmatch(new_tree)):
         raise ValueError("invalid tree")
-    out = git_bytes(["diff-tree", "-r", "--name-only", "--no-renames", "-z", old_tree, new_tree], cwd=path)
+    out = git_bytes(["--no-replace-objects", "diff-tree", "-r", "--name-only", "--no-renames", "-z", old_tree, new_tree],
+                    cwd=path)
     return len([name for name in out.split(b"\0") if name])
 
 
@@ -685,7 +695,8 @@ def restore_tree(path: Path, tree: str, *, project_id: str, session_id: str, bra
     try:
         root = path.resolve()
         current = snapshot_tree(path)
-        raw = git_bytes(["diff-tree", "-r", "--name-status", "--no-renames", "-z", current, tree], cwd=path)
+        raw = git_bytes(["--no-replace-objects", "diff-tree", "-r", "--name-status", "--no-renames", "-z", current, tree],
+                        cwd=path)
         fields = raw.decode("utf-8", errors="surrogateescape").split("\0")
         pairs = [(fields[i][:1], fields[i + 1]) for i in range(0, len(fields) - 1, 2)]
         removed = [rel for status, rel in pairs if status == "D"]

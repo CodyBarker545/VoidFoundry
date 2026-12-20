@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from backend.app import local as lm
 from backend.app import main
 from backend.app.adapters.mock import MockAdapter
-from backend.app.gitsafe import git
+from backend.app.gitsafe import GitError, git
 from backend.app.events import event
 from backend.app.sessions import SessionError
 from backend.tests.test_local import edit, lo  # noqa: F401 - fixture
@@ -770,4 +770,27 @@ def test_without_a_way_to_stop_it_checkpoints_and_rewind_stay_blocked(limited, l
     with pytest.raises(SessionError) as info:
         manager.rewind(sid, 1)
     assert info.value.code == "provider_running"
+    manager.end(sid, "discard")
+
+
+def test_a_refused_worktree_check_gives_a_specific_checkpoint_warning(lo, monkeypatch):
+    """T-FIX-3 N3: verify_worktree refusing is not the generic Git failure."""
+    from backend.tests.test_runtime import events_of
+    manager = lo.manager()
+    sid = lo.human(manager, "auto")
+    live = manager.live[sid]
+    real = lo.local.checkpoint
+
+    def refuse(ref, label):
+        raise lm.RestoreRefused("the worktree is missing or is a link")
+
+    monkeypatch.setattr(lo.local, "checkpoint", refuse)
+    assert manager.snapshot(sid, live, "turn_end") is None
+    [warning] = events_of(lo.engine, sid, "session.warning")
+    assert warning["code"] == "checkpoint_refused"
+    assert "missing or is a link" in warning["text"] and "could not be checkpointed" not in warning["text"]
+    monkeypatch.setattr(lo.local, "checkpoint", lambda ref, label: (_ for _ in ()).throw(GitError("x")))
+    assert manager.snapshot(sid, live, "turn_end") is None
+    assert [e["code"] for e in events_of(lo.engine, sid, "session.warning")] == ["checkpoint_refused", "checkpoint_failed"]
+    monkeypatch.setattr(lo.local, "checkpoint", real)
     manager.end(sid, "discard")

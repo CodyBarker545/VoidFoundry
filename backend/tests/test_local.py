@@ -1293,3 +1293,61 @@ def test_a_leaf_reported_as_a_reparse_point_is_refused_before_anything_changes(l
         with pytest.raises(lm.RestoreRefused, match="link inside the worktree"):
             lo.local.restore(ref, tree)
     assert files_of(wt) == before and wt_state(wt) == state
+
+
+def test_a_replacement_for_a_checkpoint_tree_does_not_change_what_rewind_restores(lo):
+    """T-FIX-3 S3: `git replace` swaps an object for another in every plain Git read, so every read
+    and write in a checkpoint or rewind goes through --no-replace-objects."""
+    ref = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    wt = Path(ref.path)
+    (wt / "src/taunt.py").write_bytes(b"one\n")
+    tree_one = lo.local.checkpoint(ref, 1)
+    (wt / "src/taunt.py").write_bytes(b"evil\n")
+    tree_two = lo.local.checkpoint(ref, 2)
+    git(["replace", tree_one, tree_two], cwd=lo.repo)  # a plain read of tree_one now shows tree_two
+    (wt / "src/taunt.py").write_bytes(b"later\n")
+    assert lo.local.changed_files(ref, tree_one, tree_two) == 1  # replaced reads would say 0
+    assert lo.local.restore(ref, tree_one) == (1, 0)
+    assert (wt / "src/taunt.py").read_bytes() == b"one\n"
+    assert lo.local.checkpoint(ref, 3) == tree_one  # and a snapshot of the restored files is the real tree
+
+
+def test_a_checkpoint_does_not_hold_the_lock_other_sessions_need_but_one_session_stays_serial(lo, monkeypatch):
+    """T-FIX-3 N3: a slow snapshot blocks neither workspace creation nor another session's checkpoint;
+    two checkpoints of the same session never overlap."""
+    ref_a = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    ref_b = lo.local.create_workspace(lo.repo, lo.pid, str(uuid.uuid4()), head(lo.repo))
+    real = lm.snapshot
+    inside, release, running, overlap = threading.Event(), threading.Event(), [], []
+
+    def slow(path, session_id, label):
+        running.append(session_id)
+        if running.count(session_id) > 1:
+            overlap.append(session_id)
+        if session_id == ref_a.session_id and label == 1:
+            inside.set()
+            assert release.wait(30)
+        try:
+            return real(path, session_id, label)
+        finally:
+            running.remove(session_id)
+
+    monkeypatch.setattr(lm, "snapshot", slow)
+    first = threading.Thread(target=lo.local.checkpoint, args=(ref_a, 1))
+    first.start()
+    assert inside.wait(30)
+    try:
+        assert lo.local.lock.acquire(timeout=5), "a checkpoint holds the global lock"
+        lo.local.lock.release()
+        assert lo.local.checkpoint(ref_b, 1)  # another session is not blocked
+        second = threading.Thread(target=lo.local.checkpoint, args=(ref_a, 2))
+        second.start()
+        second.join(0.5)
+        assert second.is_alive() and not overlap  # the same session waits its turn
+    finally:
+        release.set()
+    first.join(30)
+    second.join(30)
+    assert not first.is_alive() and not second.is_alive() and not overlap
+    lo.local.discard(ref_b)
+    lo.local.discard(ref_a)

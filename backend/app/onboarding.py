@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from collections import Counter
 from pathlib import Path, PureWindowsPath
 from typing import Literal, NamedTuple
@@ -124,6 +125,8 @@ HIDDEN_NAMES = {"championsinsight"}
 MARKERS = ("README.md", "package.json", "pyproject.toml", "project.godot")
 FILE_CAP = 100000
 BIG_FILE = 50 * 1024 * 1024
+HASH_TOTAL = 512 * 1024 * 1024  # bytes the preview/register hashing pass may read in all
+HASH_SECONDS = 60  # time the hashing pass may take
 LISTED = 50
 GITIGNORE = "__pycache__/\nnode_modules/\n.venv/\n*.log\n.env\n"
 # State conflicts answer 409; everything else a refusal returns is 422.
@@ -215,7 +218,19 @@ def blob_ids(raw: bytes) -> tuple[str, ...]:
     return (exact, oid(raw.replace(b"\r\n", b"\n"))) if b"\r\n" in raw else (exact,)
 
 
-def first_commit_file(root: Path, rel: str, bind: bool) -> FirstCommitFile:
+class HashBudget:
+    """Total bytes and time for one hashing pass over a folder."""
+
+    def __init__(self):
+        self.left, self.deadline = HASH_TOTAL, time.monotonic() + HASH_SECONDS
+
+    def spend(self, size):
+        self.left -= size
+        if self.left < 0 or time.monotonic() > self.deadline:
+            raise Refusal("too_large", "The folder is too large to check for a first commit.")
+
+
+def first_commit_file(root: Path, rel: str, bind: bool, budget: HashBudget | None = None) -> FirstCommitFile:
     path = root / rel
     try:
         info = path.lstat()
@@ -223,6 +238,8 @@ def first_commit_file(root: Path, rel: str, bind: bool) -> FirstCommitFile:
         if bind and not refusable(rel) and info.st_size <= BIG_FILE:
             checked(path)
             if stat.S_ISREG(info.st_mode):
+                if budget is not None:
+                    budget.spend(info.st_size)
                 with path.open("rb") as source:
                     raw = source.read(BIG_FILE + 1)
                 if len(raw) <= BIG_FILE:
@@ -253,7 +270,8 @@ def listing(root, apply_default, bind):
     if code != 0:
         raise Refusal("git_failed", "Git could not list the folder's files.")
     names = sorted({f.rstrip("/") for f in out.split("\0") if f})
-    return [first_commit_file(root, rel, bind) for rel in names[:FILE_CAP]], len(names) > FILE_CAP
+    budget = HashBudget()
+    return [first_commit_file(root, rel, bind, budget) for rel in names[:FILE_CAP]], len(names) > FILE_CAP
 
 
 def flagged(entries):
@@ -288,7 +306,8 @@ def pick_marker(root, template_marker):
 
 
 def common_dir(root):
-    """Resolved `git rev-parse --git-common-dir` of a folder, read-only; None if it is no repository."""
+    """Resolved `git rev-parse --git-common-dir` of a folder, read-only; None if it is no repository
+    (or Git could not answer: see `is_foundry`, which tells the two apart)."""
     out = readiness.probe(root, ["rev-parse", "--git-common-dir"])
     try:
         return None if out is None else os.path.normcase(str((Path(root) / out.strip()).resolve(strict=True)))
@@ -297,18 +316,32 @@ def common_dir(root):
 
 
 def root_commits(root):
+    """The first commits of a repository; None when Git could not answer (so callers fail closed)."""
     out = readiness.probe(root, ["rev-list", "--max-parents=0", "--all"])
-    return set(out.split()) if out else set()
+    return None if out is None else set(out.split())
 
 
 def is_foundry(root):
-    """A worktree of this checkout, or an independent clone of it (they share their first commits)."""
+    """A worktree of this checkout, or an independent clone of it (they share their first commits).
+    Fails closed: a probe that times out or errors on a real repository, and a shallow repository
+    (its boundary commits look like roots, so no shared root can be proven), count as Foundry."""
     ours = common_dir(projects.ROOT)
     if ours is None:
         return False
     if common_dir(root) == ours:
         return True
-    return bool(root_commits(projects.ROOT) & root_commits(root))
+    code, _ = readiness.run(root, ["rev-parse", "--git-common-dir"])
+    if code == -1:
+        return True  # timeout or unreadable: identity unknown
+    if code != 0:
+        return False  # not a repository at all; git_invalid reports it
+    shallow = readiness.probe(root, ["rev-parse", "--is-shallow-repository"])
+    if shallow is None or shallow.strip() != "false":
+        return True
+    ours_roots, theirs = root_commits(projects.ROOT), root_commits(root)
+    if ours_roots is None or theirs is None:
+        return True
+    return bool(ours_roots & theirs)
 
 
 def examine(session, state, data):
@@ -377,7 +410,13 @@ def examine(session, state, data):
     else:
         # What the first commit would contain, by the folder's own ignore rules.
         write_ignore = not os.path.lexists(root / ".gitignore")
-        entries, truncated = listing(root, apply_default=write_ignore, bind=data.init_git)
+        try:
+            entries, truncated = listing(root, apply_default=write_ignore, bind=data.init_git)
+        except Refusal as exc:
+            if exc.code != "too_large":
+                raise
+            problems.append("too_large")  # more to hash than the budget allows: refused, not guessed
+            return facts
         facts["entries"], files = entries, [entry.path for entry in entries]
         if data.init_git and write_ignore:
             facts["generated"][".gitignore"] = generated_blob_ids(GITIGNORE)

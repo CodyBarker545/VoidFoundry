@@ -286,3 +286,61 @@ def test_the_board_tool_is_off_when_the_operator_already_has_that_name(home, tmp
     assert started(work)[0].board
     (home / ".claude.json").write_text(json.dumps({"mcpServers": [1], "projects": {"x": 5, str(work): None}}))
     assert started(work)[0].board
+
+
+def _reference_too_deep(raw):
+    """The per-byte scan the adapter used before T-FIX-3 (the oracle for the fast check)."""
+    depth, quoted, escaped = 0, False, False
+    for byte in raw:
+        if quoted:
+            quoted, escaped = (byte != 0x22 or escaped) and True, (byte == 0x5C and not escaped)
+        elif byte == 0x22:
+            quoted = True
+        elif byte in (0x5B, 0x7B):
+            depth += 1
+            if depth > 64:
+                return True
+        elif byte in (0x5D, 0x7D):
+            depth -= 1
+    return False
+
+
+DEEP_CASES = {
+    "64 arrays": b"[" * 64 + b"]" * 64,
+    "65 arrays": b"[" * 65 + b"]" * 65,
+    "65 mixed": b'{"a":[' * 33 + b"]}" * 33,
+    "64 mixed": b'{"a":[' * 32 + b"]}" * 32,
+    "siblings": b"[]" * 500,
+    "siblings then deep": b"[]" * 500 + b"[" * 65 + b"]" * 65,
+    "brackets in strings": b'{"a":"' + b"[" * 200 + b'"}',
+    "escaped quote": b'{"a":"\\"' + b"[" * 200 + b'"}',
+    "escaped backslash then quote": b'["\\\\"' + b"[" * 70 + b"]" * 70 + b"]",
+    "unterminated string": b'{"a":"' + b"[" * 200,
+    "unclosed": b"[" * 65,
+    "unclosed 64": b"[" * 64 + b"{}" * 10,
+    "closers first": b"]" * 100 + b"[" * 64,
+}
+
+
+@pytest.mark.parametrize("name", sorted(DEEP_CASES))
+def test_too_deep_agrees_with_the_byte_scan_and_keeps_the_limit(name):
+    from backend.app.adapters import claude as claude_adapter
+    raw = DEEP_CASES[name]
+    assert claude_adapter._too_deep(raw) is _reference_too_deep(raw)
+    assert claude_adapter._too_deep(DEEP_CASES["64 arrays"]) is False
+    assert claude_adapter._too_deep(DEEP_CASES["65 arrays"]) is True
+
+
+@pytest.mark.parametrize("shape", ["flat", "small nested", "all openers", "deep object"])
+def test_a_large_config_is_checked_in_well_under_two_seconds(shape):
+    import time
+    from backend.app.adapters import claude as claude_adapter
+    size = 15 * 1024 * 1024
+    raw = {"flat": b'["x",' * 1 + b'"x",' * (size // 4) + b"0]",
+           "small nested": b"[" + b"[1]," * (size // 4) + b"0]",
+           "all openers": b"[" * size,
+           "deep object": b'{"a":' * (size // 5) + b"0" + b"}" * (size // 5)}[shape]
+    started_at = time.perf_counter()
+    result = claude_adapter._too_deep(raw)
+    assert time.perf_counter() - started_at < 2
+    assert result is (shape in ("all openers", "deep object"))
