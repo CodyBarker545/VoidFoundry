@@ -48,7 +48,11 @@
   background: #1c1b25; border-bottom: 1px solid #2a2935; font-size: 12px; user-select: none;
 }
 .bd-kind-icon { display: inline-flex; color: #c9adff; }
-.bd-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bd-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 60px; flex: 1 1 60px; }
+/* The kind chip gives way before the title does: on a narrow header it goes. */
+.bd-titlebar { container-type: inline-size; }
+@container (max-width: 380px) { .bd-titlebar > .bd-kind { display: none; } }
+.bd-kind, .bd-turn, .bd-agent { flex: 0 0 auto; }
 .bd-kind { color: #c9adff; background: #2b2140; border-radius: 4px; padding: 1px 6px; font-size: 11px; white-space: nowrap; }
 .bd-hint { color: #a5a2b6; margin-left: auto; }
 .bd-btn {

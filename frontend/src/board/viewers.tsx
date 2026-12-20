@@ -5,7 +5,7 @@ import "@git-diff-view/react/styles/diff-view.css";
 import { Component, useCallback, useEffect,useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
-  Box, ChevronsDown, ChevronsUp, Code, Columns2, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon, Layers,
+  Box, ChevronsDown, ChevronsUp, Code, Columns2, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon,
   Maximize2, MessageSquarePlus, Minus, Plus, StickyNote, X,
 } from "lucide-react";
 import Markdown from "../Markdown";
@@ -361,12 +361,13 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
       <div className="bd-titlebar" title={itemPath(item)}
         onContextMenu={onLayer ? (e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY }); } : undefined}>
         <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[item.kind]}</span>
-        <span className="bd-title">{item.title}</span>
+        <span className="bd-title" title={item.title}>{item.title}</span>
         {turn && <span className="bd-turn">{turn}</span>}
         <AgentBadge item={item} />
         <span className="bd-kind">{KIND_LABEL[item.kind]}</span>
-        {onSend && <span className="bd-grip bd-first" draggable role="img" aria-label={`Drag ${item.title} to the chat`} title="Drag to the chat"
+        {onSend && <span className="bd-grip bd-first" draggable role="img" aria-label={`Drag ${item.title} to the chat`} title="Drag to the chat; click for layer order"
           onPointerDown={(e) => e.stopPropagation()}
+          onClick={onLayer ? (e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 2 }); } : undefined}
           onDragStart={(e) => { e.dataTransfer.setData(ITEM_DRAG_TYPE, item.id); e.dataTransfer.effectAllowed = "copy"; }}><GripVertical size={12} /></span>}
         {onSend && <button type="button" className="bd-btn" aria-label={`Send ${item.title} to chat`} title="Send to chat"
           onPointerDown={(e) => e.stopPropagation()} onClick={onSend}><MessageSquarePlus size={12} /></button>}
@@ -374,9 +375,6 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
           onPointerDown={(e) => e.stopPropagation()} onClick={onHistory}><HistoryIcon size={12} /></button>}
         <button type="button" className={"bd-btn" + (onSend || onHistory ? "" : " bd-first")} aria-label={`Enlarge ${item.title}`} title="Enlarge"
           onPointerDown={(e) => e.stopPropagation()} onClick={onEnlarge}><Maximize2 size={12} /></button>
-        {onLayer && <button type="button" className="bd-btn" aria-label={`Layer order of ${item.title}`} title="Layer order" aria-haspopup="menu"
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 2 }); }}><Layers size={12} /></button>}
         <button type="button" className="bd-btn" aria-label={minLabel} title={minimized ? "Expand" : "Minimize"} aria-pressed={minimized}
           onPointerDown={(e) => e.stopPropagation()} onClick={onMinimize}>{minimized ? <Plus size={12} /> : <Minus size={12} />}</button>
         {onClose && <button type="button" className="bd-btn" aria-label={`Close ${item.title}`} title="Close"
