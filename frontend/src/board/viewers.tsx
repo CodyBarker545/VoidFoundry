@@ -2,9 +2,12 @@
 import { ModelViewerElement } from "@google/model-viewer";
 import { DiffModeEnum, DiffView } from "@git-diff-view/react";
 import "@git-diff-view/react/styles/diff-view.css";
-import { Component, useEffect, useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
+import { Component, useCallback, useEffect,useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Box, Columns2, EyeOff, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon, Maximize2, MessageSquarePlus, StickyNote, X, Code } from "lucide-react";
+import {
+  Box, ChevronsDown, ChevronsUp, Code, Columns2, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon, Layers,
+  Maximize2, MessageSquarePlus, Minus, Plus, StickyNote, X,
+} from "lucide-react";
 import Markdown from "../Markdown";
 import { isAgentPost, isFileBacked, itemPath, type BoardItem, type ItemKind } from "./api";
 import { unifiedDiff } from "./diff";
@@ -279,14 +282,43 @@ export function Body({ children }: { children: ReactNode }) {
 const turnLabel = (item: BoardItem) => ((item.origin === "auto" || item.origin === "agent") && item.source.turn != null ? `Turn ${item.source.turn}` : null);
 const AgentBadge = ({ item }: { item: BoardItem }) => (isAgentPost(item) ? <span className="bd-agent" title="The agent put this on the board">Posted by agent</span> : null);
 
-export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, onEnlarge, onHide, onClose, onSend, onHistory }: {
+export type LayerOp = "front" | "forward" | "backward" | "back";
+const LAYER_OPS: [LayerOp, string][] = [["front", "Bring to front"], ["forward", "Bring forward"], ["backward", "Send backward"], ["back", "Send to back"]];
+
+/** The layer menu: fixed to the page (the card clips its own overflow). Closes on a pick, Esc or a press elsewhere. */
+function LayerMenu({ at, title, onPick, onClose }: { at: { x: number; y: number }; title: string; onPick: (op: LayerOp) => void; onClose: () => void }) {
+  useEffect(() => {
+    const away = (e: Event) => { if (!(e.target as HTMLElement | null)?.closest?.(".bd-layer-menu")) onClose(); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
+    document.addEventListener("pointerdown", away, true);
+    window.addEventListener("keydown", key, true);
+    return () => { document.removeEventListener("pointerdown", away, true); window.removeEventListener("keydown", key, true); };
+  }, [onClose]);
+  return createPortal(
+    <div className="bd-layer-menu" role="menu" aria-label={`Layer order of ${title}`} style={{ left: at.x, top: at.y }}
+      onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
+      {LAYER_OPS.map(([op, label]) => <button key={op} type="button" role="menuitem"
+        onClick={() => { onPick(op); onClose(); }}>{op === "front" || op === "forward" ? <ChevronsUp size={12} /> : <ChevronsDown size={12} />}{label}</button>)}
+    </div>, document.body);
+}
+
+export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fresh, minimized = false, onEnlarge, onMinimize, onClose, onSend, onHistory, onLayer, onFront }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; fresh?: boolean;
-  onEnlarge: () => void; onHide: () => void; onClose?: () => void; onSend?: () => void; onHistory?: () => void;
+  /** Collapsed to its header bar (the card stays where it is). */
+  minimized?: boolean;
+  onEnlarge: () => void; onMinimize: () => void; onClose?: () => void; onSend?: () => void; onHistory?: () => void;
+  /** Change this card's place in the stack; `onFront` is a press on the card (it comes to the front). */
+  onLayer?: (op: LayerOp) => void; onFront?: () => void;
 }) {
   const turn = turnLabel(item);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  const minLabel = (minimized ? "Expand " : "Minimize ") + item.title;
   return (
-    <div className={"bd-card" + (fresh ? " bd-fresh" : "")} data-item-id={item.id}>
-      <div className="bd-titlebar" title={itemPath(item)}>
+    <div className={"bd-card" + (fresh ? " bd-fresh" : "") + (minimized ? " bd-minimized" : "")} data-item-id={item.id}
+      onPointerDownCapture={onFront}>
+      <div className="bd-titlebar" title={itemPath(item)}
+        onContextMenu={onLayer ? (e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY }); } : undefined}>
         <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[item.kind]}</span>
         <span className="bd-title">{item.title}</span>
         {turn && <span className="bd-turn">{turn}</span>}
@@ -301,12 +333,16 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
           onPointerDown={(e) => e.stopPropagation()} onClick={onHistory}><HistoryIcon size={12} /></button>}
         <button type="button" className={"bd-btn" + (onSend || onHistory ? "" : " bd-first")} aria-label={`Enlarge ${item.title}`} title="Enlarge"
           onPointerDown={(e) => e.stopPropagation()} onClick={onEnlarge}><Maximize2 size={12} /></button>
-        <button type="button" className="bd-btn" aria-label={`Hide ${item.title}`} title="Hide"
-          onPointerDown={(e) => e.stopPropagation()} onClick={onHide}><EyeOff size={12} /></button>
+        {onLayer && <button type="button" className="bd-btn" aria-label={`Layer order of ${item.title}`} title="Layer order" aria-haspopup="menu"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setMenu({ x: r.left, y: r.bottom + 2 }); }}><Layers size={12} /></button>}
+        <button type="button" className="bd-btn" aria-label={minLabel} title={minimized ? "Expand" : "Minimize"} aria-pressed={minimized}
+          onPointerDown={(e) => e.stopPropagation()} onClick={onMinimize}>{minimized ? <Plus size={12} /> : <Minus size={12} />}</button>
         {onClose && <button type="button" className="bd-btn" aria-label={`Close ${item.title}`} title="Close"
           onPointerDown={(e) => e.stopPropagation()} onClick={onClose}><X size={12} /></button>}
       </div>
-      <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} /></Body>
+      {!minimized && <Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} /></Body>}
+      {menu && onLayer && <LayerMenu at={menu} title={item.title} onPick={onLayer} onClose={closeMenu} />}
     </div>
   );
 }

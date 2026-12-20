@@ -293,19 +293,19 @@ test("a card restored while a poll was in flight survives that poll\u2019s older
   expect(cardsShown()).toEqual(["a"]);
 });
 
-test("Hide and Show hidden still work next to Close", async () => {
-  open = [item("a")];
+test("items hidden before Minimize existed stay restorable next to Close", async () => {
+  open = [item("a", { hidden: true })];
   await mount();
-  fireEvent.click(screen.getByRole("button", { name: "Hide a title" }));
-  await waitFor(() => expect(cardsShown()).toEqual([]));
+  expect(cardsShown()).toEqual([]);
   fireEvent.click(await screen.findByRole("button", { name: "Show hidden (1)" }));
   fireEvent.click(screen.getByRole("button", { name: "Show a title" }));
   await waitFor(() => expect(cardsShown()).toEqual(["a"]));
   await waitFor(() => expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ hidden: false }]));
   expect(screen.queryByRole("button", { name: /^Closed \(/ })).toBeNull();
-  // Close sits after Hide in the header.
+  // Close sits after Minimize in the header, and there is no Hide.
   const buttons = within(document.querySelector(".bd-titlebar") as HTMLElement).getAllByRole("button").map((b) => b.getAttribute("aria-label"));
-  expect(buttons.slice(-2)).toEqual(["Hide a title", "Close a title"]);
+  expect(buttons.slice(-2)).toEqual(["Minimize a title", "Close a title"]);
+  expect(buttons.some((b) => /^Hide /.test(b ?? ""))).toBe(false);
 });
 
 test("the scene save never includes cards, closed or open, and sends nothing for a close", async () => {
