@@ -13,6 +13,7 @@ import re
 import logging
 import subprocess
 import tempfile
+import threading
 from email.message import Message
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -438,7 +439,7 @@ class UploadStorage:
 
 
 MAX_IMAGE_PIXELS = 50_000_000  # width x height, read from the header before anything is decoded
-MAX_FRAME_PIXELS = 200_000_000  # all frames of an animation together
+MAX_FRAME_PIXELS = 50_000_000  # all frames of an animation together: the same cap as a still
 IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/gif": "GIF", "image/webp": "WEBP"}
 
 
@@ -458,12 +459,18 @@ def clean_image(media: str, raw: bytes) -> bytes:
             if count > 1:
                 if image.size[0] * image.size[1] * count > MAX_FRAME_PIXELS:
                     raise UploadError(413, "too_many_pixels")
-                frames = [f.copy() for f in ImageSequence.Iterator(image)]
-                options = dict(save_all=True, append_images=frames[1:], loop=image.info.get("loop", 0),
-                               duration=[f.info.get("duration", 100) for f in frames])
+                durations = []  # a first pass reads timings only; the frames are copied one at a time below
+                for number in range(count):
+                    image.seek(number)
+                    durations.append(image.info.get("duration", 100))
+                image.seek(0)
+                each = (frame.copy() for frame in ImageSequence.Iterator(image))
+                first = next(each)
+                options = dict(save_all=True, append_images=each, loop=image.info.get("loop", 0),
+                               duration=durations)
                 if kind == "WEBP":
                     options["lossless"] = True
-                frames[0].save(out, kind, **options)
+                first.save(out, kind, **options)
                 return out.getvalue()
             image.load()
             upright = ImageOps.exif_transpose(image)
@@ -642,6 +649,12 @@ def router(engine):
         return Response(text, headers={**FILE_HEADERS, "Content-Type": "text/plain; charset=utf-8"})
 
     # No finite_json here: that dependency reads the whole body as JSON, and this body is a file.
+    locks, locks_guard = {}, threading.Lock()
+
+    def session_lock(session_id: str) -> threading.Lock:
+        with locks_guard:
+            return locks.setdefault(session_id, threading.Lock())
+
     uploads = APIRouter(prefix="/api/projects/{project_id}/sessions/{session_id}/board/uploads",
                         dependencies=[Depends(guard)])
 
@@ -669,26 +682,27 @@ def router(engine):
         name = name[:200]
         sha = attachments.digest(data)
         storage = UploadStorage(engine, session_id)
-        with Session(engine) as s:
-            check(request, s, project_id, session_id)
-            rows = list(s.scalars(select(db.BoardItem).filter_by(session_id=session_id)))
-            used = [i.content for i in rows if isinstance(i.content, dict) and "upload" in i.content]
-            total = sum(c.get("bytes", 0) for c in used if isinstance(c.get("bytes"), int))
-            if len(rows) >= MAX_ITEMS or len(used) >= MAX_UPLOADS or total + len(data) > MAX_UPLOAD_TOTAL:
-                raise UploadError(409, "too_many")
-            storage.save(sha, media, data)
-            right = max((i.x + i.width for i in rows), default=None)
-            kind = UPLOAD_TYPES[media][1]
-            width = 360 if kind in ("image", "model") else 400
-            row = db.BoardItem(
-                session_id=session_id, kind=kind, title=name, origin="human",
-                source=dict(turn=None, prompt=None, path=None, revision=None),
-                content=dict(upload=sha, media_type=media, name=name, bytes=len(data)),
-                x=fields.get("x", 0.0 if right is None else right + GAP), y=fields.get("y", 0.0),
-                width=width, height=CARD_HEIGHT, z=max((i.z for i in rows), default=-1) + 1, hidden=False)
-            s.add(row)
-            s.commit()
-            return item_view(row)
+        with session_lock(session_id):  # count, store and insert as one step: two uploads cannot both take the last slot
+            with Session(engine) as s:
+                check(request, s, project_id, session_id)
+                rows = list(s.scalars(select(db.BoardItem).filter_by(session_id=session_id)))
+                used = [i.content for i in rows if isinstance(i.content, dict) and "upload" in i.content]
+                total = sum(c.get("bytes", 0) for c in used if isinstance(c.get("bytes"), int))
+                if len(rows) >= MAX_ITEMS or len(used) >= MAX_UPLOADS or total + len(data) > MAX_UPLOAD_TOTAL:
+                    raise UploadError(409, "too_many")
+                storage.save(sha, media, data)
+                right = max((i.x + i.width for i in rows), default=None)
+                kind = UPLOAD_TYPES[media][1]
+                width = 360 if kind in ("image", "model") else 400
+                row = db.BoardItem(
+                    session_id=session_id, kind=kind, title=name, origin="human",
+                    source=dict(turn=None, prompt=None, path=None, revision=None),
+                    content=dict(upload=sha, media_type=media, name=name, bytes=len(data)),
+                    x=fields.get("x", 0.0 if right is None else right + GAP), y=fields.get("y", 0.0),
+                    width=width, height=CARD_HEIGHT, z=max((i.z for i in rows), default=-1) + 1, hidden=False)
+                s.add(row)
+                s.commit()
+                return item_view(row)
 
     @uploads.post("", status_code=201)
     async def upload(request: Request, project_id: str, session_id: str):

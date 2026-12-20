@@ -247,3 +247,47 @@ def test_per_session_caps(rig):
                            x=0, y=0, width=100, height=100, z=0, hidden=False))
     assert send(rig, "text/plain", "fits.txt", b"abc", session="bytes").status_code == 201
     assert send(rig, "text/plain", "over.txt", b"a", session="bytes").status_code == 409
+
+
+def test_an_animation_counts_all_its_frames_against_the_pixel_cap(rig):
+    out = io.BytesIO()
+    frames = [Image.new("L", (4000, 3000), 40 * n) for n in range(5)]  # 12 MP each: 60 MP in all, a few KiB
+    frames[0].save(out, "GIF", save_all=True, append_images=frames[1:], duration=50, loop=0)
+    assert len(out.getvalue()) < 1_000_000
+    r = send(rig, "image/gif", "long.gif", out.getvalue())
+    assert r.status_code == 413 and r.json()["detail"]["code"] == "too_many_pixels"
+
+
+def test_the_last_slot_goes_to_exactly_one_of_many_concurrent_uploads(rig, monkeypatch):
+    import threading
+    import time
+    save = boards.UploadStorage.save
+    monkeypatch.setattr(boards.UploadStorage, "save", lambda *a: (time.sleep(0.3), save(*a))[1])  # widen the race
+    engine = rig["engine"]
+    with Session(engine) as s:  # a session of this project, not used by the other tests
+        row = db.AgentSession(project_id=rig["pid"], driver="human", provider="mock", mode="edit", state="active",
+                              base_revision="b", policy_hash="p")
+        s.add(row)
+        s.commit()
+        sid = row.id
+        for n in range(boards.MAX_UPLOADS - 1):
+            s.add(db.BoardItem(session_id=sid, kind="document", title=f"u{n}", origin="human", source={},
+                               content=dict(upload=f"{n:064x}", media_type="text/plain", name="u", bytes=1),
+                               x=0, y=0, width=100, height=100, z=n, hidden=False))
+        s.commit()
+    gate, codes = threading.Barrier(6), []
+
+    def post(n):
+        gate.wait()
+        r = rig["client"].post(f"/api/projects/{rig['pid']}/sessions/{sid}/board/uploads",
+                               files={"file": (f"t{n}.txt", f"text {n}".encode())})
+        codes.append(r.status_code)
+
+    threads = [threading.Thread(target=post, args=(n,)) for n in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert sorted(codes) == [201] + [409] * 5
+    with Session(engine) as s:
+        assert len(s.scalars(select(db.BoardItem.id).filter_by(session_id=sid)).all()) == boards.MAX_UPLOADS
