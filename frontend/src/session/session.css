@@ -91,8 +91,37 @@
   border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); color: var(--text-2); min-width: 0;
 }
 .ss-approval h5 { margin: 0; font-size: var(--fs-sm); color: var(--warning-fg); }
+.ss-cmd { display: block; margin: var(--space-1) 0; padding: var(--space-1) var(--space-2); background: var(--surface-1); border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; white-space: pre-wrap; }
+.ss-details > summary { cursor: pointer; font-size: var(--fs-xs); color: var(--text-muted); }
+.ss-approve-actions { margin-top: var(--space-2); }
 .ss-approval .ss-pre { margin-left: 0; margin-right: 0; }
 
+.ss-rewind { opacity: 0; transition: opacity 0.12s; }
+.ss-turn:hover .ss-rewind, .ss-rewind:focus-within { opacity: 1; }
+.ss-rewind-btn { background: none; border: 0; padding: 0 !important; min-height: 0; color: var(--text-muted); font-size: var(--fs-xs); cursor: pointer; }
+.ss-rewind-btn:hover:not(:disabled) { color: var(--text); }
+.code-block { position: relative; margin: var(--space-2) 0; }
+.code-block > pre { margin: 0; padding: var(--space-2) var(--space-3); background: var(--surface-2); border-radius: var(--radius-sm); overflow-x: auto; font-family: var(--font-mono); font-size: var(--fs-sm); }
+.code-copy { position: absolute; top: 4px; right: 4px; padding: 0 var(--space-2) !important; min-height: 0; font-size: var(--fs-xs); opacity: 0; }
+.code-block:hover .code-copy, .code-copy:focus { opacity: 1; }
+.ss-record { font-size: var(--fs-sm); color: var(--text-muted); overflow-wrap: anywhere; margin: 0; }
+.ss-events { list-style: none; margin: 0; padding: var(--space-1) 0 0 var(--space-3); display: grid; gap: 2px; font-size: var(--fs-xs); color: var(--text-muted); }
+.ss-events li { overflow-wrap: anywhere; }
+.ss-ev-name { color: var(--text-2); }
+.wb-pinned { flex: none; display: grid; gap: var(--space-2); max-height: 45%; overflow: auto; }
+.wb-pinned .ss-approval { box-shadow: var(--shadow-lg); }
+.wb-log-wrap { position: relative; min-height: 0; display: flex; flex-direction: column; }
+.wb-log-wrap > .wb-log { flex: 1 1 auto; }
+.workbench.embedded .wb-log-wrap { flex: 1 1 0; }
+.wb-jump {
+  position: absolute; left: 50%; bottom: var(--space-2); transform: translateX(-50%); z-index: 5;
+  padding: 2px var(--space-3); font-size: var(--fs-xs); border-radius: 999px; box-shadow: var(--shadow-lg);
+}
+/* Rows read like Claude Code: no box around every line, space between turns. */
+.ss-tool, .ss-edit, .ss-think, .ss-other { border: 0; background: transparent; border-radius: 0; }
+.ss-tool:hover > summary, .ss-edit:hover > summary, .ss-other:hover > summary { background: var(--surface-2); border-radius: var(--radius-sm); }
+.ss-other > summary { color: var(--text-muted); font-size: var(--fs-xs); }
+.ss-turn { border-top: 0; padding: var(--space-3) 0; gap: var(--space-1); }
 .ss-notice {
   font-size: var(--fs-sm); color: var(--text-muted); overflow-wrap: anywhere;
   border-left: 2px solid var(--border); padding-left: var(--space-2);
@@ -113,12 +142,39 @@
 .workbench.embedded .wb-composer { flex: none; margin-top: 0; padding-top: var(--space-2); background: var(--surface-1); }
 .workbench.embedded .wb-composer label { flex: 1 1 100%; }
 .workbench.embedded .wb-composer textarea { min-height: 3.5rem; box-sizing: border-box; }
-.workbench.embedded .wb-main > header { flex: none; gap: var(--space-1) var(--space-2); padding: 0; margin: 0; border: 0; }
-.workbench.embedded .wb-main > header > h3 { flex: 0 1 auto; font-size: var(--fs-base); overflow-wrap: anywhere; }
-.workbench.embedded .wb-main > header > .wb-meta { flex: 1 1 0; min-width: 8rem; font-size: var(--fs-xs); overflow-wrap: anywhere; }
-.workbench.embedded .wb-main > header > :is(details, .wb-usage) { flex: 0 0 auto; }
-.workbench.embedded .wb-main > header button { padding: 2px var(--space-2); min-height: 0; font-size: var(--fs-xs); }
-.workbench.embedded .wb-main > header .wb-actions { gap: var(--space-1); }
+.workbench.embedded .wb-main > header { flex: none; padding: 0; margin: 0; border: 0; }
+.workbench.embedded .wb-composer textarea { min-height: 2.5rem; box-sizing: border-box; }
+
+/* Header: one compact line (provider · model · effort · state), actions at the right, everything else behind the "⋯" menu. */
+.wb-main > header.wb-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); }
+.wb-head > p, .wb-head > .wb-actions { flex: 1 1 100%; }
+.wb-head-line { flex: 1 1 0; min-width: 0; display: flex; align-items: baseline; gap: var(--space-2); overflow: hidden; white-space: nowrap; }
+.wb-head-line > h3 { flex: 0 1 auto; min-width: 0; margin: 0; font-size: var(--fs-base); overflow: hidden; text-overflow: ellipsis; }
+.wb-head-line > .wb-meta { flex: 0 0 auto; margin: 0; font-size: var(--fs-xs); }
+.wb-head-actions { flex: none; display: flex; align-items: center; gap: var(--space-1); }
+.wb-head button { padding: 2px var(--space-2); min-height: 0; font-size: var(--fs-xs); }
+.ss-menu { position: relative; }
+.ss-menu-button { font-size: var(--fs-base) !important; line-height: 1; padding: 0 var(--space-2) !important; }
+.ss-menu-list {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; min-width: 12rem; display: grid; gap: 1px;
+  background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius-sm); box-shadow: var(--shadow-lg); padding: var(--space-1);
+}
+.ss-menu-list > button { text-align: left; background: transparent; border-color: transparent; font-size: var(--fs-sm) !important; }
+.ss-menu-list > button:hover:not(:disabled) { background: var(--surface-2); }
+.ss-menu-list .wb-usage { padding: 2px var(--space-2); font-size: var(--fs-sm); }
+.ss-menu-list .wb-usage dl { grid-template-columns: 1fr; margin: var(--space-1) 0 0; }
+
+/* Notes: a compact one-line message with a dismiss (×) button. */
+.wb-note, .ss-dismissible { display: flex; align-items: center; gap: var(--space-2); }
+.wb-note { flex: none; }
+.wb-note > .wb-alert { flex: 1 1 auto; min-width: 0; padding: 2px var(--space-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.ss-dismissible > span { flex: 1 1 auto; min-width: 0; }
+.ss-dismiss {
+  flex: none; display: inline-grid; place-items: center; width: 1.25rem; height: 1.25rem; padding: 0 !important; min-height: 0;
+  background: transparent; border: 0; color: inherit; cursor: pointer; border-radius: var(--radius-sm); opacity: 0.7;
+}
+.ss-dismiss:hover { opacity: 1; background: var(--surface-2); }
+.ss-notice.ss-lifecycle { border-left: 0; padding-left: 0; font-size: var(--fs-xs); margin: 0; }
 
 /* Review, validation and merge panels open as an overlay over the board, with a close button. */
 .wb-overlay {

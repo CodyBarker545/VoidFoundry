@@ -8,7 +8,7 @@ export type ApprovalItem = { kind: "approval"; key: number; id: string; label: s
 export type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "file"; key: number; path: string; change: string; diff: string; added: number; removed: number } |
   { kind: "plan"; key: number; data: Record<string, unknown> } |
-  { kind: "notice"; key: number; text: string; tone?: "warning" } |
+  { kind: "notice"; key: number; text: string; tone?: "warning" | "lifecycle"; title?: string } |
   { kind: "sent"; key: number; text: string; images: number; attachments: string[] } |
   { kind: "checkpoint"; key: number; checkpoint: number; turn: number; reason: string; undoes?: boolean } |
   { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] } |
@@ -41,6 +41,12 @@ export function diffCounts(diff: string, change = "") {
   }
   return { added, removed };
 }
+
+/** Provider stream bookkeeping (deltas and markers): kept in the recorded data, never shown. */
+export const STREAM_NOISE = new Set(["content_block_start", "content_block_stop", "content_block_delta", "thinking_tokens", "signature_delta",
+  "thinking_delta", "text_delta", "input_json_delta", "citations_delta", "message_start", "message_delta", "message_stop", "ping", "stream_event",
+  "rate_limit_event", "command_lifecycle", "status"]);
+const isNoise = (data: Record<string, unknown>) => [data.method, data.type, data.subtype, data.event].some(value => typeof value === "string" && STREAM_NOISE.has(value));
 
 const MARKERS: Record<string, string> = { "session.started": "Session started", "session.resumed": "Session resumed", "session.ended": "Session ended", "attachment.added": "Attachment added", "checkpoint.created": "Checkpoint created" };
 
@@ -177,6 +183,9 @@ export function timeline(events: Entry[]): Turn[] {
         .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
       const line = [label, ...details].join(" · ");
       if (kind === "context.usage" && data.compacted !== true) turn.items.push({ kind: "context", key, text: contextText(data, line), source: kind, data });
+      else if (kind === "session.started" || kind === "session.resumed" || kind === "session.ended")
+        // Lifecycle: one muted line; the provider, ids and mode stay on hover instead of a tall block.
+        turn.items.push({ kind: "notice", key, text: label, tone: "lifecycle", ...(details.length ? { title: details.join(" · ") } : {}) });
       else turn.items.push({ kind: "notice", key, text: line });
     } else if (kind === "turn.checkpoint" && typeof data.checkpoint === "number") {
       const item: Item = { kind: "checkpoint", key, checkpoint: data.checkpoint, turn: typeof data.turn === "number" ? data.turn : 0, reason: text(data.reason) };
@@ -190,6 +199,8 @@ export function timeline(events: Entry[]): Turn[] {
       if (typeof data.turn === "number") for (const earlier of turns) if (earlier.number !== undefined) earlier.undone = earlier.number > (data.turn as number);
       const target = typeof data.checkpoint === "number" && saved.get(data.checkpoint)?.kind === "checkpoint" ? (saved.get(data.checkpoint) as { reason: string }).reason : "";
       turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, target)} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
+    } else if (kind === "provider.other" && isNoise(data)) {
+      // Stream bookkeeping: not displayed.
     } else if (kind === "provider.other" && usageDetails(data)) {
       // Context-usage reports the provider sent as a generic event: the same compact line as context.usage.
       turn.items.push({ kind: "context", key, text: contextText(data, ["Context usage", ...usageDetails(data)!].join(" · ")), source: kind, data });

@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 
 // Small Markdown subset rendered as React elements. No HTML is ever injected:
 // model and project text is untrusted.
@@ -22,19 +22,30 @@ export function inline(text: string): ReactNode[] {
   return out;
 }
 
+function CodeBlock({ lang, code }: { lang?: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  return <div className="code-block">
+    <button type="button" className="code-copy" aria-label="Copy code" onClick={() => {
+      void navigator.clipboard?.writeText(code)?.then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }, () => {});
+    }}>{copied ? "Copied" : "Copy"}</button>
+    <pre><code data-lang={lang || undefined}>{code}</code></pre>
+  </div>;
+}
+
 export default function Markdown({ text }: { text: string }) {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
-    const fence = line.match(/^```\s*([\w-]*)/);
+    const fence = line.match(/^(\s*)```\s*([\w-]*)/);
     if (fence) {
       const body: string[] = [];
+      const indent = fence[1].length;
       i++;
-      while (i < lines.length && !lines[i].startsWith("```")) body.push(lines[i++]);
+      while (i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i++]);
       i++;
-      blocks.push(<pre key={i}><code data-lang={fence[1] || undefined}>{body.join("\n")}</code></pre>);
+      blocks.push(<CodeBlock key={i} lang={fence[2]} code={body.map(row => row.replace(new RegExp("^ {0," + indent + "}"), "")).join("\n")} />);
       continue;
     }
     const heading = line.match(/^(#{1,6})\s+(.*)/);
@@ -80,7 +91,7 @@ export default function Markdown({ text }: { text: string }) {
       continue;
     }
     const para: string[] = [];
-    while (i < lines.length && lines[i].trim() && !/^(```|#{1,6}\s|>|\s*([-*+]|\d+[.)])\s+)/.test(lines[i])) para.push(lines[i++]);
+    while (i < lines.length && lines[i].trim() && !/^(\s*```|#{1,6}\s|>|\s*([-*+]|\d+[.)])\s+)/.test(lines[i])) para.push(lines[i++]);
     if (!para.length) para.push(lines[i++]);
     blocks.push(<p key={i}>{para.map((p, n) => <Fragment key={n}>{n > 0 && <br />}{inline(p)}</Fragment>)}</p>);
   }
