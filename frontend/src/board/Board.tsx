@@ -290,7 +290,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     });
   }
 
-  // Polls and scene-conflict reads share ordering. A read overlapping a close or reopen may report its old state.
+  // Polls and scene-conflict reads share ordering. A read overlapping a card mutation may report its old state.
   async function readBoard() {
     const started = Date.now();
     const reads = boardReads.current;
@@ -502,11 +502,17 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 
   /** Save a note's new text; throws when the server refuses, so the editor keeps the text. */
   async function saveNote(id: string, text: string) {
-    const back = await writeItem(id, { text });
-    if (!mounted.current) return;
-    const have = items.current.get(id);
-    if (have) items.current.set(id, { ...have, title: back.title, content: back.content, updated_at: back.updated_at });
-    bump();
+    mutations.current.active++;
+    mutations.current.generation++;
+    try {
+      const back = await writeItem(id, { text });
+      if (!mounted.current) return;
+      const have = items.current.get(id);
+      if (have) items.current.set(id, { ...have, title: back.title, content: back.content, updated_at: back.updated_at });
+      bump();
+    } finally {
+      mutations.current.active--;
+    }
   }
 
   function setHidden(id: string, hidden: boolean) {

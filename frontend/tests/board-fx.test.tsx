@@ -88,7 +88,12 @@ beforeAll(() => {
       const patch = JSON.parse(init.body);
       if (typeof patch.text === "string") { // a note edit: the server rewrites content.text and a title taken from the first line
         const row0 = [...open, ...closed].find((i) => i.id === id);
-        if (row0) { patch.content = { ...row0.content, text: patch.text }; delete patch.text; }
+        if (row0) {
+          const noteTitle = (text: string) => text.split("\n")[0].slice(0, 60) || "Note";
+          if (row0.title === noteTitle(row0.content.text)) patch.title = noteTitle(patch.text);
+          patch.content = { ...row0.content, text: patch.text };
+          delete patch.text;
+        }
       }
       const all = [...open, ...closed];
       const row = all.find((i) => i.id === id);
@@ -283,16 +288,38 @@ const editNote = async () => {
   return (await screen.findByRole("textbox", { name: "Edit note" })) as HTMLTextAreaElement;
 };
 
-test("double-click turns a note into a textarea; Ctrl+Enter saves it and the new text shows", async () => {
-  open = [item("a")];
+test("Ctrl+Enter saves a note and an older board poll cannot restore its old title or text", async () => {
+  open = [item("a", { title: "Old title", content: { text: "Old title\nOld body" } })];
   await mount();
-  const box = await editNote();
-  expect(box.value).toBe("a text");
-  fireEvent.change(box, { target: { value: "new words" } });
-  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-  await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit note" })).toBeNull());
-  expect(screen.getByText("new words")).toBeTruthy();
-  expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ text: "new words" }]);
+  const poll = () => act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+  let release!: () => void;
+  getGate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    await poll();
+    expect(getGate).toBeNull();
+    const box = await editNote();
+    expect(box.value).toBe("Old title\nOld body");
+    const text = "New title\nNew body";
+    fireEvent.change(box, { target: { value: text } });
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit note" })).toBeNull());
+    const expectSavedNote = () => {
+      expect(screen.getByRole("button", { name: "Minimize New title" })).toBeTruthy();
+      expect(noteBody().textContent).toBe(text);
+    };
+    expectSavedNote();
+    expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ text }]);
+
+    await act(async () => { release(); });
+    expectSavedNote();
+
+    open = [...open, item("b")];
+    await poll();
+    expect(screen.getByText("b text")).toBeTruthy();
+    expectSavedNote();
+  } finally {
+    await act(async () => { release(); });
+  }
 });
 
 test("leaving the box saves, Cmd+Enter saves, and an unchanged note saves nothing", async () => {
