@@ -830,7 +830,7 @@ test("Attach images is an icon button with the help as its tooltip", async () =>
 test("a pending approval is pinned above the message box, then becomes a one-line record", async () => {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   const events: EventData[] = [{ sequence: 1, kind: "turn.started", data: {} },
-    { sequence: 2, kind: "approval.requested", data: { request_id: "ap", kind: "command", details: { call_id: "c1", command: "ls -a; cat .mcp.json" } } }];
+    { sequence: 2, kind: "approval.requested", data: { request_id: "ap", kind: "command", details: { call_id: "c1", command: "echo synthetic-approval" } } }];
   const calls = fake(events, true);
   render(<Workbench projectId="synthetic" onBack={() => {}} />);
   const card = await screen.findByRole("region", { name: "Approval request" });
@@ -838,13 +838,17 @@ test("a pending approval is pinned above the message box, then becomes a one-lin
   expect(log.contains(card)).toBe(false);
   expect(card.compareDocumentPosition(screen.getByRole("textbox", { name: "Message" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(within(card).getByText("Allow command?")).toBeTruthy();
-  expect(within(card).getByText("ls -a; cat .mcp.json", { selector: "code" })).toBeTruthy();
+  expect(within(card).getByText("echo synthetic-approval", { selector: "code" })).toBeTruthy();
   expect(within(card).getByText("Details").closest("details")!.hasAttribute("open")).toBe(false);
+  const approvalPosts = () => calls.filter(call => call.method === "POST" && call.path.includes("/approvals/"));
   card.focus();
   fireEvent.keyDown(card, { key: "Enter" });
-  await waitFor(() => expect(calls.filter(c => c.path.includes("/approvals/")).map(c => c.data)).toEqual([{ decision: "allow" }]));
+  expect(approvalPosts()).toEqual([]);
+
+  fireEvent.click(within(card).getByRole("button", { name: "Allow once" }));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Approval request" })).toBeNull());
-  expect(within(log).getByText("Allowed: ls -a; cat .mcp.json")).toBeTruthy();
+  expect(approvalPosts()).toEqual([{ path: path + "/approvals/ap", method: "POST", data: { decision: "allow" } }]);
+  expect(within(log).getByText("Allowed: echo synthetic-approval")).toBeTruthy();
 });
 
 test("a fenced code block is a code block with a copy button, and money and numbers are formatted", async () => {

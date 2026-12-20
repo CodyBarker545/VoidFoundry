@@ -64,7 +64,6 @@ export function ApprovalCard({ item, approve, busy }: { item: ApprovalItem; appr
       if (key === "a") { e.preventDefault(); act("allow"); }
       else if (key === "d") { e.preventDefault(); act("deny"); }
       else if (key === "escape") { e.preventDefault(); e.stopPropagation(); act("deny"); }
-      else if (key === "enter" && e.target === e.currentTarget) { e.preventDefault(); act("allow"); }
     }}>
     <ApprovalBody item={item} />
     <div className="wb-actions ss-approve-actions">
