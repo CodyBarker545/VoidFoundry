@@ -39,13 +39,14 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import database as db
-from . import assets, attachments, exitgate
+from . import assets, attachments, audit, exitgate
 from .adapters.acp import AcpAdapter
 from .adapters.base import EFFORTS, Adapter, SessionContext, standard_models
 from .events import event
 from .execution import CONTRACT_POLICY_CHANGED, OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
 from . import local as localmode
+from .projects import ProjectSpec
 from .providers import provider_failure_message
 from . import baselines, integration, review
 from .telemetry import accumulate, normalize
@@ -124,14 +125,18 @@ def _granted(grants: dict[str, set[str]], kind: str, details: dict) -> bool:
 class _Live:
     def __init__(self, adapter, ctx, driver, contract, spec, execution_id):
         self.adapter, self.ctx, self.driver, self.contract = adapter, ctx, driver, contract
-        self.spec, self.execution_id = spec, execution_id
+        # Keep the workspace binding independent of nested catalog data that may be edited.
+        self.spec = spec.model_copy(deep=True) if driver == "human" else spec
+        self.execution_id = execution_id
         self.sequence = 0
         self.pending: dict[str, tuple[threading.Event, list]] = {}
-        # "Allow for session" grants (workbench only), held in memory for the life of the session:
+        # Workbench grants live in memory until the session ends or its authority changes:
         # exact command texts, file paths, and exact details of any other request kind.
         self.grants: dict[str, set[str]] = {}
         self.task_cancel: threading.Event | None = None
         self.failed_turn = False
+        self.settings_desynchronized = False
+        self.stored_model = ctx.model
         self.checkpoints = 0  # workbench checkpoints taken so far (T-WB-1)
         self.last_tree: str | None = None
         self.last_message: str | None = None  # the final assistant message of the latest turn
@@ -166,6 +171,7 @@ class SessionManager:
         self.local = local
         self.runtime_agents = runtime_agents
         self.projects = projects if projects is not None else {}
+        self.has_project_catalog = projects is not None
         self.live: dict[str, _Live] = {}
         self.lock = threading.Lock()
         # Serializes approve, revoke and the approval check plus merge or integration (D).
@@ -309,9 +315,13 @@ class SessionManager:
             if own:
                 s.close()
 
-    def _update(self, sid, **values):
+    def _update(self, sid, *, transaction: Session | None = None, **values):
+        statement = update(db.AgentSession).where(db.AgentSession.id == sid).values(**values)
+        if transaction is not None:
+            transaction.execute(statement)
+            return
         with Session(self.engine) as s, s.begin():
-            s.execute(update(db.AgentSession).where(db.AgentSession.id == sid).values(**values))
+            s.execute(statement)
 
     def row(self, sid):
         with Session(self.engine) as s:
@@ -406,12 +416,10 @@ class SessionManager:
             with self.lock:
                 self.live[sid] = live
             for ev in adapter.start(ctx):
-                if ev.kind == "session.resumed":
-                    self._update(sid, provider_session=ev.data.get("provider_session"),
-                                 model=ev.data.get("model") or model)
-                if ev.kind == "session.started":
-                    self._update(sid, provider_session=ev.data.get("provider_session"),
-                                 model=ev.data.get("model") or model)
+                if ev.kind in ("session.started", "session.resumed"):
+                    # A start can report a resolved model or alias even when ctx.model is the default.
+                    live.stored_model = ev.data.get("model") or model
+                    self._update(sid, provider_session=ev.data.get("provider_session"), model=live.stored_model)
                 self._record(sid, ev)
             if local:
                 self._local_warnings(sid, spec, mode)
@@ -492,7 +500,7 @@ class SessionManager:
             if decision == "allow_session":
                 for key in _grant_keys(kind, details):
                     live.grants.setdefault(kind, set()).add(key)
-                decision, reason = "allow", "operator, for the rest of this session"
+                decision, reason = "allow", "operator, until session authority changes or the session ends"
         with Session(self.engine) as s, s.begin():
             row = s.scalar(select(db.SessionApproval).filter_by(session_id=sid, request_id=request_id))
             row.decision, row.decided_by, row.decided_at = decision, decided_by, db.now()
@@ -506,7 +514,7 @@ class SessionManager:
     def resolve(self, sid: str, request_id: str, decision: str, decided_by: str = OPERATOR) -> bool:
         """Operator decision for a human-driven session. Returns False if nothing is waiting.
         `allow_session` also allows later requests of the same kind with the same command text,
-        within the same file paths, or with identical details, until the session ends. Push is
+        within the same file paths, or with identical details, until authority changes or the session ends. Push is
         always denied before any grant applies."""
         if decision not in DECISIONS:
             raise ValueError("decision")
@@ -532,12 +540,60 @@ class SessionManager:
             live.ctx.cancel = original
             live.task_cancel = None
 
+    def _human_session(self, sid: str, row: db.AgentSession | None) -> _Live:
+        live = self.live.get(sid)
+        if live is None or live.driver != "human" or row is None or row.state != "active":
+            raise SessionError("state", "session is not active")
+        if (live.settings_desynchronized or live.stored_model != row.model
+                or live.ctx.effort != row.effort or live.ctx.mode != row.mode):
+            raise SessionError("settings_sync", "Session settings could not be synchronized. End this session.")
+        if live.provider_running:
+            raise SessionError("provider_running", "The provider may still be running. End this session.")
+        return live
+
+    def _human_authority(self, live: _Live, spec: ProjectSpec, provider: str,
+                         model: str | None, mode: str) -> tuple[str, ...]:
+        if not spec.permissions.agent_execution:
+            raise SessionError("disabled", "agent execution is disabled for this project")
+        pol, original = spec.execution, live.spec.execution
+        if mode == FULL:
+            if not (pol.allow_full_access and live.ctx.local):
+                raise SessionError("mode", "full access is not enabled for this project")
+        elif mode not in MODES or MODES.index(mode) > MODES.index(pol.mode_ceiling):
+            raise SessionError("mode", "mode is above the operator ceiling")
+        # A running workspace and adapter are bound to their launch scope and runtime limits.
+        bound = ("mode", "path_classes", "agent_bindings", "max_turns", "max_tool_calls",
+                 "session_timeout", "max_files", "max_file_bytes")
+        if (spec.root != live.spec.root or spec.assets != live.spec.assets
+                or any(getattr(pol, key) != getattr(original, key) for key in bound)):
+            raise SessionError("policy_changed", "The project execution scope changed. Start a new session.")
+        _, allowed = self._adapter_for(spec, provider, model, mode, None)
+        if model is not None and allowed and model not in allowed:
+            raise SessionError("provider", "model is not allowed for this project")
+        return allowed
+
+    def check_human_turn(self, sid: str, row: db.AgentSession | None, spec: ProjectSpec | None) -> None:
+        live = self._human_session(sid, row)
+        try:
+            if spec is None:
+                raise SessionError("policy_changed", "The session project is no longer active.")
+            allowed = self._human_authority(live, spec, row.provider, live.ctx.model, row.mode)
+            if (spec.execution.mode_ceiling != live.ctx.mode_ceiling
+                    or allowed != live.ctx.allowed_models):
+                raise SessionError("policy_changed", "Review the session settings under the current project policy.")
+        except SessionError:
+            live.grants.clear()
+            raise
+
     def send(self, sid: str, text: str, attachment_ids=()) -> str:
         """Runs one turn to its end. Returns completed, interrupted, failed or ended."""
         live = self.live.get(sid)
         if live is None:
             raise SessionError("state", "session is not active")
         pol, row = live.spec.execution, self.row(sid)
+        if live.driver == "human":
+            current = self.projects.get(row.project_id) if self.has_project_catalog and row else live.spec
+            self.check_human_turn(sid, row, current)
         if find_secret(text):
             raise SessionError("secret")
         if live.task_cancel is not None and live.task_cancel.is_set():
@@ -594,65 +650,83 @@ class SessionManager:
             return "ended"
         return outcome
 
-    def change_settings(self, sid: str, changes: dict, spec=None) -> dict:
-        """Operator change of model, effort or mode on an idle human session (workbench PATCH). `changes`
-        holds only the keys the operator sent. Everything start() checks is checked again, nothing is
-        changed unless all of it passes, and the new values apply from the next turn. `spec` is the project's
-        CURRENT policy (the route passes it); the one captured at start is only the fallback."""
-        live = self.live.get(sid)
-        if live is None:
-            raise SessionError("state", "session is not active")
-        if live.driver != "human":
-            raise SessionError("state", "only workbench sessions can be changed")
-        row, ctx, spec = self.row(sid), live.ctx, spec or live.spec
-        if row.state != "active":
-            raise SessionError("state", "session is not active")
-        if not spec.permissions.agent_execution:
-            raise SessionError("disabled", "agent execution is disabled for this project")
+    def change_settings(self, sid: str, changes: dict, spec: ProjectSpec) -> dict:
+        '''Apply operator settings to an idle session and commit their metadata together.'''
+        row = self.row(sid)
+        live = self._human_session(sid, row)
+        ctx = live.ctx
         if not changes or set(changes) - {"model", "effort", "mode"}:
             raise SessionError("settings", "send model, effort or mode")
         provider = row.provider
         new = {key: changes.get(key, getattr(row, key)) for key in ("model", "effort", "mode")}
-        if any((b.agent, b.model) in ((provider, row.model), (provider, new["model"]))
+        model = changes.get("model", ctx.model)
+        if any((b.agent, b.model) in ((provider, ctx.model), (provider, model))
                for b in spec.execution.agent_bindings.values()):
             raise SessionError("provider", "this session is bound to a role's model; its settings cannot change")
         if new["mode"] == FULL or row.mode == FULL:
             raise SessionError("mode", "full access sessions cannot change their mode")
-        if new["mode"] not in MODES or MODES.index(new["mode"]) > MODES.index(spec.execution.mode_ceiling):
-            raise SessionError("mode", f"mode {new['mode']!r} is above the operator ceiling "
-                                       f"{spec.execution.mode_ceiling!r}")
+        allowed = self._human_authority(live, spec, provider, model, new["mode"])
         if new["effort"] is not None and (new["effort"] not in EFFORTS
                                           or new["effort"] not in getattr(live.adapter, "efforts", ())):
             raise SessionError("effort", f"{provider} does not support the effort {new['effort']!r}")
-        _, allowed = self._adapter_for(spec, provider, new["model"], new["mode"], None)
-        if new["model"] is not None and new["model"] != row.model and new["model"] not in (
+        if model is not None and model != ctx.model and model not in (
                 allowed or tuple(m for m, _ in standard_models(live.adapter))):
             raise SessionError("provider", "model is not allowed for this project")
+
         changed = {key for key in new if new[key] != getattr(row, key)}
-        if not changed:
-            return new
+        if model != ctx.model:
+            changed.add("model")
+        ceiling = spec.execution.mode_ceiling
+        policy_changed = (ceiling, allowed) != (ctx.mode_ceiling, ctx.allowed_models)
         apply = getattr(live.adapter, "apply_settings", None)
-        if apply is None and live.adapter.real:
+        if (changed or policy_changed) and apply is None and live.adapter.real:
             raise SessionError("settings", f"{provider} cannot change settings in a running session")
-        before = (ctx.model, ctx.effort, ctx.mode)
-        ctx.model, ctx.effort, ctx.mode = new["model"], new["effort"], new["mode"]
-        try:
-            for ev in apply(ctx, changed) if apply else ():
-                if ev.kind in ("session.started", "session.resumed"):
-                    self._update(sid, provider_session=ev.data.get("provider_session"))
-                elif ev.kind == "session.warning":
-                    self._record(sid, ev)
-        except Exception as exc:  # noqa: BLE001 - the provider process could not be replaced: fail closed
-            ctx.model, ctx.effort, ctx.mode = before
-            live.failed_turn = True
+
+        before = (ctx.model, ctx.effort, ctx.mode, ctx.mode_ceiling, ctx.allowed_models)
+        values, notices = dict(new), []
+        if changed or policy_changed:
+            ctx.model, ctx.effort, ctx.mode = model, new["effort"], new["mode"]
+            ctx.mode_ceiling, ctx.allowed_models = ceiling, allowed
+            if policy_changed or changed & {"mode", "model"}:
+                live.grants.clear()
             try:
-                live.adapter.abort()
-            except Exception:  # noqa: BLE001
-                pass
-            raise SessionError("adapter", "the provider could not apply the new settings; end this session") from exc
-        self._update(sid, **new)
-        self._record(sid, event("settings.changed", **new))
+                for ev in apply(ctx, changed) if apply else ():
+                    if ev.kind in ("session.started", "session.resumed"):
+                        values["provider_session"] = ev.data.get("provider_session")
+                    elif ev.kind == "session.warning":
+                        notices.append(ev)
+            except Exception as exc:  # noqa: BLE001 - a partially replaced provider cannot serve turns
+                self._quarantine_settings(live, before)
+                raise SessionError("adapter", "The provider could not apply the new settings. End this session.") from exc
+
+        try:
+            with Session(self.engine) as s, s.begin():
+                if changed or policy_changed:
+                    self._update(sid, transaction=s, **values)
+                    for ev in notices:
+                        self._record(sid, ev, s)
+                    self._record(sid, event("settings.changed", **new), s)
+                audit.record(s, action="workbench.settings", actor=OPERATOR, project_id=row.project_id,
+                             subject_type="session", subject_id=sid, data=dict(**new, changed=sorted(changes)))
+        except Exception as exc:  # noqa: BLE001 - a failed commit leaves the effective provider state uncertain
+            log.error("settings persistence failed: session_id=%s (%s)", sid, type(exc).__name__)
+            if changed or policy_changed:
+                self._quarantine_settings(live, before)
+                raise SessionError("settings_sync", "Session settings could not be synchronized. End this session.") from exc
+            raise SessionError("settings_audit", "The settings audit could not be recorded.") from exc
+        live.stored_model = new["model"]
         return new
+
+    @staticmethod
+    def _quarantine_settings(live: _Live, before: tuple) -> None:
+        ctx = live.ctx
+        ctx.model, ctx.effort, ctx.mode, ctx.mode_ceiling, ctx.allowed_models = before
+        live.settings_desynchronized = live.failed_turn = True
+        live.grants.clear()
+        try:
+            live.adapter.abort()
+        except Exception:  # noqa: BLE001 - the session stays blocked even when abort fails
+            pass
 
     def snapshot(self, sid, live, reason: str) -> int | None:
         """Checkpoint a local workbench worktree (T-WB-1): pin its tree and record turn.checkpoint.
