@@ -96,13 +96,14 @@ export function SessionScreen({ projectId }: { projectId: string }) {
     if (narrow) hide(true);
     void client.invalidateQueries({ queryKey: key });
   }
+  const [boardTick, setBoardTick] = useState(0); // bumped when the chat records something the board shows
   const showBoard = !narrow || boardView;
   // The board keeps refreshing while the open session has not ended.
   const row = sessions.data?.find(r => r.id === sessionId);
   const live = !!row && (row.state === "starting" || row.state === "active"); // the backend's LIVE_STATES
   return <ReferenceProvider><div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}
     style={chat.custom && !narrow ? { "--dock": chat.width + (hidden ? 24 : 296) + "px" } as CSSProperties : undefined}>
-    {showBoard && <BoardPanel projectId={projectId} sessionId={sessionId} live={live} />}
+    {showBoard && <BoardPanel projectId={projectId} sessionId={sessionId} live={live} refresh={boardTick} />}
     <div className="sh-dock">
       {!hidden && <aside className="sh-list" aria-label="Sessions">
         <header>
@@ -115,7 +116,7 @@ export function SessionScreen({ projectId }: { projectId: string }) {
       {hidden && <button className="sh-show" aria-label="Show sessions" title="Show sessions" onClick={() => hide(false)}><PanelLeftOpen /></button>}
       <section className="sh-chat" aria-label="Session" hidden={narrow && boardView}
         style={chat.custom && !narrow ? { width: chat.width } : undefined}>
-        <Workbench key={projectId} embedded projectId={projectId} sessionId={sessionId} onSessionChange={choose} />
+        <Workbench key={projectId} embedded projectId={projectId} sessionId={sessionId} onSessionChange={choose} onBoardChange={() => setBoardTick(n => n + 1)} />
       </section>
       {!narrow && <ResizeHandle value={chat.width} min={chat.min} max={chat.max}
         onChange={chat.set} onReset={() => chat.set(null)} />}

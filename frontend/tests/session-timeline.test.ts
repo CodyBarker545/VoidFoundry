@@ -159,3 +159,8 @@ test("a turn that fails right after the message was sent still opens with that m
   expect(folded.filter(t => t.items.some(i => i.kind === "sent"))).toHaveLength(1);
   expect(folded.flatMap(t => t.items).some(i => i.kind === "other")).toBe(false);
 });
+
+test("an MCP tool row is named by its tool, not by the word mcp", () => {
+  const folded = timeline([e(1, "turn.started"), e(2, "tool.started", { call_id: "c", tool: "mcp", summary: "show_on_board" }), e(3, "tool.completed", { call_id: "c" })]);
+  expect(folded.flatMap(t => t.items).find(i => i.kind === "tool")).toMatchObject({ label: "show_on_board", summary: "" });
+});

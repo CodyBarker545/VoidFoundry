@@ -113,8 +113,8 @@ function mergeDrawings<T extends Drawing>(base: readonly T[], local: readonly T[
   return [...additions, ...merged];
 }
 
-function Scene({ projectId, sessionId, data, reload, live }: {
-  projectId: string; sessionId: string; data: BoardData; reload: () => Promise<BoardData>; live: boolean;
+function Scene({ projectId, sessionId, data, reload, live, refresh }: {
+  projectId: string; sessionId: string; data: BoardData; reload: () => Promise<BoardData>; live: boolean; refresh: number;
 }) {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
@@ -357,6 +357,11 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     document.addEventListener("visibilitychange", onVisible);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisible); };
   }, [live, pollOnce]);
+  // The chat saw a board post, a checkpoint or the end of a turn (any provider): read now instead of waiting for the next tick.
+  const refreshed = useRef(refresh);
+  useEffect(() => {
+    if (refreshed.current !== refresh) { refreshed.current = refresh; void pollOnce(); }
+  }, [refresh, pollOnce]);
   // When the session ends, one last read picks up what its final turn produced.
   const wasLive = useRef(live);
   useEffect(() => {
@@ -887,7 +892,7 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 }
 
 /** Loads the session's board, then shows it. Remounted (key) per session, which flushes the old one's saves. */
-export default function Board({ projectId, sessionId, live = false }: { projectId: string; sessionId: string; live?: boolean }) {
+export default function Board({ projectId, sessionId, live = false, refresh = 0 }: { projectId: string; sessionId: string; live?: boolean; refresh?: number }) {
   const [state, setState] = useState<{ data?: BoardData; error?: boolean }>({});
   const load = useCallback(() => loadBoard(projectId, sessionId), [projectId, sessionId]);
   const start = useCallback(() => {
@@ -900,5 +905,5 @@ export default function Board({ projectId, sessionId, live = false }: { projectI
   if (state.error) return <div className="bd-status"><p className="muted">The board could not be loaded.</p>
     <button type="button" className="bd-control" onClick={start}>Retry</button></div>;
   if (!state.data) return <div className="bd-status"><p className="muted">Loading board…</p></div>;
-  return <Scene projectId={projectId} sessionId={sessionId} data={state.data} reload={load} live={live} />;
+  return <Scene projectId={projectId} sessionId={sessionId} data={state.data} reload={load} live={live} refresh={refresh} />;
 }

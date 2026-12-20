@@ -155,8 +155,8 @@ export function timeline(events: Entry[]): Turn[] {
       let tool = id ? tools.get(id) : undefined;
       if (!tool) {
         tool = { kind: "tool", key, label: text(data.tool) || "Tool", summary: "", status: "Running", input: "", output: "" };
-        // "other" is a kind word, not a name: show the tool's own name (the summary) in plain words.
-        if (tool.label === "other" && text(data.summary)) tool.label = text(data.summary);
+        // "other" and "mcp" are kind words, not a name: show the tool's own name (the summary) in plain words.
+        if ((tool.label === "other" || tool.label === "mcp") && text(data.summary)) tool.label = text(data.summary);
         if (id) tools.set(id, tool);
         turn.items.push(tool);
       }

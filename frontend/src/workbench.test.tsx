@@ -974,3 +974,20 @@ test("while a turn runs the fold shows the latest activity and stays collapsed",
   const line = await screen.findByText("Running: npm test");
   expect(line.closest("details")!.hasAttribute("open")).toBe(false);
 });
+
+test("a Codex board post (tool mcp, then serverRequest/resolved, then board.posted) tells the shell to refresh the board and reads as show_on_board", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([
+    { sequence: 1, kind: "message.sent", data: { text: "Post a note" } },
+    { sequence: 2, kind: "turn.started", data: { turn_id: "t1" } },
+    { sequence: 3, kind: "tool.started", data: { call_id: "c1", tool: "mcp", summary: "show_on_board" } },
+    { sequence: 4, kind: "provider.other", data: { method: "serverRequest/resolved" } },
+    { sequence: 5, kind: "board.posted", data: { tool: "show_on_board", title: "Codex board check", text: "hi", kind: "note" } },
+    { sequence: 6, kind: "tool.completed", data: { call_id: "c1", status: "completed" } },
+  ]);
+  const changed = vi.fn();
+  render(<Workbench embedded projectId="synthetic" sessionId="session" onBoardChange={changed} />);
+  expect((await screen.findAllByText("show_on_board")).some(node => node.className === "ss-tool-name")).toBe(true);
+  expect(screen.queryByText("mcp")).toBeNull();
+  await waitFor(() => expect(changed).toHaveBeenCalled());
+});

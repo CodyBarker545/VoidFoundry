@@ -116,8 +116,8 @@ function DiffFiles({ patch }: { patch: string }) {
 }
 
 
-export default function Workbench({ projectId, onBack, sessionId, onSessionChange, embedded }: {
-  projectId: string; onBack?: () => void; sessionId?: string; onSessionChange?: (id: string | null) => void; embedded?: boolean;
+export default function Workbench({ projectId, onBack, sessionId, onSessionChange, embedded, onBoardChange }: {
+  projectId: string; onBack?: () => void; sessionId?: string; onSessionChange?: (id: string | null) => void; embedded?: boolean; onBoardChange?: () => void;
 }) {
   const base = "/api/projects/" + encodeURIComponent(projectId) + "/sessions";
   const bookmark = "vf.workbench.session." + projectId;
@@ -167,6 +167,14 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   const bridge = useReferenceBridge();
   const selected = session?.id === id ? session : undefined;
   const entries = events.id === id ? events.entries : [];
+  // Provider-neutral: a board post, a checkpoint or the end of a turn means the board has (or may have) new cards.
+  const boardSeen = useRef({ id: "", sequence: 0 });
+  useEffect(() => {
+    const latest = entries.reduce((top, entry) => ["board.posted", "turn.checkpoint", "turn.completed", "turn.failed", "turn.interrupted"].includes(entry.kind) ? Math.max(top, entry.sequence) : top, 0);
+    const seen = boardSeen.current;
+    if (seen.id !== id) boardSeen.current = { id, sequence: latest };
+    else if (latest > seen.sequence) { seen.sequence = latest; onBoardChange?.(); }
+  }, [entries, id]); // eslint-disable-line react-hooks/exhaustive-deps
   const turns = useMemo(() => timeline(entries.filter(entry => entry.sequence > (cuts[id] ?? 0))), [entries, cuts, id]);
   const provider = directory?.providers.find(p => p.id === providerId) ?? directory?.providers[0];
   const model = provider?.models.find(m => (m.id ?? "") === modelId) ?? provider?.models[0];
