@@ -97,7 +97,7 @@ beforeAll(() => {
     }
     const id = rest.split("/")[2];
     const found = b.items.find((i) => i.id === id)!;
-    if (sid === "move" && call.body.x === 120) await firstMove;
+    if ((sid === "move" || sid === "leave") && call.body.x === 120) await firstMove;
     Object.assign(found, call.body);
     return res(200, found);
   });
@@ -315,6 +315,24 @@ test("enlarge opens the viewer over everything and Esc closes it", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Enlarge Changes" }));
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("pagehide sends the queued edit at once with keepalive, even while an earlier write is still in flight", async () => {
+  boards.leave = { scene: [], viewport: null, revision: 0, items: [item("a", "note")] };
+  await mount("leave");
+  const moveTo = (x: number) => change((els) => els.map((e) => (e.id === "item-a" ? { ...e, x } : e)));
+  let release = () => {};
+  firstMove = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    moveTo(120);
+    await waitFor(() => expect(on("PATCH", "leave")).toHaveLength(1)); // held open by the fake server
+    moveTo(150); // queued behind it, still inside the debounce
+    expect(on("PATCH", "leave")).toHaveLength(1);
+    act(() => { window.dispatchEvent(new Event("pagehide")); });
+    expect(on("PATCH", "leave")).toHaveLength(2); // not chained behind the held write
+    expect(on("PATCH", "leave")[1]).toMatchObject({ body: { x: 150 }, keepalive: true });
+    expect(on("PATCH", "leave")[0].keepalive).toBeUndefined();
+  } finally { release(); firstMove = undefined; }
 });
 
 test("switching sessions flushes pending saves first and shows the other board, with the empty state", async () => {

@@ -67,6 +67,14 @@ test("tool start, output and completion pair up by call id", () => {
 test("file edits carry added and removed counts; plans, approvals and checkpoints land in their turn", () => {
   expect(one(1, "file")).toMatchObject({ path: "a.py", change: "update", added: 2, removed: 1 });
   expect(diffCounts("+++ b\n--- a\n+x\n-y\n-z")).toEqual({ added: 1, removed: 2 });
+  // Codex sends a created or deleted file as bare text: every line counts; real unified diffs and empty files are unchanged.
+  expect(diffCounts("# Note\n\nhello\n", "add")).toEqual({ added: 3, removed: 0 });
+  expect(diffCounts("- a list\n- item\n", "add")).toEqual({ added: 2, removed: 0 });
+  expect(diffCounts("one\ntwo", "delete")).toEqual({ added: 0, removed: 2 });
+  expect(diffCounts("", "add")).toEqual({ added: 0, removed: 0 });
+  expect(diffCounts("--- /dev/null\n+++ b/n.md\n@@ -0,0 +1,2 @@\n+a\n+b\n", "add")).toEqual({ added: 2, removed: 0 });
+  expect(diffCounts(DIFF, "update")).toEqual({ added: 2, removed: 1 });
+  expect(timeline([e(1, "file.changed", { path: "docs/n.md", change: "add", diff: "x\ny\n" })]).flatMap(t => t.items)[0]).toMatchObject({ added: 2, removed: 0 });
   expect(one(1, "plan").data.items).toHaveLength(1);
   const approvals = items(1).filter(i => i.kind === "approval") as Extract<Item, { kind: "approval" }>[];
   expect(approvals.map(a => [a.id, a.label, a.outcome])).toEqual([["r1", "command exec", "allow · operator"], ["r2", "other", undefined]]);

@@ -126,8 +126,9 @@ function Scene({ projectId, sessionId, data, reload, live }: {
 
   const fail = useCallback((what: string) => setProblem(`${what} could not be saved. Your latest change may be lost.`), []);
 
-  const writeItem = useCallback((id: string, patch: ItemPatch, keepalive = false) => {
-    const previous = itemWrites.current.get(id);
+  const writeItem = useCallback((id: string, patch: ItemPatch, keepalive = false, immediate = false) => {
+    // On pagehide the in-flight write may never finish, so the latest patch goes out now (it may race that write).
+    const previous = immediate ? undefined : itemWrites.current.get(id);
     const send = () => patchItem(projectId, sessionId, id, patch, keepalive);
     const write = previous ? previous.then(send, send) : send();
     itemWrites.current.set(id, write);
@@ -136,12 +137,12 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     return write;
   }, [projectId, sessionId]);
 
-  const sendPatch = useCallback((id: string, keepalive = false) => {
+  const sendPatch = useCallback((id: string, keepalive = false, immediate = false) => {
     const pending = patches.current.get(id);
     if (!pending) return;
     clearTimeout(pending.timer);
     patches.current.delete(id);
-    writeItem(id, pending.patch, keepalive).catch(() => fail("The item"));
+    writeItem(id, pending.patch, keepalive, immediate).catch(() => fail("The item"));
   }, [writeItem, fail]);
 
   const queuePatch = useCallback((id: string, patch: ItemPatch) => {
@@ -189,15 +190,16 @@ function Scene({ projectId, sessionId, data, reload, live }: {
     chain.current = chain.current.then(writeScene);
   }, [writeScene]);
 
-  const flush = useCallback(() => {
-    [...patches.current.keys()].forEach((id) => sendPatch(id, true));
+  const flush = useCallback((immediate = false) => {
+    [...patches.current.keys()].forEach((id) => sendPatch(id, true, immediate));
     if (latest.current) { leaving.current = true; sendScene(); }
   }, [sendPatch, sendScene]);
 
   // Switching sessions (the panel remounts this board) and leaving the page both flush first.
   useEffect(() => {
-    window.addEventListener("pagehide", flush);
-    return () => { window.removeEventListener("pagehide", flush); flush(); };
+    const leave = () => flush(true);
+    window.addEventListener("pagehide", leave);
+    return () => { window.removeEventListener("pagehide", leave); flush(); };
   }, [flush]);
 
   /** Make the scene's item cards match the items: add new ones, delete hidden ones, restore shown ones. */
