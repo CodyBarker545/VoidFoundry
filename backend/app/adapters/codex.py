@@ -52,6 +52,12 @@ def local_root(root, worktree):
 MAX_CODEX_CONFIG = 1024 * 1024
 
 
+def _line(value: str, limit: int = 200) -> str:
+    """One bounded plain line from provider text, or "" when it looks like it holds a credential."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in value).split())[:limit]
+    return "" if find_secret(text) else text
+
+
 def _board_names(path) -> set[str] | None:
     """Server names a Codex config file defines under [mcp_servers.*]; None when it cannot be read as
     TOML (the caller then treats the name as taken). An absent file defines nothing."""
@@ -237,6 +243,33 @@ class CodexAdapter(Wire):
         self.mcp = {}  # in-flight MCP tool calls of the current turn: item id -> (server, tool)
         self.current_turn = None
 
+    def side(self, msg) -> list | None:
+        """Events for the notifications that are not part of a turn: Codex's configuration warnings and the
+        `mcpServer/*` family (our server and the operator's own announce their startup, a start-up failure
+        of the board server turns the board tool off). None for any other method, which keeps its usual
+        strict handling. A bad shape of a method in this set is still a protocol error."""
+        method = string(msg["method"])
+        p = msg.get("params", {})
+        if method == "configWarning":
+            require(isinstance(p, dict) and isinstance(p.get("summary"), str))
+            text = _line(p["summary"])
+            return [event("session.warning", code="config_warning", text="Codex configuration: " + text)
+                    if text else event("provider.other", method=method)]
+        if not method.startswith("mcpServer/"):
+            return None
+        require(isinstance(p, dict))
+        if method != "mcpServer/startupStatus/updated":
+            return [event("provider.other", method=method)]
+        name, status = p.get("name"), p.get("status")
+        require(isinstance(name, str) and status in ("starting", "ready", "failed", "cancelled"))
+        if name == BOARD_SERVER and status in ("failed", "cancelled") and self.board:
+            self.board = False  # nothing is auto-allowed or recorded for a server that is not running
+            why = _line(p["failureReason"]) if isinstance(p.get("failureReason"), str) else ""
+            why = why or (_line(p["error"]) if isinstance(p.get("error"), str) else "")
+            return [event("session.warning", code="board_tool_off",
+                          text="The board tool could not start" + (": " + why if why else "."))]
+        return [event("provider.other", method=method, status=status)]
+
     def request(self, method, params):
         self.sequence += 1
         self.write(dict(id=self.sequence, method=method, params=params))
@@ -246,6 +279,9 @@ class CodexAdapter(Wire):
         expected = self.request(method, params)
         for msg in self.receive(ctx):
             if "method" in msg and "id" not in msg:
+                if (notes := self.side(msg)) is not None:  # never buffered: servers announce themselves in bulk
+                    yield from notes
+                    continue
                 if pending is not None:
                     require(len(pending) < 16)
                     pending.append(msg)
@@ -479,6 +515,9 @@ class CodexAdapter(Wire):
                 continue
             method, p = string(msg["method"]), msg.get("params", {})
             require(isinstance(p, dict) and "result" not in msg and "error" not in msg)
+            if "id" not in msg and (notes := self.side(msg)) is not None:
+                yield from notes
+                continue
             if method in SCOPED or method in ("turn/started", "turn/completed"):
                 require(p.get("threadId") == self.thread)
                 if method not in ("turn/started", "turn/completed") and p.get("turnId") != turn:

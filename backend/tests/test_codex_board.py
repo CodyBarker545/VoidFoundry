@@ -231,3 +231,69 @@ def test_board_post_lands_on_the_board_with_turn_history(rig):
     post_turn(rig, sid, 1, "say hello", {"other.txt": "x\n"}, posts)
     card = next(i for i in rig.board(sid)["items"] if i["title"] == "Words")
     assert card["origin"] == "agent" and card["source"]["turn"] == 1 and card["source"]["prompt"] == "say hello"
+
+
+# ---- the notifications the live 0.178.0 run sent once the board server was configured
+
+def startup(name, status, **extra):
+    return dict(method="mcpServer/startupStatus/updated", params=dict(
+        name=name, status=status, threadId=THREAD, error=None, failureReason=None, **extra))
+
+
+def test_many_startup_notices_before_the_turn_reply_do_not_fail_the_turn():
+    """The live failure: more than 16 mcpServer/startupStatus/updated notices ahead of the turn/start reply."""
+    decisions = []
+    worker, ctx = local_ctx(CodexAdapter, decisions, path="/work/fixture")
+    notes = [startup(f"server{n}", status) for n in range(12) for status in ("starting", "ready")]
+    notes.append(startup(BOARD_SERVER, "ready"))
+    worker.incoming[2:2] = [dict(method="configWarning", params=dict(summary="Ignored unknown key", path="C:/x/config.toml"))]
+    worker.incoming[3:3] = notes  # between the thread/start reply and the turn/start reply
+    adapter = CodexAdapter()
+    result = list(adapter.start(ctx)) + list(adapter.turn(ctx, "synthetic"))
+    assert result[-1].kind == "turn.completed" and adapter.board
+    other = [e.data for e in result if e.kind == "provider.other"]
+    assert len(other) == len(notes) and {d["method"] for d in other} == {"mcpServer/startupStatus/updated"}
+    warn = [e.data for e in result if e.kind == "session.warning"]
+    assert warn == [dict(code="config_warning", text="Codex configuration: Ignored unknown key")]
+
+
+@pytest.mark.parametrize("field, value, reason", [("error", "spawn ENOENT\nat x", "spawn ENOENT at x"),
+                                                  ("failureReason", "reauthenticationRequired", "reauthenticationRequired"),
+                                                  (None, None, "")])
+def test_our_server_failing_to_start_turns_the_board_off_with_a_warning(field, value, reason):
+    note = startup(BOARD_SERVER, "failed")
+    if field:
+        note["params"][field] = value
+    args = dict(title="Late", text="x")
+    frames = [note, item_frame("item/started", call_item("c1", ON, args)), elicitation(50),
+              item_frame("item/completed", call_item("c1", ON, args, status="completed"))]
+    adapter, ctx, worker, _, result = turn_replay(frames)
+    warn = [e.data for e in result if e.kind == "session.warning"]
+    assert warn == [dict(code="board_tool_off", text="The board tool could not start" + (": " + reason if reason else "."))]
+    assert result[-1].kind == "turn.completed"  # the turn goes on
+    assert not [e for e in result if e.kind == "board.posted"]  # and nothing is recorded or auto-allowed
+    assert "error" in worker.sent[-1] and not adapter.board
+
+
+def test_another_servers_failure_and_the_other_mcp_family_methods_are_only_bookkeeping():
+    frames = [startup("blender", "failed", durationMs=3),
+              dict(method="mcpServer/oauthLogin/completed", params=dict(name="x", success=True)),
+              dict(method="mcpServer/event/stream/notification", params=dict(subscriptionId="s", notification=dict(method="m", params={})))]
+    adapter, _, _, _, result = turn_replay(frames)
+    assert adapter.board and not [e for e in result if e.kind == "session.warning"]
+    assert [e.data["method"] for e in result if e.kind == "provider.other"] == [
+        "mcpServer/startupStatus/updated", "mcpServer/oauthLogin/completed", "mcpServer/event/stream/notification"]
+
+
+@pytest.mark.parametrize("params", [dict(name=7, status="ready"), dict(name="x", status="exploded"), dict(status="ready")])
+def test_a_malformed_startup_notice_and_unknown_methods_stay_strict(params):
+    _, _, _, _, result = turn_replay([dict(method="mcpServer/startupStatus/updated", params=params)])
+    assert result[-1].kind == "turn.failed" and result[-1].data["error"] == "protocol"
+    _, _, _, _, result = turn_replay([dict(method="somethingElse/changed", params={})])
+    assert result[-1].kind == "turn.completed"  # unknown notifications outside the family: the existing inert handling
+
+
+def test_a_credential_in_a_warning_is_never_shown():
+    secret = "sk-" + "a1B2c3D4" * 5
+    _, _, _, _, result = turn_replay([dict(method="configWarning", params=dict(summary="key " + secret))])
+    assert [e.kind for e in result if e.kind == "session.warning"] == [] and secret not in str([e.data for e in result])

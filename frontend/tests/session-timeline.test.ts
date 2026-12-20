@@ -145,3 +145,17 @@ test("the full_access warning is sticky, other warnings are not", () => {
   expect(turns[0].items[0]).toMatchObject({ sticky: true });
   expect(turns[0].items[1]).not.toHaveProperty("sticky");
 });
+
+test("a turn that fails right after the message was sent still opens with that message; MCP startup bookkeeping is hidden", () => {
+  const folded = timeline([
+    e(1, "session.started", { provider: "codex" }),
+    e(2, "provider.other", { method: "mcpServer/startupStatus/updated", status: "ready" }),
+    e(3, "message.sent", { text: "Hello" }),
+    e(4, "turn.failed", { error: "protocol" }),
+  ]);
+  const failed = folded.find(t => t.status === "failed")!;
+  expect(failed.items[0]).toMatchObject({ kind: "sent", text: "Hello" });
+  expect(failed.outcome).toBe("failed · protocol");
+  expect(folded.filter(t => t.items.some(i => i.kind === "sent"))).toHaveLength(1);
+  expect(folded.flatMap(t => t.items).some(i => i.kind === "other")).toBe(false);
+});

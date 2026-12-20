@@ -45,7 +45,7 @@ export function diffCounts(diff: string, change = "") {
 /** Provider stream bookkeeping (deltas and markers): kept in the recorded data, never shown. */
 export const STREAM_NOISE = new Set(["content_block_start", "content_block_stop", "content_block_delta", "thinking_tokens", "signature_delta",
   "thinking_delta", "text_delta", "input_json_delta", "citations_delta", "message_start", "message_delta", "message_stop", "ping", "stream_event",
-  "command_lifecycle"]);
+  "command_lifecycle", "mcpServer/startupStatus/updated", "mcpServer/oauthLogin/completed", "mcpServer/event/stream/notification"]);
 const isNoise = (data: Record<string, unknown>) => [data.method, data.type, data.subtype, data.event].some(value => typeof value === "string" && STREAM_NOISE.has(value));
 
 const eventName = (data: Record<string, unknown>) => [data.method, data.type, data.subtype, data.event].find((value): value is string => typeof value === "string" && ["rate_limit_event", "status"].includes(value));
@@ -191,6 +191,13 @@ export function timeline(events: Entry[]): Turn[] {
       const item = approvals.get(text(data.request_id));
       if (item) item.outcome = [text(data.decision), text(data.reason)].filter(Boolean).join(" · ");
     } else if (kind === "turn.completed" || kind === "turn.failed" || kind === "turn.interrupted") {
+      // A turn that ends before turn.started (the provider failed right after the message was sent) still opens with that message.
+      if (sent) {
+        turns.push(turn = { key: sent.key, items: [sent] });
+        sent = undefined;
+        draft = thoughts = undefined;
+        tools.clear();
+      }
       turn.status = kind.slice(5) as Turn["status"];
       turn.outcome = [kind.slice(5), text(data.error)].filter(Boolean).join(" · ");
     } else if (kind === "attachment.uploaded") {
