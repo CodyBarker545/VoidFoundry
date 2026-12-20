@@ -40,6 +40,7 @@ function Plan({ data }: { data: Record<string, unknown> }) {
 const approvalSummary = (item: ApprovalItem) => {
   const d = object(item.details);
   const paths = Array.isArray(d.paths) ? d.paths.filter((p): p is string => typeof p === "string") : [];
+  if (text(d.tool) === "ExitPlanMode") return "the plan";
   return text(d.command) || paths.join(", ") || text(d.tool) || item.label;
 };
 
@@ -55,10 +56,15 @@ function EventLines({ entries, hideName }: { entries: { label: string; data: Rec
 }
 
 /** The pending request, docked above the message box. */
-export function ApprovalCard({ item, approve, busy }: { item: ApprovalItem; approve: (id: string, decision: Decision) => void; busy: (id: string) => boolean }) {
-  const act = (decision: Decision) => { if (!busy(item.id)) approve(item.id, decision); };
+export function ApprovalCard({ item, approve, busy }: { item: ApprovalItem; approve: (id: string, decision: Decision, note?: string) => void; busy: (id: string) => boolean }) {
+  const [note, setNote] = useState("");
+  const details = object(item.details);
+  const plan = text(details.tool) === "ExitPlanMode";
+  const blocked = plan ? text(details.blocked) : "";
+  const act = (decision: Decision) => { if (!busy(item.id) && !(blocked && decision !== "deny")) approve(item.id, decision, plan && decision === "deny" && note.trim() ? note.trim() : undefined); };
   return <section className="ss-approval" aria-label="Approval request" tabIndex={0}
     onKeyDown={e => {
+      if ((e.target as HTMLElement).closest("input, textarea")) return;
       const key = e.key.toLowerCase();
       if (busy(item.id) || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
       if (key === "a") { e.preventDefault(); act("allow"); }
@@ -66,10 +72,15 @@ export function ApprovalCard({ item, approve, busy }: { item: ApprovalItem; appr
       else if (key === "escape") { e.preventDefault(); e.stopPropagation(); act("deny"); }
     }}>
     <ApprovalBody item={item} />
-    <div className="wb-actions ss-approve-actions">
+    {plan && <input className="ss-plan-note" aria-label="Note for Claude (optional)" placeholder="Optional note for Claude when you keep planning"
+      maxLength={500} value={note} disabled={busy(item.id)} onChange={e => setNote(e.target.value)} />}
+    {plan ? <div className="wb-actions ss-approve-actions">
+      <button className="primary" disabled={busy(item.id) || !!blocked} title={blocked || undefined} onClick={() => act("allow")}>Approve plan</button>
+      <button disabled={busy(item.id)} onClick={() => act("deny")}>Keep planning</button>
+    </div> : <div className="wb-actions ss-approve-actions">
       {APPROVALS.map(([choice, label]) => <button key={choice} className={choice === "allow" ? "primary" : undefined} disabled={busy(item.id)}
         onClick={() => approve(item.id, choice)}>{label}</button>)}
-    </div>
+    </div>}
   </section>;
 }
 
@@ -77,6 +88,14 @@ function ApprovalBody({ item }: { item: ApprovalItem }) {
   const details = object(item.details);
   const command = text(details.command), tool = text(details.tool), message = text(details.message), diff = text(details.diff);
   const paths = Array.isArray(details.paths) ? details.paths.filter((p): p is string => typeof p === "string") : [];
+  if (tool === "ExitPlanMode") {
+    const blocked = text(details.blocked);
+    return <>
+      <h5>Approve this plan?</h5>
+      <div className="ss-plan-text" role="region" aria-label="Proposed plan" tabIndex={0}><Markdown text={text(details.plan)} /></div>
+      {blocked && <p className="ss-text" role="note">Approve is off: {blocked}</p>}
+    </>;
+  }
   const title = item.label === "command" || command ? "Allow command?" : paths.length ? "Allow edit?"
     : tool ? "Allow " + tool + "?" : "Approval needed · " + item.label;
   const counts = diff ? diffCounts(diff) : undefined;
@@ -91,7 +110,7 @@ function ApprovalBody({ item }: { item: ApprovalItem }) {
 }
 
 function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind, dismissed, dismiss }: { item: Item; attachments: string;
-  canApprove: boolean; approve: (id: string, decision: Decision) => void; busy: (id: string) => boolean; rewind: Rewinding;
+  canApprove: boolean; approve: (id: string, decision: Decision, note?: string) => void; busy: (id: string) => boolean; rewind: Rewinding;
   dismissed: ReadonlySet<number>; dismiss: (key: number) => void }) {
   switch (item.kind) {
     case "checkpoint": return !rewind.canRewind ? null : rewind.open === item.checkpoint
@@ -148,7 +167,7 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind, 
     case "approval":
       // A pending request is pinned above the message box (ApprovalCard); here it is only a one-line record.
       if (!item.outcome && canApprove) return null;
-      return <p className="ss-record" title={item.outcome}>{!item.outcome ? "Not answered" : /^deny/.test(item.outcome) ? "Denied" : "Allowed"}: {approvalSummary(item)}</p>;
+      return <p className="ss-record" title={item.outcome}>{!item.outcome ? "Not answered" : /^deny/.test(item.outcome) ? (text(object(item.details).tool) === "ExitPlanMode" ? "Kept planning" : "Denied") : "Allowed"}: {approvalSummary(item)}</p>;
   }
 }
 
@@ -198,7 +217,7 @@ export function foldSummary(run: Item[]): string {
 }
 
 export function Transcript({ turns, attachments, canApprove, approve, busy, rewind, running = false, dismissed = NONE, dismiss = () => {} }: {
-  turns: Turn[]; attachments: string; canApprove: boolean; approve: (id: string, decision: Decision) => void;
+  turns: Turn[]; attachments: string; canApprove: boolean; approve: (id: string, decision: Decision, note?: string) => void;
   busy: (id: string) => boolean; rewind: Rewinding;
   running?: boolean; dismissed?: ReadonlySet<number>; dismiss?: (key: number) => void;
 }) {

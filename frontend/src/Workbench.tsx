@@ -429,9 +429,9 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
     });
   }
 
-  function approve(approval: string, decision: Decision) {
+  function approve(approval: string, decision: Decision, note?: string) {
     void act("approval:" + approval, async () => {
-      await request(url + "/approvals/" + encodeURIComponent(approval), { data: { decision } });
+      await request(url + "/approvals/" + encodeURIComponent(approval), { data: note ? { decision, note } : { decision } });
     });
   }
 

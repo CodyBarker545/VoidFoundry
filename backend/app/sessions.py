@@ -108,6 +108,14 @@ def contract_decision(contract: TaskContract, kind: str, details: dict) -> tuple
     return "deny", f"{kind} requests are not covered by the task contract"
 
 
+def _plan_exit(kind: str, details: dict) -> bool:
+    """The Claude ExitPlanMode request (T-PLAN-APPROVE): approving it changes the session's mode."""
+    return kind == "mode_change" and details.get("tool") == "ExitPlanMode"
+
+
+KEEP_PLANNING = "The user wants to keep planning. Stay in Plan mode and revise the plan."
+
+
 def _grant_keys(kind: str, details: dict) -> list[str]:
     if kind == "command" and isinstance(details.get("command"), str) and details["command"]:
         return [details["command"]]
@@ -471,14 +479,37 @@ class SessionManager:
         self._update(sid, state="failed", error=error, ended_at=db.now())
 
     # ------------------------------------------------------------ approvals
+    def _plan_exit_refusal(self, sid, live) -> str | None:
+        """Why this session may not leave Plan mode right now, judged against the CURRENT project policy
+        (like change_settings), or None. Leaving Plan mode lands in `ask`, the CLI's default."""
+        row = self.row(sid)
+        if live.ctx.cancel.is_set():
+            return "the session is being cancelled"
+        if row is None or live.ctx.mode != "plan" or row.mode != "plan":
+            return "the session is not in Plan mode"
+        current = self.projects.get(row.project_id) if self.has_project_catalog else live.spec
+        if current is None:
+            return "the session project is no longer active"
+        try:
+            self._human_authority(live, current, row.provider, live.ctx.model, "ask")
+        except SessionError as exc:
+            return exc.detail or "project policy does not allow leaving Plan mode"
+        return None
+
     def _decide(self, sid, kind, details) -> str:
         live = self.live[sid]
         if kind == "file_change":
             live.write_attempts += 1
+        plan_exit = _plan_exit(kind, details) and live.driver == "human"
+        if plan_exit and "blocked" not in details:
+            refusal = self._plan_exit_refusal(sid, live)
+            if refusal:  # the card is still shown, with Approve off and the reason
+                details = {**details, "blocked": refusal[:200]}
         request_id = str(uuid.uuid4())
         with Session(self.engine) as s, s.begin():
             s.add(db.SessionApproval(session_id=sid, request_id=request_id, kind=kind, details=details))
         self._record(sid, event("approval.requested", request_id=request_id, kind=kind, details=details))
+        note = None
         if kind == "command" and (details.get("push") or localmode.is_push(str(details.get("command", "")))):
             decision, decided_by, reason = "deny", PLATFORM, "agents never push"
         elif live.driver == "review":
@@ -486,7 +517,7 @@ class SessionManager:
         elif live.driver == "task":
             decision, reason = contract_decision(live.contract, kind, details)
             decided_by = CONTRACT
-        elif _granted(live.grants, kind, details):
+        elif not plan_exit and _granted(live.grants, kind, details):
             decision, decided_by, reason = "allow", SESSION_GRANT, "allowed for this session earlier"
         else:
             waiter, box = threading.Event(), []
@@ -495,23 +526,56 @@ class SessionManager:
                 if live.ctx.cancel.is_set() or time.monotonic() > live.ctx.deadline:
                     break
             live.pending.pop(request_id, None)
-            decision, decided_by = box[0] if box else ("deny", "platform-timeout")
+            decision, decided_by, *rest = box[0] if box else ("deny", "platform-timeout")
+            note = rest[0] if rest else None
             reason = "operator" if box else "no decision before interrupt or deadline"
             if decision == "allow_session":
-                for key in _grant_keys(kind, details):
-                    live.grants.setdefault(kind, set()).add(key)
-                decision, reason = "allow", "operator, until session authority changes or the session ends"
+                if plan_exit:  # a plan is approved once, never for the session
+                    decision, reason = "allow", "operator"
+                else:
+                    for key in _grant_keys(kind, details):
+                        live.grants.setdefault(kind, set()).add(key)
+                    decision, reason = "allow", "operator, until session authority changes or the session ends"
+        leave_plan = False
+        if plan_exit:
+            if decision == "allow":
+                # Re-checked now: the policy, the mode or a cancel may have changed while the card was open.
+                refusal = details.get("blocked") or self._plan_exit_refusal(sid, live)
+                if refusal:
+                    decision, decided_by, reason = "deny", PLATFORM, refusal[:200]
+                    live.ctx.deny_message = f"Denied: {refusal[:200]}"
+                else:
+                    leave_plan = True
+            elif box:
+                live.ctx.deny_message = KEEP_PLANNING + (f" The user's note: {note}" if note else "")
         with Session(self.engine) as s, s.begin():
             row = s.scalar(select(db.SessionApproval).filter_by(session_id=sid, request_id=request_id))
             row.decision, row.decided_by, row.decided_at = decision, decided_by, db.now()
             if decision == "deny":
                 s.execute(update(db.AgentSession).where(db.AgentSession.id == sid)
                           .values(denials=db.AgentSession.denials + 1))
-        self._record(sid, event("approval.resolved", request_id=request_id, decision=decision,
-                                decided_by=decided_by, reason=reason))
+            resolved = event("approval.resolved", request_id=request_id, decision=decision,
+                             decided_by=decided_by, reason=reason)
+            if leave_plan:
+                # The mode follows the CLI, which leaves Plan mode for `default` (Foundry's `ask`) when the
+                # approved ExitPlanMode is allowed. Row, settings event and audit commit together.
+                agent = s.get(db.AgentSession, sid)
+                self._update(sid, transaction=s, mode="ask")
+                self._record(sid, resolved, s)
+                self._record(sid, event("settings.changed", model=agent.model, effort=agent.effort, mode="ask"), s)
+                audit.record(s, action="workbench.plan_approved", actor=OPERATOR, project_id=agent.project_id,
+                             subject_type="session", subject_id=sid,
+                             data=dict(request_id=request_id, mode="ask", previous="plan",
+                                       plan_chars=len(str(details.get("plan", "")))))
+        if leave_plan:
+            live.ctx.mode = "ask"
+            live.grants.clear()
+        else:
+            self._record(sid, resolved)
         return decision
 
-    def resolve(self, sid: str, request_id: str, decision: str, decided_by: str = OPERATOR) -> bool:
+    def resolve(self, sid: str, request_id: str, decision: str, decided_by: str = OPERATOR,
+                note: str | None = None) -> bool:
         """Operator decision for a human-driven session. Returns False if nothing is waiting.
         `allow_session` also allows later requests of the same kind with the same command text,
         within the same file paths, or with identical details, until authority changes or the session ends. Push is
@@ -522,7 +586,7 @@ class SessionManager:
         if live is None or live.driver != "human" or request_id not in live.pending:
             return False
         waiter, box = live.pending[request_id]
-        box.append((decision, decided_by))
+        box.append((decision, decided_by, note[:500] if note and decision == "deny" else None))
         waiter.set()
         return True
 

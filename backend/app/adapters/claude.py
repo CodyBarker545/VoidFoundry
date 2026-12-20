@@ -38,6 +38,7 @@ def board_config() -> str:
     return json.dumps(dict(mcpServers={BOARD_SERVER: server}), separators=(",", ":"))
 
 
+MAX_PLAN = 30_000  # characters of plan text an operator is asked to approve
 MAX_CLAUDE_CONFIG = 20 * 1024 * 1024
 MAX_CONFIG_DEPTH = 64
 
@@ -286,6 +287,27 @@ class ClaudeAdapter(Wire):
                 details["reason"] = reason
                 if reason in ("command too long to review", "sandbox bypass is refused"):
                     message = f"Denied: {reason}"
+        elif tool == "ExitPlanMode":
+            # T-PLAN-APPROVE: Claude's plan is shown to the operator, who approves it (Claude leaves Plan
+            # mode in this turn) or keeps planning. Only a session that really is in Plan mode can leave it.
+            kind = "mode_change"
+            plan = data.get("plan")
+            details.update(tool="ExitPlanMode", to="ask")
+            if not isinstance(plan, str) or not plan.strip():
+                eligible, details["plan"], message = False, "", "Denied: the plan is empty"
+            elif find_secret(json.dumps(data)):
+                eligible, details["plan"] = False, "[withheld: looks like a secret]"
+                message = "Denied: the plan looks like it holds a secret"
+            elif len(plan) > MAX_PLAN:
+                eligible, details["plan"] = False, "[unavailable: too long to review]"
+                message = f"Denied: the plan is too long to review (over {MAX_PLAN} characters); shorten it"
+            else:
+                details["plan"] = plan
+                eligible = ctx.mode == "plan" and not ctx.cancel.is_set()
+                if not eligible:
+                    message = "Denied: the session is not in Plan mode or is being cancelled"
+            if not eligible:  # the card shows why Approve is off; the manager refuses an allow too
+                details["blocked"] = message.removeprefix("Denied: ")[:200]
         elif ctx.local and tool.startswith("mcp__"):
             # Your own MCP servers (Blender, Godot) in local mode: the approver decides (C22).
             kind = "mcp"
@@ -304,6 +326,9 @@ class ClaudeAdapter(Wire):
             log.warning("claude permission request for unsupported tool %r", tool[:80])
             message = f"Tool {tool[:80]} is not supported for approval"
         decision = ctx.decide(kind, details)
+        spoken, ctx.deny_message = ctx.deny_message, None
+        if tool == "ExitPlanMode" and spoken and decision != "allow":
+            message = spoken[:1200]
         result = (dict(behavior="allow", updatedInput=data)
                   if eligible and decision == "allow" and not ctx.cancel.is_set()
                   else dict(behavior="deny", message=message))

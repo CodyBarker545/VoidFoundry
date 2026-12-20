@@ -30,6 +30,9 @@ class SessionContext:
     # Trusted local mode (C20, C22): the operator's own CLI configuration, sign-ins and MCP
     # servers on Windows, in a Git worktree. False means the isolated worker.
     local: bool = False
+    # A reason the session manager sets with a deny, for the one request that wants it spoken back to
+    # the agent (ExitPlanMode: "keep planning" and its note). Read once by the adapter, then cleared.
+    deny_message: str | None = None
 
 
 class Adapter(Protocol):

@@ -56,6 +56,7 @@ class Upload(Strict):
 
 class Approval(Strict):
     decision: Literal["allow", "allow_session", "deny"]
+    note: str | None = Field(default=None, max_length=500)  # "Keep planning" only: told to the agent
 
 
 class End(Strict):
@@ -297,11 +298,13 @@ def router(engine):
     def resolve(request: Request, project_id: str, sid: str, approval_id: str, data: Approval, spec=Depends(project)):
         manager = request.app.state.sessions
         owned(manager.row(sid), project_id)
+        if data.note and find_secret(data.note):
+            raise HTTPException(422, dict(code="secret", detail="The note looks like it holds a secret"))
         with lock:
             operation = operations.get(sid)
             if operation is not None and approval_id not in operation.resolved:
                 try:
-                    accepted = manager.resolve(sid, approval_id, data.decision)
+                    accepted = manager.resolve(sid, approval_id, data.decision, note=data.note)
                 except KeyError:  # the request expired or was interrupted while resolving it
                     accepted = False
                 if accepted:
