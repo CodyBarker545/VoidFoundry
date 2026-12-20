@@ -426,7 +426,7 @@ def test_images_unsupported_and_busy(workbench, monkeypatch):
         wait_for(lambda: client.get(url).json()["running"])
         busy = client.post(url + "/attachments", json=body)
         assert busy.status_code == 409 and busy.json()["detail"]["code"] == "busy"
-    # An adapter without attach (Codex app-server today) refuses upload and send, and the flag is false.
+    # An adapter without attach refuses upload and send, and the flag is false.
     adapter.script = [[{"say": "ok"}]]
     monkeypatch.setattr(adapter, "attach", None)
     other, _ = create(client, base)

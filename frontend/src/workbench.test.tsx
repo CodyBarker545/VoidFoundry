@@ -707,6 +707,21 @@ test("pastes and drops images, caps at four, shows refusal messages, and hides t
   expect(screen.queryByLabelText("Choose images")).toBeNull();
 });
 
+test("a Codex session shows Attach images, names Codex in the disclosure and follows the backend images flag", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const codex = () => [{ id: "mock", name: "Codex", efforts: ["high"], models: [{ id: "fixture", modes: ["ask"] }] }];
+  fake([], false, { directoryProviders: codex });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByRole("textbox", { name: "Message" });
+  expect(screen.getByRole("button", { name: "Attach images" }).getAttribute("title")).toMatch(/sent to Codex\u0027s service with your message. Up to 4/);
+  expect(screen.getByLabelText("Choose images")).toBeTruthy();
+  cleanup();
+  fake([], false, { images: false, directoryProviders: codex });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByRole("textbox", { name: "Message" });
+  expect(screen.queryByRole("button", { name: "Attach images" })).toBeNull();
+});
+
 test("the header is one line and the actions sit in the ⋯ menu", async () => {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   fake();

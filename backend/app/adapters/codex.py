@@ -1,4 +1,5 @@
 """Codex app-server v2. IDs are correlated per process, thread, turn and item."""
+import base64
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import tempfile
 import threading
 import tomllib
 from contextlib import ExitStack
+from hashlib import sha256
 from itertools import chain
 from pathlib import Path
 from time import monotonic
@@ -17,7 +19,7 @@ from ..scope import normalize
 from ..secretscan import find_secret
 from ..worker import MAX_LINE
 from .base import EFFORTS, SessionContext
-from .claude import BOARD_SERVER, board_config
+from .claude import BOARD_SERVER, IMAGES, board_config
 from .wire import ProtocolError, Wire, counts, frame, identifier, model_name, relative, require, string
 
 
@@ -231,6 +233,7 @@ class CodexAdapter(Wire):
         self.totals = {}  # cumulative thread usage at the end of the previous turn
         self.board = True  # the platform board tool is ours (False once its name is found taken)
         self.notices = []
+        self.images = []
         self.mcp = {}  # in-flight MCP tool calls of the current turn: item id -> (server, tool)
         self.current_turn = None
 
@@ -369,6 +372,15 @@ class CodexAdapter(Wire):
         allow = eligible and decision == "allow" and not ctx.cancel.is_set()
         self.write({"id": request, "result": {"decision": "accept" if allow else "decline"}})
 
+    def attach(self, attachment_id: str, media_type: str, content: bytes):
+        """Internal input only, after the caller's image validation and re-encoding. Same limits as Claude."""
+        require(media_type in IMAGES and isinstance(content, bytes) and 0 < len(content) <= 512 * 1024)
+        require(len(self.images) < 4 and sum(len(i[2]) for i in self.images) + len(content) <= 512 * 1024)
+        self.images.append((identifier(attachment_id), media_type, content))
+
+    def clear_images(self):
+        self.images.clear()
+
     def board_call(self, ctx, params) -> bool:
         """True when an MCP approval is for our own board server in this thread and turn. The request names
         the server, not the tool, so the tool comes from the in-flight call items: every one of them must be
@@ -422,10 +434,23 @@ class CodexAdapter(Wire):
             yield event("provider.other", item=kind)
 
     def exchange(self, ctx, text):
+        try:
+            yield from self._exchange(ctx, text)
+        finally:
+            self.images.clear()  # whether the turn ended, failed or was closed early: nothing rides to the next
+
+    def _exchange(self, ctx, text):
         pending = []
         awaiting_resumed_turn = self.awaiting_resumed_turn
         self.awaiting_resumed_turn = False
         params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}
+        for key, mime, data in self.images:
+            # The schema's `image` input item with a data URL: nothing is written to disk, so no file can
+            # leak into the worktree or linger after the turn, and no path is ever passed to Codex.
+            url = "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii")
+            params["input"].append({"type": "image", "url": url})
+            yield event("attachment.added", attachment_id=key, media_type=mime, sha256=sha256(data).hexdigest())
+        self.images.clear()
         if ctx.model:
             params["model"] = model_name(ctx.model)
         if ctx.effort:
