@@ -127,3 +127,21 @@ test("provider stream bookkeeping is hidden while genuine other events stay in t
   const labels = turns.flatMap(t => t.items).flatMap(i => i.kind === "other" ? i.entries.map(x => x.data.method) : []);
   expect(labels).toEqual(["future_thing"]);
 });
+
+test("rate_limit_event and status hide while fine, and show one warning line for a rejection, warning or error", () => {
+  const items = (...events: Entry[]) => timeline([e(1, "turn.started", {}), ...events]).flatMap(t => t.items);
+  expect(items(e(2, "provider.other", { method: "rate_limit_event" }), e(3, "provider.other", { method: "rate_limit_event", rate_limit_info: { status: "allowed" } }),
+    e(4, "provider.other", { method: "status", status: "ok" }))).toEqual([]);
+  const rejected = items(e(2, "provider.other", { method: "rate_limit_event", rate_limit_info: { status: "rejected", resets_at: "2026-12-20T10:00:00Z" } }));
+  expect(rejected).toHaveLength(1);
+  expect(rejected[0]).toMatchObject({ kind: "notice", tone: "warning" });
+  expect((rejected[0] as { text: string }).text).toMatch(/^Rate limit reached · resets /);
+  expect(items(e(2, "provider.other", { method: "rate_limit_event", status: "allowed_warning" }))[0]).toMatchObject({ text: "Rate limit warning" });
+  expect(items(e(2, "provider.other", { method: "status", error: "overloaded" }))[0]).toMatchObject({ kind: "notice", text: "Status: overloaded", tone: "warning" });
+});
+
+test("the full_access warning is sticky, other warnings are not", () => {
+  const turns = timeline([e(1, "session.warning", { code: "full_access", text: "Full access." }), e(2, "session.warning", { code: "dirty_checkout", text: "Dirty." })]);
+  expect(turns[0].items[0]).toMatchObject({ sticky: true });
+  expect(turns[0].items[1]).not.toHaveProperty("sticky");
+});

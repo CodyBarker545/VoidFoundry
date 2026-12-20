@@ -898,3 +898,46 @@ test("a Switched-to line is one muted line, and an other-kind tool shows its own
   expect(screen.getByText("ToolSearch", { selector: ".ss-tool-name" })).toBeTruthy();
   expect(screen.queryByText("other", { selector: ".ss-tool-name" })).toBeNull();
 });
+
+test("the full_access warning has no dismiss button, a dirty_checkout warning does", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "session.warning", data: { code: "full_access", text: "Full access is on." } },
+    { sequence: 2, kind: "session.warning", data: { code: "dirty_checkout", text: "The main checkout has uncommitted changes." } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  await screen.findByText("Full access is on.");
+  expect(screen.getAllByRole("button", { name: "Dismiss warning" })).toHaveLength(1);
+});
+
+test("a run of tool rows folds into one collapsed line; text, file edits, errors and a pending approval stay visible", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const tool = (n: number, name: string, summary: string, exit = 0) => [
+    { sequence: n, kind: "tool.started", data: { call_id: "c" + n, tool: name, summary } },
+    { sequence: n + 1, kind: "tool.completed", data: { call_id: "c" + n, exit_code: exit } }];
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    ...tool(2, "shell", "git ls-files"), ...tool(4, "shell", "ls -la"), ...tool(6, "read", "src/a.ts"), ...tool(8, "search", "TODO"),
+    { sequence: 10, kind: "file.changed", data: { path: "src/a.ts", change: "update", diff: "+x" } },
+    { sequence: 11, kind: "message.completed", data: { text: "All done here" } },
+    ...tool(12, "shell", "false", 1),
+    { sequence: 14, kind: "approval.requested", data: { request_id: "pend", kind: "command", details: { command: "rm -rf build" } } },
+    { sequence: 15, kind: "turn.failed", data: { error: "provider exploded" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const fold = (await screen.findByText("Ran 2 commands, read 1 file, searched 1 time")).closest("details")!;
+  expect(fold.hasAttribute("open")).toBe(false);
+  expect(fold.querySelectorAll("details.ss-tool")).toHaveLength(4);
+  // Visible without expanding: assistant text, the edited file, the failure, and the pinned approval.
+  expect(screen.getByText("All done here").closest("details.ss-fold")).toBeNull();
+  expect(screen.getByText("src/a.ts", { selector: "code.ss-path" }).closest("details.ss-fold")).toBeNull();
+  expect(screen.getByText("Turn failed · provider exploded")).toBeTruthy();
+  expect(screen.getByText("Ran 1 command, 1 failed")).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Approval request" })).toBeTruthy();
+  expect(screen.getByText("rm -rf build", { selector: "code" })).toBeTruthy();
+});
+
+test("while a turn runs the fold shows the latest activity and stays collapsed", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "tool.started", data: { call_id: "c", tool: "shell", summary: "npm test" } }], true);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const line = await screen.findByText("Running: npm test");
+  expect(line.closest("details")!.hasAttribute("open")).toBe(false);
+});

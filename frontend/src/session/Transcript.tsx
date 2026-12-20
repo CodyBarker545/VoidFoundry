@@ -106,6 +106,7 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind, 
     case "message": return item.text ? <div className="ss-assistant"><Markdown text={item.text} /></div> : null;
     case "context": return <p className="ss-context">{item.text}</p>;
     case "notice":
+      if (item.tone === "warning" && item.sticky) return <p className="ss-notice ss-warning">{item.text}</p>;
       if (item.tone === "warning") return dismissed.has(item.key) ? null : <div className="ss-notice ss-warning ss-dismissible">
         <span>{item.text}</span><DismissButton label="Dismiss warning" onClick={() => dismiss(item.key)} /></div>;
       return <p className={"ss-notice" + (item.tone ? " ss-" + item.tone : "")} title={item.title}>{item.text}</p>;
@@ -153,15 +154,68 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind, 
 }
 
 const NONE: ReadonlySet<number> = new Set();
-export function Transcript({ turns, attachments, canApprove, approve, busy, rewind, dismissed = NONE, dismiss = () => {} }: {
+const FOLDABLE = new Set(["tool", "reasoning", "approval", "other", "collapsed"]);
+type ToolRow = Extract<Item, { kind: "tool" }>;
+const toolFailed = (item: ToolRow) => item.exit !== undefined ? item.exit !== 0 : /fail|error|denied|declined|refused/i.test(item.status);
+
+/** Runs of consecutive tool rows, thinking, answered approvals and background events fold into one line; a pending approval is pinned elsewhere. */
+function fold(items: Item[], canApprove: boolean): (Item | Item[])[] {
+  const out: (Item | Item[])[] = [];
+  let run: Item[] = [];
+  const flush = () => {
+    if (run.some(item => item.kind === "tool" || item.kind === "approval")) out.push(run); else out.push(...run);
+    run = [];
+  };
+  for (const item of items) {
+    if (item.kind === "approval" && !item.outcome && canApprove) continue;
+    if (FOLDABLE.has(item.kind)) run.push(item);
+    else { flush(); out.push(item); }
+  }
+  flush();
+  return out;
+}
+
+const plural = (n: number, one: string, many = one + "s") => n + " " + (n === 1 ? one : many);
+function classify(label: string): "ran" | "read" | "searched" | "edited" | "used" {
+  const name = label.toLowerCase();
+  if (/^(shell|bash|command|exec|run|terminal)/.test(name)) return "ran";
+  if (/^(read|view|cat)/.test(name)) return "read";
+  if (/^(grep|glob|search|find|websearch|web_search|ls)/.test(name)) return "searched";
+  if (/^(edit|write|patch|update|multiedit|notebook)/.test(name)) return "edited";
+  return "used";
+}
+export function foldSummary(run: Item[]): string {
+  const count = { ran: 0, read: 0, searched: 0, edited: 0, used: 0 };
+  let approvals = 0, failed = 0;
+  for (const item of run) {
+    if (item.kind === "tool") { count[classify(item.label)]++; if (toolFailed(item)) failed++; }
+    else if (item.kind === "approval") approvals++;
+  }
+  const parts = [count.ran && "ran " + plural(count.ran, "command"), count.read && "read " + plural(count.read, "file"),
+    count.searched && "searched " + plural(count.searched, "time"), count.edited && "edited " + plural(count.edited, "file"),
+    count.used && "used " + plural(count.used, "tool"), approvals && plural(approvals, "approval"), failed && failed + " failed"].filter(Boolean) as string[];
+  const line = parts.join(", ");
+  return line.charAt(0).toUpperCase() + line.slice(1);
+}
+
+export function Transcript({ turns, attachments, canApprove, approve, busy, rewind, running = false, dismissed = NONE, dismiss = () => {} }: {
   turns: Turn[]; attachments: string; canApprove: boolean; approve: (id: string, decision: Decision) => void;
   busy: (id: string) => boolean; rewind: Rewinding;
-  dismissed?: ReadonlySet<number>; dismiss?: (key: number) => void;
+  running?: boolean; dismissed?: ReadonlySet<number>; dismiss?: (key: number) => void;
 }) {
-  return <>{turns.map(turn => <section className={"ss-turn" + (turn.undone ? " ss-undone" : "")} key={turn.key}>
+  return <>{turns.map((turn, turnIndex) => <section className={"ss-turn" + (turn.undone ? " ss-undone" : "")} key={turn.key}>
     {turn.number !== undefined && <h4>Turn {turn.number}{turn.undone && <small> · files rewound</small>}</h4>}
-    {turn.items.map(item => <TranscriptItem key={item.key} item={item} attachments={attachments} canApprove={canApprove}
-      approve={approve} busy={busy} rewind={rewind} dismissed={dismissed} dismiss={dismiss} />)}
+    {fold(turn.items, canApprove).map((entry, index, all) => {
+      const row = (item: Item) => <TranscriptItem key={item.key} item={item} attachments={attachments} canApprove={canApprove}
+        approve={approve} busy={busy} rewind={rewind} dismissed={dismissed} dismiss={dismiss} />;
+      if (!Array.isArray(entry)) return row(entry);
+      const live = running && turnIndex === turns.length - 1 && !all.slice(index + 1).some(Array.isArray);
+      const latest = [...entry].reverse().find((item): item is ToolRow => item.kind === "tool");
+      return <details className={"ss-fold" + (entry.some(item => item.kind === "tool" && toolFailed(item)) ? " ss-fold-failed" : "")} key={entry[0].key}>
+        <summary>{live ? "Running: " + (latest ? latest.summary || latest.label : foldSummary(entry)) : foldSummary(entry)}</summary>
+        <div className="ss-fold-body">{entry.map(row)}</div>
+      </details>;
+    })}
     {(turn.status === "failed" || turn.status === "interrupted") &&
       <p className={"ss-notice " + (turn.status === "failed" ? "ss-error" : "ss-warning")}>Turn {turn.outcome}</p>}
   </section>)}</>;

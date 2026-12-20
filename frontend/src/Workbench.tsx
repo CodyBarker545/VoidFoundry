@@ -567,7 +567,7 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
         <div className="wb-log-wrap">
         <div className="wb-log" aria-label="Session timeline" aria-live="polite"
           onScroll={e => { const el = e.currentTarget; follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; setAtBottom(follow.current); }}>
-          <Transcript turns={turns} attachments={url + "/attachments"} 
+          <Transcript turns={turns} attachments={url + "/attachments"} running={!!working} 
             canApprove={selected.state === "active"} approve={approve} busy={approval => pending.has("approval:" + approval)}
             dismissed={dismissed} dismiss={key => setDismissedWarnings(previous => ({ ...previous, [id]: [...(previous[id] ?? []), key] }))}
             rewind={{ canRewind: selected.state === "active" && !working && !ending, open: rewinding[id], busy: pending.has("rewind:" + id),
