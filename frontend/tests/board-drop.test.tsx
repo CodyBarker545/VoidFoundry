@@ -163,7 +163,7 @@ test("upload refusals appear as toasts and do not stop the other files", async (
   const toasts = screen.getAllByRole("alert").map((a) => a.textContent);
   expect(toasts).toEqual([
     "big.png is too large (at most 25 MiB).",
-    "page.svg is not a type the board can show (images, .glb models, .md and .txt files).",
+    "page.svg is not a type the board can show (images, .glb models, PDF and .docx files, .md and .txt files, and common code files).",
     "more.png was not added: this board already has the most uploads it can hold.",
   ]);
   expect(posts()).toHaveLength(4);

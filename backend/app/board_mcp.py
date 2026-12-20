@@ -30,6 +30,8 @@ def check_path(value, field):
         raise ValueError(f"{field} is longer than {MAX_PATH} characters")
     if not safe_relative(value):
         raise ValueError(f"{field} must be a canonical repository-relative path")
+    if value.lower().endswith(".doc"):
+        raise ValueError("Old .doc files can't be shown; save it as .docx")
     return value
 
 

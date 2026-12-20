@@ -488,3 +488,33 @@ def test_posts_count_towards_the_cap_and_two_readers_make_no_duplicates(rig):
         keys = s.scalars(select(db.BoardItem.auto_key).filter_by(session_id=sid)).all()
         assert len(keys) == len(set(keys)) == 300  # 5 automatic cards and 295 of the 305 posts
         assert sum(k.startswith("post:") for k in keys) == 295
+
+
+def test_pdf_docx_and_more_source_files_are_cards_and_are_checked_by_content(rig):
+    """T-BOARD-FILES: the agent path. Changed .pdf, .docx and source files become cards; the file route refuses bytes that are
+    not what the name says (the viewer would otherwise be handed a fake PDF or a binary 'source' file)."""
+    import io
+    import zipfile
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("word/document.xml", "<w:document/>")
+    docx = out.getvalue()
+    pdf = b"%PDF-1.4\n%%EOF\n"
+    sid = rig.session(rig.start)
+    t1 = rig.turn(sid, 1, "docs", {"docs/spec.pdf": pdf, "docs/brief.docx": docx, "fake/a.pdf": b"nope", "fake/b.docx": b"nope",
+                                    "fake/bin.py": b"a\x00b", "game/main.lua": b"print(1)", "game/Hero.cs": b"class Hero {}",
+                                    "game/fx.hlsl": b"float4 main() { return 0; }", "old/legacy.doc": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"})
+    kinds = {i["source"]["path"]: i["kind"] for i in rig.board(sid)["items"]}
+    assert kinds["docs/spec.pdf"] == "document" and kinds["docs/brief.docx"] == "document"
+    assert kinds["game/main.lua"] == kinds["game/Hero.cs"] == kinds["game/fx.hlsl"] == "code"
+    assert "old/legacy.doc" not in kinds  # an old .doc never becomes a card
+    ok = rig.get(sid, "", path="docs/spec.pdf", revision=t1)
+    assert ok.status_code == 200 and ok.content == pdf and ok.headers["content-type"] == "application/pdf"
+    ok = rig.get(sid, "", path="docs/brief.docx", revision=t1)
+    assert ok.status_code == 200 and ok.content == docx and "wordprocessingml" in ok.headers["content-type"]
+    assert ok.headers["x-content-type-options"] == "nosniff"
+    for path in ("fake/a.pdf", "fake/b.docx", "fake/bin.py"):
+        r = rig.get(sid, "", path=path, revision=t1)
+        assert r.status_code == 415 and r.json()["detail"]["code"] == "unsupported_type", path
+    assert rig.get(sid, "", path="game/main.lua", revision=t1).headers["content-type"] == "text/plain; charset=utf-8"

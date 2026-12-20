@@ -71,6 +71,13 @@
 .bd-image { width: 100%; height: 100%; object-fit: contain; display: block; background: #0b0b10; }
 .bd-diff { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; background: #0d1117; }
 .bd-code { margin: 0; padding: 8px; font: 12px/1.45 ui-monospace, Consolas, monospace; color: #e6e6ef; background: #0d1117; min-height: 100%; box-sizing: border-box; white-space: pre; }
+.bd-codebox { display: flex; min-height: 100%; min-width: max-content; background: #0d1117; }
+.bd-codebox > .bd-code { flex: 1 1 auto; min-height: 0; }
+.bd-gutter { margin: 0; padding: 8px 10px 8px 10px; font: 12px/1.45 ui-monospace, Consolas, monospace; text-align: right; color: #6e7681; background: #0d1117;
+  border-right: 1px solid #21262d; user-select: none; flex: 0 0 auto; position: sticky; left: 0; }
+.bd-pdf { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+.bd-docx table { border-collapse: collapse; margin: 6px 0; } .bd-docx td, .bd-docx th { border: 1px solid #3a3848; padding: 3px 6px; }
+.bd-docx h1, .bd-docx h2, .bd-docx h3 { margin: 10px 0 4px; } .bd-docx p { margin: 4px 0; } .bd-docx ul, .bd-docx ol { margin: 4px 0; padding-left: 22px; }
 .tok-c { color: #7d8590; } .tok-s { color: #a5d6ff; } .tok-n { color: #79c0ff; } .tok-k { color: #ff9bce; }
 .bd-doc, .bd-note { padding: 8px 10px; font-size: 13px; line-height: 1.45; user-select: text; }
 .bd-note-edit { display: flex; flex-direction: column; gap: 6px; }
