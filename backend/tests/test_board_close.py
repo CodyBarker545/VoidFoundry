@@ -111,11 +111,20 @@ def test_guard_and_ownership(rig):
     assert rig.client.get(url(rig, other, "/closed")).json() == dict(items=[])
     with Session(rig.engine) as s:
         assert s.get(db.BoardItem, item["id"]).closed is False
+    assert patch(rig, sid, item["id"], closed=True).status_code == 200
+    owner_closed = rig.client.get(url(rig, sid, "/closed"))
+    assert owner_closed.status_code == 200
+    assert [entry["id"] for entry in owner_closed.json()["items"]] == [item["id"]]
+    assert rig.client.get(url(rig, other, "/closed")).json() == dict(items=[])
     assert rig.client.get(url(rig, "nope", "/closed")).status_code == 404
     assert rig.client.patch(url(rig, sid, f"/items/{item['id']}"), json=dict(closed=True), headers={"Origin": "http://evil.example"}
                             ).status_code in (401, 403)
     bare = rig.client.get(url(rig, sid, "/closed"), headers={"Origin": "http://evil.example"})
     assert bare.status_code in (401, 403)
+
+    request = rig.client.build_request("GET", url(rig, sid, "/closed"))
+    del request.headers["X-Void-Foundry"]
+    assert rig.client.send(request).status_code in (401, 403)
 
 
 def test_create_cannot_set_closed(rig):
