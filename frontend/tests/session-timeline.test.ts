@@ -112,9 +112,10 @@ test("provider.other events that carry usage become the compact usage line; the 
     e(4, "provider.other", { message: "unknown_notification" }),
     e(5, "turn.completed")]);
   const list = rows.find(t => t.number === 1)!.items;
-  expect(list[0]).toMatchObject({ kind: "notice", text: "Context usage · input tokens: 10 · output tokens: 3" });
+  // The merged Other events group comes first, the latest context line closes the turn.
   expect(list).toHaveLength(2);
-  expect(list[1]).toMatchObject({ kind: "other" });
-  expect((list[1] as { entries: unknown[] }).entries).toHaveLength(2); // one disclosure, not a heading per event
+  expect(list[0]).toMatchObject({ kind: "other" });
+  expect((list[0] as { entries: unknown[] }).entries).toHaveLength(2); // one disclosure, not a heading per event
+  expect(list[1]).toMatchObject({ kind: "context", text: "Context usage · input tokens: 10 · output tokens: 3" });
   expect(list.some(i => i.kind === "collapsed")).toBe(false);
 });
