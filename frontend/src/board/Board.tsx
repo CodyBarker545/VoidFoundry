@@ -7,7 +7,7 @@ import {
 import "@excalidraw/excalidraw/index.css";
 import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import type { ExcalidrawElement, NonDeleted, ExcalidrawEmbeddableElement } from "@excalidraw/excalidraw/element/types";
-import { Archive, Eye, Plus } from "lucide-react";
+import { Archive, Eye, PencilRuler, Plus } from "lucide-react";
 import {
   compareUrls as itemCompareUrls, createItem, itemDiffUrl, itemFileUrl, isFileBacked, isProjectFile, itemPath, loadBoard, loadClosed, patchItem,
   saveScene, StaleBoard, TooLarge, UploadRefused, uploadFile,
@@ -138,6 +138,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   projectId: string; sessionId: string; data: BoardData; reload: () => Promise<BoardData>; live: boolean; refresh: number;
 }) {
   const [api, setApi] = useState<ExcalidrawImperativeAPI | null>(null);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
   const items = useRef(new Map<string, BoardItem>(data.items.filter((i) => !i.closed).map((i) => [i.id, i])));
   const localAdded = useRef(new Map<string, number>()); // protect cards created while a refresh was in flight
@@ -170,7 +171,6 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set());
   const [enlargedId, setEnlargedId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [humanCount, setHumanCount] = useState(() => data.scene.length);
   const [note, setNote] = useState<string | null>(null);
   const [hiddenOpen, setHiddenOpen] = useState(false);
   const [problem, setProblem] = useState("");
@@ -654,7 +654,6 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     const sig = own.join(",") + "|" + viewport.x + "," + viewport.y + "," + viewport.zoom;
     // Pasted images would carry base64 files past the size cap: images belong on the board as items, not in the scene.
     const scene = elements.filter((el) => !el.isDeleted && !isCard(el) && el.type !== "image");
-    setHumanCount((n) => (n === scene.length ? n : scene.length));
     if (signature.current === null) {
       signature.current = sig;
       localBase.current = structuredClone(scene);
@@ -866,10 +865,9 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   const all = [...items.current.values()];
   const hiddenItems = all.filter((i) => i.hidden);
   const enlarged = enlargedId ? items.current.get(enlargedId) : undefined;
-  const empty = humanCount === 0 && all.every((i) => i.hidden);
 
   return (
-    <div className="bd-root" ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}
+    <div className={toolsOpen ? "bd-root bd-tools-open" : "bd-root"} ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}
       onDragOverCapture={(e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
       onDropCapture={(e) => {
         if (!hasFiles(e)) return;
@@ -889,16 +887,18 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
         renderEmbeddable={renderEmbeddable}
         onLinkOpen={(el, event) => { if (isCard(el)) event.preventDefault(); }}
         UIOptions={{
-          canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, toggleTheme: false, clearCanvas: false },
+          canvasActions: { loadScene: false, saveToActiveFile: false, export: false, saveAsImage: false, toggleTheme: false, clearCanvas: false, changeViewBackgroundColor: false },
           tools: { image: false },
         }}
       >
         <MainMenu>
-          <MainMenu.DefaultItems.ChangeCanvasBackground />
           <MainMenu.DefaultItems.Help />
         </MainMenu>
       </Excalidraw>
-      {empty && <p className="bd-empty muted">Items this session produces will appear here.</p>}
+      <button type="button" className="bd-tools-toggle" aria-label="Drawing tools"
+        aria-expanded={toolsOpen} title="Drawing tools" onClick={() => setToolsOpen(!toolsOpen)}>
+        <PencilRuler size={16} aria-hidden="true" />
+      </button>
       <div className="bd-controls">
         <div className="bd-filter" role="group" aria-label="Show">
           {FILTERS.map(([value, label]) => <button key={value} type="button" aria-pressed={filter === value}

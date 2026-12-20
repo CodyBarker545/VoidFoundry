@@ -56,9 +56,9 @@ test("the session screen: three columns, newest first, search, select, new sessi
   await screen.findByRole("heading", { name: "New session" });
   expect(screen.queryByLabelText("Workbench sessions")).toBeNull();
   expect(screen.queryByRole("button", { name: "Main Chat" })).toBeNull();
-  // Underneath: the board layer fills the screen with its placeholder; both panels sit in front of it.
+  // Underneath: the empty board layer fills the screen; both panels sit in front of it.
   const board = screen.getByRole("region", { name: "Board" });
-  expect(within(board).getByText("Items this session produces will appear here.")).toBeTruthy();
+  expect(board.textContent).toBe("");
   const screenRoot = board.parentElement!;
   expect(screenRoot.firstElementChild).toBe(board);
   const dock = screenRoot.querySelector(".sh-dock")!;

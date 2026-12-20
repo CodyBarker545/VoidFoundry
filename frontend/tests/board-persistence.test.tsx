@@ -279,7 +279,7 @@ test("+ Note posts a note at the centre of the board beside the panels, off any 
   });
   render(<div className="sh-screen"><div className="sh-dock"><section className="sh-chat" /></div><Board projectId="p" sessionId="add" /></div>);
   await screen.findByTestId("canvas");
-  expect(screen.getByText("Items this session produces will appear here.")).toBeTruthy();
+  expect(screen.queryByText("Items this session produces will appear here.")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Note" }));
   expect((screen.getByRole("button", { name: "Add note" }) as HTMLButtonElement).disabled).toBe(true);
   fireEvent.change(screen.getByLabelText("Note text"), { target: { value: "Remember the gem\nsecond line" } });
@@ -336,7 +336,7 @@ test("pagehide sends the queued edit at once with keepalive, even while an earli
   } finally { release(); firstMove = undefined; }
 });
 
-test("switching sessions flushes pending saves first and shows the other board, with the empty state", async () => {
+test("switching sessions flushes pending saves first and shows the other empty board", async () => {
   boards.s1 = { scene: [], viewport: null, revision: 0, items: [item("a", "note")] };
   boards.s2 = { scene: [], viewport: null, revision: 0, items: [] };
   const { rerender } = render(<BoardPanel projectId="p" sessionId="s1" />);
@@ -352,16 +352,17 @@ test("switching sessions flushes pending saves first and shows the other board, 
   // Saves made on the way out may outlive the page; the ones made while working are ordinary requests.
   expect([on("PATCH", "s1")[0].keepalive, on("PUT", "s1")[0].keepalive]).toEqual([true, true]);
   expect(on("PUT", "move")[0]?.keepalive).toBeUndefined();
-  await screen.findByText("Items this session produces will appear here.");
+  await screen.findByTestId("canvas");
+  expect(screen.queryByText("Items this session produces will appear here.")).toBeNull();
   expect(on("GET", "s2")).toHaveLength(1);
   expect(on("PUT", "s2")).toHaveLength(0);
 });
 
-test("without a session the panel shows the empty hint and loads nothing", () => {
+test("without a session the panel stays empty and loads nothing", () => {
   const before = calls.length;
   render(<BoardPanel projectId="p" sessionId="" />);
   expect(screen.getByRole("region", { name: "Board" })).toBeTruthy();
-  expect(screen.getByText("Items this session produces will appear here.")).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Board" }).textContent).toBe("");
   expect(calls.length).toBe(before);
 });
 
