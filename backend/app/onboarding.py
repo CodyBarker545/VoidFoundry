@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic import Field, StrictBool, model_validator
 from sqlalchemy import select
 
-from . import database as db, projects
+from . import database as db, projects, readiness
 from .gitsafe import GitError, git, git_bytes
 from .knowledge import Index, SENSITIVE, read_document
 from .planning import Strict, Label
@@ -95,12 +95,14 @@ class Registration(Strict):
     path: str | None = Field(default=None, min_length=1, max_length=260)
     parent: str | None = Field(default=None, min_length=1, max_length=260)
     init_git: StrictBool = False
+    # link/new: the token the preview of this same request returned.
+    preview_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     execution: StrictBool = True
     providers: list[Literal["claude", "codex"]] = Field(default=["claude", "codex"], min_length=1, max_length=2)
 
     @model_validator(mode="after")
     def shape(self):
-        extra = {"path", "parent", "init_git", "execution", "providers"} & self.model_fields_set
+        extra = {"path", "parent", "init_git", "execution", "providers", "preview_token"} & self.model_fields_set
         if self.mode in ("create", "register"):
             if self.folder is None or extra:
                 raise ValueError("folder is required and link/new fields are not allowed in this mode")
@@ -120,13 +122,14 @@ class Registration(Strict):
 GAME = ("d:", "softwareeng", "game")
 HIDDEN_NAMES = {"championsinsight"}
 MARKERS = ("README.md", "package.json", "pyproject.toml", "project.godot")
-SKIP_DIRS = {".git", "node_modules", ".venv"}
 FILE_CAP = 100000
 BIG_FILE = 50 * 1024 * 1024
 LISTED = 50
 GITIGNORE = "__pycache__/\nnode_modules/\n.venv/\n*.log\n.env\n"
 # State conflicts answer 409; everything else a refusal returns is 422.
-CONFLICTS = {"overlap", "foundry_checkout", "name_conflict", "exists", "no_git", "no_marker", "refused_files", "catalog_changed"}
+CONFLICTS = {"overlap", "foundry_checkout", "name_conflict", "exists", "no_git", "no_marker", "refused_files", "catalog_changed",
+             "preview_changed", "git_appeared"}
+CREDENTIAL_NAME = "(a file with a credential-shaped name)"
 
 
 class Refusal(Exception):
@@ -189,54 +192,60 @@ def refusable(rel):
     return bool(find_secret(rel) or name.startswith((".env", "id_rsa")) or name.endswith((".pem", ".key")))
 
 
-def walk_files(root):
-    """Capped file listing without Git: skips .git, node_modules and .venv."""
-    found = []
-    for directory, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d.casefold() not in SKIP_DIRS]
-        for f in files:
-            found.append(os.path.relpath(os.path.join(directory, f), root))
-            if len(found) >= FILE_CAP:
-                return found
-    return found
+def shown(names):
+    """Names for a refusal: a credential-shaped file name is described, never echoed."""
+    return [CREDENTIAL_NAME if find_secret(n) else n for n in names]
 
 
-def default_ignored(rel):
-    """What the .gitignore written here would hide, so a preview matches the real commit."""
-    parts = rel.replace("\\", "/").split("/")
-    return "__pycache__" in parts[:-1] or parts[-1] == ".env" or parts[-1].endswith(".log")
+def listing(root, apply_default):
+    """The files `git add -A` would stage in a folder without Git, by Git's own ignore rules and
+    without touching the folder: an empty scratch repository supplies the rules (plus the default
+    .gitignore Foundry would write when the folder has none). Returns (entries, truncated) where
+    each entry is [relative path, size or None, mtime_ns or None]."""
+    with tempfile.TemporaryDirectory(prefix="vf-ls-") as scratch:
+        scratch = Path(scratch)
+        if readiness.run(scratch, ["init", "-q", "--template=", "scratch"])[0] != 0:
+            raise Refusal("git_failed", "Git could not list the folder's files.")
+        git_dir = scratch / "scratch" / ".git"
+        if apply_default:
+            (git_dir / "info").mkdir(exist_ok=True)
+            (git_dir / "info" / "exclude").write_bytes(GITIGNORE.encode("utf-8", "replace"))
+        code, out = readiness.run(root, [f"--git-dir={git_dir}", f"--work-tree={root}", "ls-files", "-o",
+                                         "--exclude-standard", "-z"])
+    if code != 0:
+        raise Refusal("git_failed", "Git could not list the folder's files.")
+    names = sorted({f.rstrip("/") for f in out.split("\0") if f})
+    entries = []
+    for rel in names[:FILE_CAP]:
+        try:
+            info = (Path(root) / rel).lstat()
+            entries.append([rel, info.st_size, info.st_mtime_ns])
+        except OSError:
+            entries.append([rel, None, None])
+    return entries, len(names) > FILE_CAP
 
 
-def oversize(root, rel):
-    try:
-        return (Path(root) / rel).lstat().st_size > BIG_FILE
-    except OSError:
-        return False
-
-
-def flagged(root, names):
-    return sorted(n for n in names if refusable(n) or oversize(root, n))
+def flagged(entries):
+    """Refusable names and oversize files among (name, size) pairs, sorted by name."""
+    return sorted(n for n, size in entries if refusable(n) or (size or 0) > BIG_FILE)
 
 
 def git_facts(root):
-    """Read-only. Files respect .gitignore."""
+    """Read-only, through the restricted probes of the readiness check: no repository filter, hook,
+    fsmonitor, lazy fetch or network. Returns (facts, files, head); facts is None for a `.git` that
+    is not a working repository of this very folder."""
     git_dir = root / ".git"
     if git_dir.is_symlink() or git_dir.is_junction() or not git_dir.is_dir():
-        return None, []
-    try:
-        branch = git(["symbolic-ref", "--short", "-q", "HEAD"], cwd=root, check=False).strip() or None
-    except (GitError, OSError, subprocess.SubprocessError):
-        branch = None
-    try:
-        clean = not git(["status", "--porcelain"], cwd=root).strip()
-    except (GitError, OSError, subprocess.SubprocessError):
-        clean = None
-    try:
-        raw = git_bytes(["ls-files", "-co", "--exclude-standard", "-z"], cwd=root, timeout=60, limit=64 << 20)
-        files = [f for f in raw.decode("utf-8", errors="replace").split("\0") if f][:FILE_CAP]
-    except (GitError, OSError, subprocess.SubprocessError):
-        files = []
-    return dict(present=True, branch=branch, clean=clean), files
+        return None, [], None
+    top = readiness.probe(root, ["rev-parse", "--show-toplevel"])
+    if top is None or Path(top.rstrip("\r\n")).resolve() != Path(root).resolve():
+        return None, [], None
+    uncommitted = readiness.uncommitted(root)
+    code, out = readiness.run(root, ["ls-files", "-co", "--exclude-standard", "-z"])
+    files = [f for f in out.split("\0") if f][:FILE_CAP] if code == 0 else []
+    head = (readiness.probe(root, ["rev-parse", "--verify", "-q", "HEAD"]) or "").strip() or None
+    return (dict(present=True, branch=readiness.branch_of(root), clean=None if uncommitted is None else not uncommitted),
+            files, head)
 
 
 def pick_marker(root, template_marker):
@@ -249,17 +258,33 @@ def pick_marker(root, template_marker):
 
 def common_dir(root):
     """Resolved `git rev-parse --git-common-dir` of a folder, read-only; None if it is no repository."""
+    out = readiness.probe(root, ["rev-parse", "--git-common-dir"])
     try:
-        out = git(["rev-parse", "--git-common-dir"], cwd=root, timeout=10).strip()
-        return os.path.normcase(str((Path(root) / out).resolve(strict=True)))
-    except (GitError, OSError, subprocess.SubprocessError):
+        return None if out is None else os.path.normcase(str((Path(root) / out.strip()).resolve(strict=True)))
+    except OSError:
         return None
+
+
+def root_commits(root):
+    out = readiness.probe(root, ["rev-list", "--max-parents=0", "--all"])
+    return set(out.split()) if out else set()
+
+
+def is_foundry(root):
+    """A worktree of this checkout, or an independent clone of it (they share their first commits)."""
+    ours = common_dir(projects.ROOT)
+    if ours is None:
+        return False
+    if common_dir(root) == ours:
+        return True
+    return bool(root_commits(projects.ROOT) & root_commits(root))
 
 
 def examine(session, state, data):
     """Everything link/new checks, shared by preview and register. Writes nothing."""
     facts = dict(path=None, exists=False, is_dir=False, git=None, files=0, refused_files=[], marker=None,
-                 overlaps=[], protected=False, problems=[], root=None, create=False, template=None, has_git=False)
+                 overlaps=[], protected=False, problems=[], root=None, create=False, template=None, has_git=False,
+                 entries=[], head=None)
     problems = facts["problems"]
     new = data.mode == "new"
     base = data.parent if new else data.path
@@ -275,6 +300,7 @@ def examine(session, state, data):
         return facts
     if find_secret(data.name) or find_secret(PureWindowsPath(facts["path"]).name):
         problems.append("secret_name")
+        facts["path"] = ""
         return facts
     if data.template is not None:
         facts["template"] = templates().get(data.template)
@@ -290,14 +316,14 @@ def examine(session, state, data):
         return facts
     root = base_real / folder if new else base_real
     facts["root"] = root
-    reserved = [projects.ROOT, projects.WORKSPACES, *(Path(p) for p in session.scalars(select(db.Project.path)))]
-    facts["overlaps"] = [str(p) for p in reserved if projects.overlaps(root, p)]
+    # Other projects are named, not shown as folders.
+    reserved = [("Void Foundry", projects.ROOT), ("Void Foundry workspaces", projects.WORKSPACES),
+                *((n, Path(p)) for n, p in session.execute(select(db.Project.name, db.Project.path)))]
+    facts["overlaps"] = [label for label, p in reserved if projects.overlaps(root, p)]
     if facts["overlaps"]:
         problems.append("overlap")
-    if not new and os.path.lexists(root / ".git"):
-        ours = common_dir(projects.ROOT)
-        if ours is not None and common_dir(root) == ours:
-            problems.append("foundry_checkout")
+    if not new and os.path.lexists(root / ".git") and is_foundry(root):
+        problems.append("foundry_checkout")
     if any(p.name.casefold() == data.name.casefold() for p in state.projects):
         problems.append("name_conflict")
     if new:
@@ -307,21 +333,26 @@ def examine(session, state, data):
         facts.update(create=True, files=1, marker="README.md")
         return facts
     facts.update(exists=True, is_dir=True)
-    git_info, files = git_facts(root)
     facts["has_git"] = os.path.lexists(root / ".git")
-    if facts["has_git"] and git_info is None:
-        problems.append("git_invalid")
-        return facts
-    facts["git"] = git_info
-    if not facts["has_git"]:
-        files = walk_files(root)
-        if not os.path.lexists(root / ".gitignore"):
-            files = [f for f in files if not default_ignored(f)]
+    files = []
+    if facts["has_git"]:
+        git_info, files, facts["head"] = git_facts(root)
+        if git_info is None:
+            problems.append("git_invalid")
+            return facts
+        facts["git"] = git_info
+    else:
+        # What the first commit would contain, by the folder's own ignore rules.
+        entries, truncated = listing(root, apply_default=not os.path.lexists(root / ".gitignore"))
+        facts["entries"], files = entries, [e[0] for e in entries]
         if not data.init_git:
             problems.append("no_git")
         else:
-            facts["refused_files"] = flagged(root, files)[:LISTED]
-            if facts["refused_files"]:
+            if truncated:
+                problems.append("too_many_files")
+            bad = flagged((e[0], e[1]) for e in entries)
+            facts["refused_files"] = shown(bad[:LISTED])
+            if bad:
                 problems.append("refused_files")
     facts["files"] = len(files)
     chosen = facts["template"]
@@ -331,10 +362,23 @@ def examine(session, state, data):
     return facts
 
 
+def fingerprint(data, facts):
+    """A digest of what a preview showed: folder, chosen settings, and what the first commit would
+    contain. Register refuses when the same request now digests differently."""
+    chosen = facts["template"]
+    body = dict(mode=data.mode, name=data.name, root=os.path.normcase(str(facts["root"] or facts["path"])),
+                init_git=data.init_git, execution=data.execution, providers=list(data.providers),
+                template=[chosen[0].name, chosen[1]] if chosen else None, git=facts["git"], head=facts["head"],
+                has_git=facts["has_git"], files=facts["files"], entries=facts["entries"],
+                problems=sorted(facts["problems"]), marker=facts["marker"], create=facts["create"])
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def preview(session, state, data):
     facts = examine(session, state, data)
-    facts.pop("root"), facts.pop("create"), facts.pop("has_git")
-    facts.pop("template")
+    facts["token"] = fingerprint(data, facts)
+    for key in ("root", "create", "has_git", "template", "entries", "head"):
+        facts.pop(key)
     return facts
 
 
@@ -345,36 +389,80 @@ def remove_tree(path):
     shutil.rmtree(path, onerror=writable)
 
 
-def initialize(root, name, new):
+def staged_tree(root):
+    """The index after `git add -A`: {path: blob size}, from the blobs that will be committed."""
+    raw = git_bytes(["ls-files", "-s", "-z"], cwd=root, limit=64 << 20).decode("utf-8", errors="replace")
+    rows = []
+    for item in raw.split("\0"):
+        if item:
+            meta, _, rel = item.partition("\t")
+            mode, sha = meta.split(" ")[:2]
+            rows.append((rel, mode, sha))
+    shas = sorted({sha for _, mode, sha in rows if mode != "160000"})
+    sizes = {}
+    if shas:
+        out = git(["cat-file", "--batch-check"], cwd=root, input="\n".join(shas).encode() + b"\n", timeout=120)
+        for line in out.splitlines():
+            sha, _, size = line.split(" ")[:3]
+            sizes[sha] = int(size) if size.isdigit() else 0
+    return {rel: sizes.get(sha, 0) for rel, _, sha in rows}
+
+
+def create_file(path, text, made):
+    """Exclusive create: the file is Foundry's (and removable) only if this call made it."""
+    handle = path.open("x", encoding="utf-8")
+    made.append(path)
+    with handle:
+        handle.write(text)
+
+
+def initialize(root, name, new, expected=None):
     """Create the repository and its first commit. Returns an undo function; on a refusal or any
-    failure everything this request created is removed first."""
+    failure everything this request created, and nothing else, is removed first. `expected` is the
+    set of files the preview showed: the staged tree must be exactly that (plus our .gitignore)."""
     made = []
-    if new:
-        root.mkdir()
 
     def undo():
-        if new:
-            remove_tree(root)
-            return
         for item in reversed(made):
-            if item.name == ".git" and item.exists():
+            if item.name == ".git" and item.parent == root:
                 remove_tree(item)
-            elif item.name != ".git":
+            elif item == root:
+                try:
+                    root.rmdir()
+                except OSError:
+                    pass
+            else:
                 item.unlink(missing_ok=True)
 
     try:
         if new:
-            (root / "README.md").write_text(f"# {name}\n", encoding="utf-8")
+            try:
+                root.mkdir()
+            except FileExistsError:
+                raise Refusal("exists") from None
+            made.append(root)
+            create_file(root / "README.md", f"# {name}\n", made)
+        # Claiming .git with a plain mkdir is the ownership test: if anything is already there it is
+        # not ours, so it stays untouched and nothing is staged into it.
+        try:
+            (root / ".git").mkdir()
+        except FileExistsError:
+            raise Refusal("git_appeared", "a Git repository appeared in the folder; nothing was changed") from None
         made.append(root / ".git")
         git(["init", "-q", "--template=", "-b", "main"], cwd=root)
-        if not os.path.lexists(root / ".gitignore"):
-            (root / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
-            made.append(root / ".gitignore")
+        wrote_ignore = False
+        try:
+            create_file(root / ".gitignore", GITIGNORE, made)
+            wrote_ignore = True
+        except FileExistsError:
+            pass
         git(["add", "-A"], cwd=root, timeout=120)
-        staged = git_bytes(["ls-files", "-z"], cwd=root, limit=64 << 20).decode("utf-8", errors="replace")
-        bad = flagged(root, [f for f in staged.split("\0") if f])
+        staged = staged_tree(root)
+        if expected is not None and set(staged) != set(expected) | ({".gitignore"} if wrote_ignore else set()):
+            raise Refusal("preview_changed", "the folder changed after the preview; preview it again")
+        bad = flagged(staged.items())
         if bad:
-            raise Refusal("refused_files", "files that must not be committed", bad[:LISTED])
+            raise Refusal("refused_files", "files that must not be committed", shown(bad[:LISTED]))
         git(["-c", "user.name=Void Foundry", "-c", "user.email=foundry@localhost",
              "commit", "-q", "-m", "Initial commit (Void Foundry)"], cwd=root, timeout=120)
     except Refusal:
@@ -419,6 +507,10 @@ def add(session, state, data):
     if not data.confirmed:
         raise Refusal("not_confirmed", "the registration was not confirmed")
     facts = examine(session, state, data)
+    if data.preview_token is None:
+        raise Refusal("preview_required", "preview this folder first")
+    if data.preview_token != fingerprint(data, facts):
+        raise Refusal("preview_changed", "the folder or the settings changed after the preview; preview it again")
     # Whether files are refused is decided on the real staged list after `git add`.
     problems = [p for p in facts["problems"] if p != "refused_files"]
     if problems:
@@ -435,7 +527,7 @@ def add(session, state, data):
     recheck(root, new)
     undo = None
     if not facts["has_git"]:
-        undo = initialize(root, data.name, new)
+        undo = initialize(root, data.name, new, None if new else {e[0] for e in facts["entries"]})
     registered = []
     try:
         projects.verify_root(spec)
@@ -498,20 +590,26 @@ def finish(session, state, spec, included, raw, path, chosen, registered=None):
     catalog = json.loads(raw)
     catalog.append(dict(name=spec.name, root=str(root), marker=spec.marker,
                         **spec.model_dump(mode="json", include=included)))
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp.write(json.dumps(catalog, indent=2).encode() + b"\n")
+    tmp = None
     try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            tmp = handle.name
+            handle.write(json.dumps(catalog, indent=2).encode() + b"\n")
         if path.read_bytes() != raw:
             raise Refusal("catalog_changed", "the project catalog changed on disk; reload and retry")
-        os.replace(tmp.name, path)
+        os.replace(tmp, path)
         if registered is not None:
             registered.append(True)
     finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        if tmp is not None:
+            Path(tmp).unlink(missing_ok=True)
     pid = row.id
     session.commit()
+    # Build everything that can fail before the live state changes, so it is never half updated: if
+    # this raises, the catalog and database already list the project and the next start loads it.
+    index = index_for(session, pid, spec)
+    state.indexes[pid] = index
     state.active[pid] = spec
-    state.indexes[pid] = index_for(session, pid, spec)
     state.projects = [*state.projects, spec]
     # The catalog model forbids extra fields and the project table has no column for it, so the
     # template origin is reported here but not stored (it would need a migration).

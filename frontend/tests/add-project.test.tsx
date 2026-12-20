@@ -8,9 +8,11 @@ type Call = { path: string; headers: Record<string, string>; body: any };
 const calls: Call[] = [];
 let projects = [{ id: "p", name: "Demo", path: "demo", default: true, execution_enabled: true, description: "", technologies: [], specialties: [] }];
 let preview: any, registerReply: { status: number; body: any };
+// When set, a preview answer is held back until this promise resolves (for the stale-response test).
+let gate: Promise<void> | null = null;
 const ok = (data: unknown) => ({ ok: true, status: 200, json: async () => data });
 const gitPreview = (over = {}) => ({ path: "D:\\X\\game", exists: true, is_dir: true, git: { present: true, branch: "main", clean: true },
-  files: 12, refused_files: [], marker: "README.md", overlaps: [], protected: false, problems: [], ...over });
+  files: 12, refused_files: [], marker: "README.md", overlaps: [], protected: false, problems: [], token: "tok-1", ...over });
 
 beforeAll(() => {
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
@@ -21,7 +23,11 @@ beforeAll(() => {
     if (path === "/api/projects/templates") return ok([{ name: "python-library", description: "A Python package." }]);
     if (init?.method === "POST") {
       calls.push({ path, headers: init.headers as Record<string, string>, body: JSON.parse(String(init.body)) });
-      if (path === "/api/projects/register/preview") return ok(preview);
+      if (path === "/api/projects/register/preview") {
+        const answer = ok(preview);
+        if (gate) await gate;
+        return answer;
+      }
       if (path === "/api/projects/register") {
         const r = registerReply;
         if (r.status === 200) projects = [...projects, { id: "new1", name: r.body.name, path: "x", default: false, execution_enabled: true, description: "", technologies: [], specialties: [] }];
@@ -32,7 +38,7 @@ beforeAll(() => {
   });
 });
 beforeEach(() => { cleanup(); calls.length = 0; localStorage.clear(); projects = projects.slice(0, 1);
-  registerReply = { status: 200, body: { id: "new1", name: "Game" } }; preview = gitPreview(); });
+  registerReply = { status: 200, body: { id: "new1", name: "Game" } }; preview = gitPreview(); gate = null; });
 afterAll(() => { cleanup(); vi.unstubAllGlobals(); });
 
 async function open(tab: "Link folder" | "New project") {
@@ -78,7 +84,8 @@ test("link: defaults, exact preview and add bodies with the guard header, git fa
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(calls[1].path).toBe("/api/projects/register");
   expect(calls[1].headers["X-Void-Foundry"]).toBe("local");
-  expect(calls[1].body).toEqual({ ...calls[0].body, confirmed: true });
+  // Register carries the token of the preview the person confirmed.
+  expect(calls[1].body).toEqual({ ...calls[0].body, confirmed: true, preview_token: "tok-1" });
   const picker = await screen.findByLabelText("Active project") as HTMLSelectElement;
   await waitFor(() => expect(picker.value).toBe("new1"));
   expect(localStorage.getItem("vf.project")).toBe("new1");
@@ -182,4 +189,46 @@ test("a register refusal is announced with its files; Esc closes the dialog and 
   expect(document.activeElement).not.toBe(cancel);
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a slow preview for an earlier folder is dropped, and Add sends the token of the preview it confirmed", async () => {
+  let release: () => void = () => {};
+  gate = new Promise<void>(r => { release = r; });
+  preview = gitPreview({ path: "D:\\A", token: "tok-A" });
+  const dlg = await open("Link folder");
+  type("Folder path", "D:\\A");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  await waitFor(() => expect(calls.length).toBe(1));
+  // The person edits the path to B while A's answer is still in flight; then A's answer arrives.
+  type("Folder path", "D:\\B");
+  gate = null;
+  release();
+  await new Promise(r => setTimeout(r, 20));
+  expect(within(dlg).queryByRole("region", { name: "Preview" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Add project" })).toBeNull();
+  expect((screen.getByRole("button", { name: "Preview" }) as HTMLButtonElement).disabled).toBe(false);
+  preview = gitPreview({ path: "D:\\B", token: "tok-B" });
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  await within(dlg).findByText("D:\\B");
+  fireEvent.click(screen.getByLabelText(/I confirm adding this project/));
+  fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+  await waitFor(() => expect(calls.length).toBe(3));
+  expect(calls[2].body).toMatchObject({ path: "D:\\B", confirmed: true, preview_token: "tok-B" });
+});
+
+test("Escape returns focus to the header button, and an unknown Git status reads as unknown", async () => {
+  preview = gitPreview({ git: { present: true, branch: "main", clean: null } });
+  render(<QueryClientProvider client={new QueryClient()}><App /></QueryClientProvider>);
+  const header = await screen.findByRole("button", { name: "New project" });
+  header.focus();
+  fireEvent.click(header);
+  const dlg = await screen.findByRole("dialog", { name: "Add a project" });
+  expect(dlg.contains(document.activeElement)).toBe(true);
+  type("Folder path", "D:\\X\\game");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  await within(dlg).findByText("Git repository on branch main, status unknown");
+  expect(within(dlg).queryByText(/uncommitted/)).toBeNull();
+  fireEvent.keyDown(dlg, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(header);
 });

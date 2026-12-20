@@ -24,7 +24,8 @@ def run_git(args, cwd):
 def repo_at(path, files=("README.md",)):
     path.mkdir(parents=True)
     for name in files:
-        (path / name).write_text("synthetic\n")
+        # Unique per repository, so two synthetic repositories never share a first commit.
+        (path / name).write_text(f"synthetic {path}\n")
     run_git(["init", "-q", "--template=", "-b", "main"], path)
     run_git(["add", "-A"], path)
     run_git(["commit", "-q", "-m", "seed"], path)
@@ -71,9 +72,21 @@ def app(fixture, schema_engine, monkeypatch):  # noqa: F811
         def __init__(self):
             super().__init__(())
 
+    class Client(TestClient):
+        """Register now needs the token its preview returned. Tests that are not about the token get
+        one by previewing the same request first; `raw=True` or an explicit `preview_token` skips it."""
+
+        def post(self, url, *args, json=None, raw=False, **kwargs):
+            if (not raw and url == "/api/projects/register" and isinstance(json, dict)
+                    and json.get("mode") in ("link", "new") and "preview_token" not in json):
+                made = super().post("/api/projects/register/preview", json=json, headers=kwargs.get("headers"))
+                if made.status_code == 200 and "token" in made.json():
+                    json = {**json, "preview_token": made.json()["token"]}
+            return super().post(url, *args, json=json, **kwargs)
+
     def build():
         application = main.create(schema_engine, {}, {"mock": None}, adapters={"claude": Scripted, "codex": Scripted})
-        return TestClient(application, headers=HEADERS, base_url="http://localhost")
+        return Client(application, headers=HEADERS, base_url="http://localhost")
 
     return root.parent, catalog, build, root
 
@@ -270,7 +283,8 @@ def test_overlaps_are_refused_in_both_directions(app, monkeypatch):
         for target in (projects.ROOT, reserved / "inside", reserved, sample / "sub", sample, base):
             r = c.post("/api/projects/register", json=link(target, init_git=True))
             assert (r.status_code, error(r)) == (409, "overlap"), target
-        assert c.post("/api/projects/register/preview", json=link(reserved)).json()["overlaps"] == [str(reserved)]
+        # other projects and Foundry's own folders are named, never shown as absolute paths
+        assert c.post("/api/projects/register/preview", json=link(reserved)).json()["overlaps"] == ["Void Foundry workspaces"]
 
 
 def test_junction_and_path_through_junction_are_refused(app):
@@ -398,7 +412,7 @@ def test_preview_reports_facts_and_writes_nothing(app):
         assert git_facts["git"] == dict(present=True, branch="main", clean=False)
         assert git_facts["files"] == 2 and git_facts["problems"] == [] and git_facts["marker"] == "README.md"
         assert set(git_facts) == {"path", "exists", "is_dir", "git", "files", "refused_files", "marker",
-                                  "overlaps", "protected", "problems"}
+                                  "overlaps", "protected", "problems", "token"}
 
         new = c.post("/api/projects/register/preview", json=fresh(parent)).json()
         assert (new["exists"], new["marker"], new["problems"]) == (False, "README.md", [])
@@ -519,9 +533,10 @@ def test_target_is_rechecked_right_before_the_first_write(app, monkeypatch):
             pytest.skip("junctions cannot be created here")
         return facts
 
-    monkeypatch.setattr(onboarding, "examine", swapped)
     with build() as c:
-        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        token = c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()["token"]
+        monkeypatch.setattr(onboarding, "examine", swapped)
+        r = c.post("/api/projects/register", json=link(folder, init_git=True, preview_token=token))
         assert (r.status_code, error(r)) == (422, "link")
     assert not (elsewhere / ".git").exists()
 
@@ -544,3 +559,277 @@ def test_foundry_own_checkouts_are_refused_wherever_it_runs(app, monkeypatch):
         ok(c, **link(unrelated))
     assert catalog_entry(catalog, "Linked")["root"] == str(unrelated)
     assert (main_checkout / ".git").is_dir() and catalog.read_bytes() != text
+
+
+# ---------------------------------------------------------------- T-FIX-1: review fixes (dir10)
+
+def spy_filter(repo, mark):
+    """A repository-local clean filter that records every run, on a file whose stat data is stale so
+    that an unrestricted `git status` has to re-hash it."""
+    (repo / ".gitattributes").write_text("* filter=spy\n")
+    run_git(["config", "filter.spy.clean", f"echo ran >> {mark.as_posix()}; cat"], repo)
+    run_git(["config", "filter.spy.required", "false"], repo)
+    (repo / "README.md").write_text(f"synthetic {repo}\n")
+
+
+def test_probes_on_an_existing_repository_run_no_filter_and_change_nothing(app):
+    base, catalog, build, _ = app
+    repo = repo_at(base / "mine")
+    mark = base / "filter-ran.txt"
+    spy_filter(repo, mark)
+    before = digest(repo / ".git")
+    with build() as c:
+        facts = c.post("/api/projects/register/preview", json=link(repo)).json()
+        assert facts["problems"] == []
+        ok(c, **link(repo))
+    assert not mark.exists(), "a repository filter ran during preview or register"
+    assert digest(repo / ".git") == before
+
+
+def test_register_needs_the_token_of_its_own_preview(app):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    text = catalog.read_bytes()
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True), raw=True)
+        assert (r.status_code, error(r)) == (422, "preview_required")
+        token = c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()["token"]
+        assert len(token) == 64
+        # a different setting, name, folder or file set each change what was previewed
+        for change in (dict(execution=False), dict(providers=["codex"]), dict(name="Other"), dict(template="python-library")):
+            r = c.post("/api/projects/register", json={**link(folder, init_git=True, preview_token=token), **change})
+            assert (r.status_code, error(r)) == (409, "preview_changed"), change
+        (folder / "extra.txt").write_text("added after the preview")
+        r = c.post("/api/projects/register", json=link(folder, init_git=True, preview_token=token))
+        assert (r.status_code, error(r)) == (409, "preview_changed")
+        for bad in ("nothex", "A" * 64, "a" * 63):
+            assert c.post("/api/projects/register", json=link(folder, init_git=True, preview_token=bad)).status_code in (409, 422)
+        # the legacy modes take no token
+        old = dict(name="Old", folder="mine", mode="register", confirmed=True, preview_token=token)
+        assert c.post("/api/projects/register", json=old).status_code == 422
+    assert not (folder / ".git").exists() and not (folder / ".gitignore").exists() and catalog.read_bytes() == text
+
+
+def test_a_token_from_another_folder_or_mode_is_refused(app):
+    base, _, build, _ = app
+    one = plain(base / "one", {"README.md": "x"})
+    two = plain(base / "two", {"README.md": "x"})
+    parent = base / "parent"
+    parent.mkdir()
+    with build() as c:
+        token = c.post("/api/projects/register/preview", json=link(one, init_git=True)).json()["token"]
+        r = c.post("/api/projects/register", json=link(two, init_git=True, preview_token=token))
+        assert (r.status_code, error(r)) == (409, "preview_changed")
+        r = c.post("/api/projects/register", json=fresh(parent, preview_token=token))
+        assert (r.status_code, error(r)) == (409, "preview_changed")
+        fresh_token = c.post("/api/projects/register/preview", json=fresh(parent)).json()["token"]
+        ok(c, **fresh(parent, preview_token=fresh_token))
+
+
+def test_staged_blob_size_decides_not_the_working_tree(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x", "big.bin": "A" * 4096})
+    text = catalog.read_bytes()
+    real = onboarding.git
+
+    def shrink_after_add(args, **kwargs):
+        out = real(args, **kwargs)
+        if "add" in args:
+            (folder / "big.bin").write_bytes(b"x")
+        return out
+
+    monkeypatch.setattr(onboarding, "git", shrink_after_add)
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (409, "refused_files")
+        assert r.json()["detail"]["files"] == ["big.bin"]
+    assert not (folder / ".git").exists() and not (folder / ".gitignore").exists()
+    assert catalog.read_bytes() == text
+
+
+def test_a_file_added_between_preview_and_staging_is_refused(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    real = onboarding.git
+
+    def add_file_first(args, **kwargs):
+        if "add" in args:
+            (folder / "late.txt").write_text("late")
+        return real(args, **kwargs)
+
+    with build() as c:
+        token = c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()["token"]
+        monkeypatch.setattr(onboarding, "git", add_file_first)
+        r = c.post("/api/projects/register", json=link(folder, init_git=True, preview_token=token))
+        assert (r.status_code, error(r)) == (409, "preview_changed")
+    assert not (folder / ".git").exists() and not (folder / ".gitignore").exists()
+
+
+def test_a_git_directory_that_appears_before_setup_is_left_untouched(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    text = catalog.read_bytes()
+    real = onboarding.recheck
+
+    def intruder(root, new):
+        real(root, new)
+        run_git(["init", "-q", "--template=", "-b", "other"], root)
+
+    monkeypatch.setattr(onboarding, "recheck", intruder)
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (409, "git_appeared")
+    kept = digest(folder / ".git")
+    assert kept and not (folder / ".gitignore").exists() and catalog.read_bytes() == text
+    assert run_git(["symbolic-ref", "--short", "HEAD"], folder).strip() == "other"
+    assert (folder / "README.md").read_text() == "x"
+    assert run_git(["ls-files"], folder).strip() == "", "nothing was staged into the other repository"
+
+
+def test_a_new_folder_that_appears_before_setup_is_not_removed(app, monkeypatch):
+    base, _, build, _ = app
+    parent = base / "parent"
+    parent.mkdir()
+    real = onboarding.recheck
+
+    def intruder(root, new):
+        real(root, new)
+        root.mkdir()
+        (root / "theirs.txt").write_text("not ours")
+
+    with build() as c:
+        token = c.post("/api/projects/register/preview", json=fresh(parent)).json()["token"]
+        monkeypatch.setattr(onboarding, "recheck", intruder)
+        r = c.post("/api/projects/register", json=fresh(parent, preview_token=token))
+        assert (r.status_code, error(r)) == (409, "exists")
+    assert (parent / "fresh" / "theirs.txt").read_text() == "not ours"
+
+
+def test_a_partial_gitignore_write_is_removed_and_nothing_else_is(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    before = tree(folder)
+
+    # The file is created and then the write fails (a lone surrogate cannot be encoded as UTF-8).
+    monkeypatch.setattr(onboarding, "GITIGNORE", "node_modules/\n\udc80")
+    with build() as c:
+        assert c.post("/api/projects/register/preview", json=link(folder, init_git=True)).status_code == 200
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert r.status_code == 422, "the write failure is reported, not swallowed"
+    assert tree(folder) == before
+
+
+def test_new_project_failure_removes_only_what_it_made(app, monkeypatch):
+    base, _, build, _ = app
+    parent = base / "parent"
+    parent.mkdir()
+
+    def broken(*args, **kwargs):
+        raise onboarding.Refusal("catalog_changed")
+
+    monkeypatch.setattr(onboarding, "finish", broken)
+    with build() as c:
+        r = c.post("/api/projects/register", json=fresh(parent))
+        assert (r.status_code, error(r)) == (409, "catalog_changed")
+    assert list(parent.iterdir()) == []
+
+
+def test_an_independent_clone_of_foundry_and_an_empty_git_folder_are_refused(app, monkeypatch):
+    base, _, build, _ = app
+    foundry = repo_at(base / "foundry")
+    monkeypatch.setattr(projects, "ROOT", foundry)
+    clone = base / "clone"
+    run_git(["clone", "-q", str(foundry), str(clone)], base)
+    empty = plain(base / "emptygit", {"README.md": "x"})
+    (empty / ".git").mkdir()
+    unrelated = repo_at(base / "unrelated")
+    with build() as c:
+        r = c.post("/api/projects/register", json=link(clone))
+        assert (r.status_code, error(r)) == (409, "foundry_checkout")
+        assert "foundry_checkout" in c.post("/api/projects/register/preview", json=link(clone)).json()["problems"]
+        r = c.post("/api/projects/register", json=link(empty, init_git=True))
+        assert (r.status_code, error(r)) == (422, "git_invalid")
+        assert "git_invalid" in c.post("/api/projects/register/preview", json=link(empty)).json()["problems"]
+        ok(c, **link(unrelated))
+    assert list((empty / ".git").iterdir()) == []
+
+
+def test_refusals_do_not_echo_credential_names_or_other_projects_roots(app):
+    base, catalog, build, sample = app
+    secret = "api_key=abcdef123456.txt"
+    folder = plain(base / "plain", {"README.md": "x", secret: "z", ".env.local": "z"})
+    other = repo_at(base / "other" / "inner")
+    with build() as c:
+        ok(c, **{**link(other), "name": "Inner"})
+        facts = c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()
+        assert facts["problems"] == ["refused_files"]
+        assert len(facts["refused_files"]) == 2 and ".env.local" in facts["refused_files"]
+        assert secret not in json.dumps(facts) and "abcdef123456" not in json.dumps(facts)
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (r.status_code, error(r)) == (409, "refused_files")
+        assert "abcdef123456" not in json.dumps(r.json())
+        assert len(r.json()["detail"]["files"]) == 2
+        # overlap names the other project, not its folder
+        facts = c.post("/api/projects/register/preview", json={**link(base / "other"), "name": "Outer"}).json()
+        assert facts["overlaps"] == ["Inner"] and str(other) not in json.dumps(facts)
+        facts = c.post("/api/projects/register/preview", json=link(sample)).json()
+        assert facts["overlaps"] == ["Sample"] and str(sample.parent) not in facts["overlaps"][0]
+        # a credential-shaped folder name is refused without being echoed back
+        bad = repo_at(base / "elsewhere" / "password=hunter22x")
+        facts = c.post("/api/projects/register/preview", json=link(bad)).json()
+        assert facts["problems"] == ["secret_name"] and "hunter22x" not in json.dumps(facts)
+
+
+def test_preview_applies_the_folders_own_gitignore_rules(app):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x", ".env.local": "z", ".gitignore": ".env.local\nbuild/\n",
+                                    "build/out.bin": "q", "src/.gitignore": "*.tmp\n", "src/a.tmp": "1", "src/a.py": "2"})
+    with build() as c:
+        facts = c.post("/api/projects/register/preview", json=link(folder, init_git=True)).json()
+        assert facts["problems"] == [] and facts["refused_files"] == []
+        assert facts["files"] == 4, "README.md, .gitignore, src/.gitignore, src/a.py"
+        ok(c, **link(folder, init_git=True))
+    assert set(run_git(["ls-files"], folder).split()) == {"README.md", ".gitignore", "src/.gitignore", "src/a.py"}
+
+
+def test_a_temp_file_write_failure_leaves_no_temp_file(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    text = catalog.read_bytes()
+    real = onboarding.tempfile.NamedTemporaryFile
+
+    class Failing:
+        def __init__(self, *args, **kwargs):
+            self.file = real(*args, **kwargs)
+            self.name = self.file.name
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.file.close()
+
+        def write(self, data):
+            raise OSError("disk full")
+
+    monkeypatch.setattr(onboarding.tempfile, "NamedTemporaryFile", Failing)
+    with build() as c:
+        names = sorted(p.name for p in catalog.parent.iterdir())
+        r = c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert r.status_code >= 400, "the failure is reported"
+        assert sorted(p.name for p in catalog.parent.iterdir()) == names, "no temp file is left beside the catalog"
+    assert catalog.read_bytes() == text
+    assert not (folder / ".git").exists()
+
+
+def test_an_index_failure_after_the_catalog_is_replaced_leaves_live_state_coherent(app, monkeypatch):
+    base, catalog, build, _ = app
+    folder = plain(base / "plain", {"README.md": "x"})
+    with build() as c:
+        state = c.app.state
+        before = (dict(state.active), dict(state.indexes), list(state.projects))
+        monkeypatch.setattr(onboarding, "index_for", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+        with pytest.raises(RuntimeError):
+            c.post("/api/projects/register", json=link(folder, init_git=True))
+        assert (dict(state.active), dict(state.indexes), list(state.projects)) == before
+    assert catalog_entry(catalog, "Linked")["root"] == str(folder) and (folder / ".git").is_dir()
