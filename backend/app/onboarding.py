@@ -242,14 +242,20 @@ def first_commit_file(root: Path, rel: str, bind: bool, budget: HashBudget | Non
                     budget.spend(0)
                 limit = BIG_FILE + 1 if budget is None else min(BIG_FILE + 1, budget.left)
                 with path.open("rb", buffering=0) as source:
-                    raw = source.read(limit)
-                    if budget is not None:
-                        budget.spend(len(raw))
-                        # At the byte ceiling, check for more data without reading a sentinel byte.
-                        if len(raw) == limit <= BIG_FILE and os.fstat(source.fileno()).st_size > len(raw):
+                    raw = bytearray()
+                    while len(raw) < limit:
+                        chunk = source.read(limit - len(raw))
+                        if budget is not None:
+                            budget.spend(len(chunk))
+                        if not chunk:
+                            break
+                        raw.extend(chunk)
+                    # At the byte ceiling, check for more data without reading a sentinel byte.
+                    if budget is not None and len(raw) == limit <= BIG_FILE:
+                        if os.fstat(source.fileno()).st_size > len(raw):
                             raise Refusal("too_large", "The folder is too large to check for a first commit.")
                 if len(raw) <= BIG_FILE:
-                    blobs = blob_ids(raw)
+                    blobs = blob_ids(bytes(raw))
                     if budget is not None:
                         budget.spend(0)
         return FirstCommitFile(rel, info.st_size, info.st_mtime_ns, blobs)

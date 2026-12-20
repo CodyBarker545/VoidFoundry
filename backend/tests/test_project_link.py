@@ -979,7 +979,7 @@ def test_confirmation_refuses_when_platform_git_identity_is_incomplete(app, monk
         ok(c, **link(candidate))
 
 
-@pytest.mark.parametrize("fault", ["size_drift", "read_finishes_late", "hash_finishes_late"])
+@pytest.mark.parametrize("fault", ["size_drift", "read_finishes_late", "hash_finishes_late", "short_reads"])
 def test_first_commit_hash_checks_the_actual_read_budget(tmp_path, monkeypatch, fault):
     path = tmp_path / "data.txt"
     path.write_bytes(b"abc")
@@ -1005,7 +1005,7 @@ def test_first_commit_hash_checks_the_actual_read_budget(tmp_path, monkeypatch, 
 
         def read(self, size):
             nonlocal now
-            raw = self.source.read(size)
+            raw = self.source.read(min(size, 2))
             read_sizes.append(len(raw))
             if fault == "read_finishes_late":
                 now = budget.deadline + 1
@@ -1031,7 +1031,17 @@ def test_first_commit_hash_checks_the_actual_read_budget(tmp_path, monkeypatch, 
     with monkeypatch.context() as patch:
         patch.setattr(type(path), "open", open_with_fault)
         patch.setattr(onboarding, "blob_ids", hash_with_fault)
-        with pytest.raises(onboarding.Refusal) as refused:
-            onboarding.first_commit_file(tmp_path, path.name, True, budget)
-    assert refused.value.code == "too_large"
-    assert read_sizes == [4 if fault == "size_drift" else 3]
+        if fault == "short_reads":
+            entry = onboarding.first_commit_file(tmp_path, path.name, True, budget)
+            assert entry.blobs == real_hash(b"abc")
+        else:
+            with pytest.raises(onboarding.Refusal) as refused:
+                onboarding.first_commit_file(tmp_path, path.name, True, budget)
+            assert refused.value.code == "too_large"
+    assert read_sizes == {
+        "size_drift": [2, 2],
+        "read_finishes_late": [2],
+        "hash_finishes_late": [2, 1, 0],
+        "short_reads": [2, 1, 0],
+    }[fault]
+    assert budget.left == 4 - sum(read_sizes)

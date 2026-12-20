@@ -692,8 +692,8 @@ def restore_tree(path: Path, tree: str, *, project_id: str, session_id: str, bra
     the tree may then be partly restored and the caller says so)."""
     if not REV.fullmatch(tree):
         raise ValueError("invalid tree")
-    verify_worktree(path, project_id, session_id, branch, project_root)
     try:
+        verify_worktree(path, project_id, session_id, branch, project_root)
         root = path.resolve()
         current = snapshot_tree(path)
         raw = git_bytes(["--no-replace-objects", "diff-tree", "-r", "--raw", "--no-abbrev",
@@ -744,6 +744,12 @@ def restore_tree(path: Path, tree: str, *, project_id: str, session_id: str, bra
                               input="".join(f"{oid}\n" for oid in oids).encode("ascii"))
             if kinds.splitlines() != [b"blob"] * len(oids):
                 raise RestoreRefused("checkpoint entry is not a regular file")
+    except RestoreRefused:
+        raise
+    except (OSError, GitError, ValueError, subprocess.SubprocessError):
+        raise RestoreRefused("checkpoint validation failed") from None
+
+    try:
         return _apply(path, tree, removed, written, added)
     except RestoreFailed:
         raise

@@ -1425,6 +1425,24 @@ def test_discard_cleans_refs_after_an_in_progress_checkpoint(lo, monkeypatch):
     assert not git(["for-each-ref", lm.CHECKPOINTS], cwd=lo.repo).strip()
 
 
+@pytest.mark.parametrize("failed_command", ["diff-tree", "cat-file"])
+def test_rewind_git_validation_failure_is_refused(tmp_path, monkeypatch, failed_command):
+    oid = "a" * 40
+    monkeypatch.setattr(lm, "verify_worktree", lambda *args: None)
+    monkeypatch.setattr(lm, "snapshot_tree", lambda path: "b" * 40)
+    monkeypatch.setattr(lm, "_apply", lambda *args: pytest.fail("rewind started applying files"))
+
+    def fail_validation(args, **kwargs):
+        if args[1] == failed_command:
+            raise GitError("validation failed")
+        assert args[1] == "diff-tree"
+        return f":000000 100644 {'0' * 40} {oid} A\0added.txt\0".encode("ascii")
+
+    monkeypatch.setattr(lm, "git_bytes", fail_validation)
+    with pytest.raises(lm.RestoreRefused):
+        lm.restore_tree(tmp_path, "c" * 40, project_id="project", session_id="session")
+
+
 def test_failed_rewind_recreates_preexisting_empty_directories(lo, monkeypatch):
     """A file has vanished after the current snapshot. Undo still restores its empty parents."""
     ref, wt = worktree(lo)
