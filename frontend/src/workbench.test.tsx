@@ -346,6 +346,36 @@ test("timeline handles uncompacted usage and collapses CLI events", async () => 
   expect(screen.getByText("Other events · 3").parentElement?.hasAttribute("open")).toBe(false);
 });
 
+test("a turn keeps one Other events group and the latest context line at its end", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const usage = (tokens: number) => ({ tokens, window: 258400, input_tokens: tokens });
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "provider.other", data: { text: "first payload" } },
+    { sequence: 3, kind: "message.completed", data: { text: "First reply" } },
+    { sequence: 4, kind: "context.usage", data: usage(1000) },
+    { sequence: 5, kind: "provider.other", data: { text: "second payload" } },
+    { sequence: 6, kind: "tool.started", data: { call_id: "t", tool: "shell", summary: "ls" } },
+    { sequence: 7, kind: "context.usage", data: usage(2000) },
+    { sequence: 8, kind: "unknown.future", data: {} },
+    { sequence: 9, kind: "message.completed", data: { text: "Last reply" } },
+    { sequence: 10, kind: "context.usage", data: usage(48114) },
+    { sequence: 11, kind: "turn.completed", data: {} },
+    { sequence: 12, kind: "turn.started", data: {} },
+    { sequence: 13, kind: "message.completed", data: { text: "Quiet turn" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const group = (await screen.findByText("Other events · 5")).closest("details")!;
+  const turn = group.closest("section")!;
+  expect(within(turn).queryByText("Context 1,000 / 258,400 (0%)")).toBeNull();
+  expect(within(turn).getAllByText(/^Context \d/)).toHaveLength(1);
+  expect(group.querySelectorAll("pre")).toHaveLength(5);
+  expect(group.textContent).toMatch(/first payload[\s\S]*context\.usage[\s\S]*second payload[\s\S]*context\.usage[\s\S]*unknown\.future/);
+  expect(screen.getAllByText(/^Other events/)).toHaveLength(1);
+  const order = [screen.getByText("First reply"), within(turn).getByText("shell"), screen.getByText("Last reply"), group, within(turn).getByText("Context 48,114 / 258,400 (19%)")];
+  order.slice(1).forEach((node, index) => expect(order[index].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy());
+  expect(within(turn).queryByText("Quiet turn")).toBeNull();
+  expect(screen.getByText("Quiet turn").closest("section")!.querySelector("details.ss-other")).toBeNull();
+});
+
 test("help lists the supported commands only", async () => {
   sessionStorage.setItem("vf.workbench.session.synthetic", "session");
   fake();

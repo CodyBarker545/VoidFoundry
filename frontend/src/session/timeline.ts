@@ -12,7 +12,8 @@ export type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "sent"; key: number; text: string; images: number; attachments: string[] } |
   { kind: "checkpoint"; key: number; checkpoint: number; turn: number; reason: string; undoes?: boolean } |
   { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] } |
-  { kind: "other"; key: number; entries: { label: string; data: Record<string, unknown> }[] };
+  { kind: "other"; key: number; entries: { key?: number; label: string; data: Record<string, unknown> }[] } |
+  { kind: "context"; key: number; text: string; source: string; data: Record<string, unknown> };
 export type Turn = { key: number; number?: number; items: Item[]; outcome?: string; status?: "completed" | "failed" | "interrupted"; undone?: boolean };
 
 export const OUTPUT_LIMIT = 8_000;
@@ -49,6 +50,17 @@ function inputText(data: Record<string, unknown>) {
   return typeof input === "string" ? input : JSON.stringify(input, null, 2);
 }
 
+const count = new Intl.NumberFormat("en-US");
+/** One muted line for a context update: "Context 48,114 / 258,400 (19%)" when tokens and window are known, else the plain details. */
+function contextText(data: Record<string, unknown>, fallback: string) {
+  const source = object(data.usage ?? data.context_usage ?? data.context);
+  const fields = Object.keys(source).length ? source : data;
+  const { tokens, window } = fields;
+  if (typeof tokens === "number" && typeof window === "number" && window > 0)
+    return `Context ${count.format(tokens)} / ${count.format(window)} (${Math.round(tokens / window * 100)}%)`;
+  return fallback;
+}
+
 const USAGE_FIELD = /token|used|window|usage|context|size/i;
 /** "name: n" details when a generic provider event is a usage report (numbers under a usage-like name), else undefined. */
 function usageDetails(data: Record<string, unknown>): string[] | undefined {
@@ -56,6 +68,19 @@ function usageDetails(data: Record<string, unknown>): string[] | undefined {
   const fields = Object.keys(source).length ? source : data;
   const found = Object.entries(fields).filter(([field, value]) => typeof value === "number" && (fields !== data || USAGE_FIELD.test(field)));
   return found.length ? found.map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`) : undefined;
+}
+
+/** One "Other events" group and one latest context line, both at the end of the turn; nothing is dropped. */
+function tidy(turn: Turn) {
+  const others = turn.items.flatMap(item => item.kind === "other" ? item.entries : []);
+  const updates = turn.items.filter(item => item.kind === "context");
+  if (!others.length && !updates.length) return;
+  const latest = updates.at(-1);
+  const merged = [...others, ...updates.slice(0, -1).map(item => ({ key: item.key, label: item.source, data: item.data }))]
+    .sort((a, b) => (a.key ?? 0) - (b.key ?? 0));
+  turn.items = turn.items.filter(item => item.kind !== "other" && item.kind !== "context");
+  if (merged.length) turn.items.push({ kind: "other", key: merged[0].key ?? 0, entries: merged });
+  if (latest) turn.items.push(latest);
 }
 
 export function timeline(events: Entry[]): Turn[] {
@@ -71,8 +96,8 @@ export function timeline(events: Entry[]): Turn[] {
   const saved = new Map<number, Item>();
   const gather = (kind: "collapsed" | "other", key: number, label: string, data: Record<string, unknown>) => {
     const last = turn.items.at(-1);
-    if (last?.kind === kind) last.entries.push({ label, data });
-    else turn.items.push({ kind, key, entries: [{ label, data }] });
+    if (last?.kind === kind) last.entries.push({ key, label, data } as never);
+    else turn.items.push({ kind, key, entries: [{ key, label, data }] } as Item);
   };
   for (const { sequence: key, kind, data } of events) {
     if (kind === "message.sent") {
@@ -150,7 +175,9 @@ export function timeline(events: Entry[]): Turn[] {
       const label = kind === "context.usage" ? (data.compacted === true ? "Context compacted" : "Context usage") : MARKERS[kind];
       const details = Object.entries(data).filter(([field, value]) => field !== "compacted" && (typeof value === "string" || typeof value === "number"))
         .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
-      turn.items.push({ kind: "notice", key, text: [label, ...details].join(" · ") });
+      const line = [label, ...details].join(" · ");
+      if (kind === "context.usage" && data.compacted !== true) turn.items.push({ kind: "context", key, text: contextText(data, line), source: kind, data });
+      else turn.items.push({ kind: "notice", key, text: line });
     } else if (kind === "turn.checkpoint" && typeof data.checkpoint === "number") {
       const item: Item = { kind: "checkpoint", key, checkpoint: data.checkpoint, turn: typeof data.turn === "number" ? data.turn : 0, reason: text(data.reason) };
       saved.set(data.checkpoint, item);
@@ -165,7 +192,7 @@ export function timeline(events: Entry[]): Turn[] {
       turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, target)} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
     } else if (kind === "provider.other" && usageDetails(data)) {
       // Context-usage reports the provider sent as a generic event: the same compact line as context.usage.
-      turn.items.push({ kind: "notice", key, text: ["Context usage", ...usageDetails(data)!].join(" · ") });
+      turn.items.push({ kind: "context", key, text: contextText(data, ["Context usage", ...usageDetails(data)!].join(" · ")), source: kind, data });
     } else if (kind === "provider.other") {
       gather("other", key, kind, data);
     } else if (kind === "session.cli") {
@@ -178,5 +205,6 @@ export function timeline(events: Entry[]): Turn[] {
     }
   }
   if (sent) turns.push({ key: sent.key, items: [sent] });
+  for (const group of turns) tidy(group);
   return turns.filter(group => group.items.length || group.number !== undefined);
 }

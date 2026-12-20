@@ -48,6 +48,7 @@ function TranscriptItem({ item, attachments, canApprove, approve, busy, rewind }
       : <div className="wb-actions"><button className="ss-link" disabled={rewind.busy} onClick={() => rewind.ask(item.checkpoint)}>
         {item.reason !== "before_rewind" ? "Rewind files to here" : item.undoes ? "Undo that rewind" : "Files saved before a failed rewind"}</button></div>;
     case "message": return item.text ? <div className="ss-assistant"><Markdown text={item.text} /></div> : null;
+    case "context": return <p className="ss-context">{item.text}</p>;
     case "notice": return <p className={"ss-notice" + (item.tone ? " ss-" + item.tone : "")}>{item.text}</p>;
     case "sent": return <div className="ss-user">
       <p className="ss-user-text">{item.text}</p>
