@@ -34,6 +34,11 @@
 .sh-list h2 { margin: 0; font-size: var(--fs-md); }
 .sh-chat { width: min(440px, 45vw); flex: 0 1 auto; padding: var(--space-3); }
 .sh-chat[hidden] { display: none; }
+/* Drag handle on the board-facing edge of the chat; it sits in the dock gap, flush against the panel. */
+.sh-resize { flex: none; width: 6px; margin-left: calc(-1 * var(--space-3)); border-radius: 3px; cursor: col-resize; touch-action: none; }
+.sh-resize:hover, .sh-resize:focus-visible { background: var(--accent-subtle-border); outline: none; }
+.sh-resize.dragging { background: var(--accent); }
+.sh-screen:has(.sh-resize.dragging) { user-select: none; }
 .sh-show { align-self: flex-start; padding: var(--space-2); }
 .sh-sessions { display: flex; flex-direction: column; gap: var(--space-3); }
 .sh-sessions label { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--fs-sm); color: var(--text-2); }

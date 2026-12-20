@@ -1,10 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import Workbench from "../Workbench";
 import { BoardPanel } from "./BoardPanel";
 import { SessionList, type SessionRow } from "./SessionList";
 import { ReferenceProvider } from "./reference";
+import { ResizeHandle } from "./ResizeHandle";
 import "./shell.css";
 
 const PREFIX = "#/session/";
@@ -36,6 +37,30 @@ function useNarrow() {
   return narrow;
 }
 
+const CHAT_WIDTH = "vf.chatWidth";
+const CHAT_MIN = 320;
+const chatMax = (vw: number) => Math.max(CHAT_MIN, Math.min(900, vw * 0.7));
+const chatDefault = (vw: number) => Math.min(440, vw * 0.45); // the stylesheet default, min(440px, 45vw)
+function useChatWidth() {
+  const [stored, setStored] = useState<number | null>(() => {
+    const n = Number(localStorage.getItem(CHAT_WIDTH));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  });
+  const [vw, setVw] = useState(() => window.innerWidth);
+  useEffect(() => {
+    const sync = () => setVw(window.innerWidth);
+    window.addEventListener("resize", sync);
+    return () => window.removeEventListener("resize", sync);
+  }, []);
+  const min = CHAT_MIN, max = chatMax(vw);
+  const width = Math.min(max, Math.max(min, stored ?? chatDefault(vw)));
+  function set(next: number | null) {
+    if (next === null) localStorage.removeItem(CHAT_WIDTH); else localStorage.setItem(CHAT_WIDTH, String(Math.round(next)));
+    setStored(next === null ? null : Math.round(next));
+  }
+  return { width, min, max, custom: stored !== null, set };
+}
+
 // The board is the bottom layer and fills the screen; the sessions and chat panels float docked on the left over it.
 export function SessionScreen({ projectId }: { projectId: string }) {
   const [sessionId, setSessionId] = useSessionHash();
@@ -56,6 +81,7 @@ export function SessionScreen({ projectId }: { projectId: string }) {
     const saved = localStorage.getItem(HIDDEN);
     return saved === null ? window.innerWidth < 1100 : saved === "1";
   });
+  const chat = useChatWidth();
   const [boardView, setBoardView] = useState(false);
   function hide(value: boolean) {
     localStorage.setItem(HIDDEN, value ? "1" : "0");
@@ -70,7 +96,8 @@ export function SessionScreen({ projectId }: { projectId: string }) {
   // The board keeps refreshing while the open session has not ended.
   const row = sessions.data?.find(r => r.id === sessionId);
   const live = !!row && (row.state === "starting" || row.state === "active"); // the backend's LIVE_STATES
-  return <ReferenceProvider><div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}>
+  return <ReferenceProvider><div className={"sh-screen" + (hidden ? "" : " has-list") + (narrow ? " narrow" : "")}
+    style={chat.custom && !narrow ? { "--dock": chat.width + (hidden ? 24 : 296) + "px" } as CSSProperties : undefined}>
     {showBoard && <BoardPanel projectId={projectId} sessionId={sessionId} live={live} />}
     <div className="sh-dock">
       {!hidden && <aside className="sh-list" aria-label="Sessions">
@@ -82,9 +109,12 @@ export function SessionScreen({ projectId }: { projectId: string }) {
           onSelect={choose} onNew={() => choose(null)} />
       </aside>}
       {hidden && <button className="sh-show" aria-label="Show sessions" title="Show sessions" onClick={() => hide(false)}><PanelLeftOpen /></button>}
-      <section className="sh-chat" aria-label="Session" hidden={narrow && boardView}>
+      <section className="sh-chat" aria-label="Session" hidden={narrow && boardView}
+        style={chat.custom && !narrow ? { width: chat.width } : undefined}>
         <Workbench key={projectId} embedded projectId={projectId} sessionId={sessionId} onSessionChange={choose} />
       </section>
+      {!narrow && <ResizeHandle value={chat.width} min={chat.min} max={chat.max}
+        onChange={chat.set} onReset={() => chat.set(null)} />}
     </div>
     {narrow && <button className="sh-view" onClick={() => setBoardView(v => !v)}>{boardView ? "Chat" : "Board"}</button>}
   </div></ReferenceProvider>;
