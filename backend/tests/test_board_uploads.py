@@ -4,6 +4,7 @@ One app, one database and a few sessions at module scope (docs/TESTING.md rule 4
 worker. Uploads are sent with httpx's own multipart encoder (python-multipart is not a dependency)."""
 import io
 import struct
+import zipfile
 
 import pytest
 from fastapi.testclient import TestClient
@@ -173,8 +174,7 @@ def test_too_many_pixels_is_refused(rig):
 
 def test_what_is_refused(rig):
     bad_utf8, nul = b"caf\xe9", b"a\x00b"
-    refused = [("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), ("page.html", b"<html><script>1</script></html>"),
-               ("page.txt.html", b"<html></html>"), ("bad.md", bad_utf8), ("nul.txt", nul), ("data.bin", b"\x00\x01\x02"),
+    refused = [("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), ("bad.md", bad_utf8), ("nul.txt", nul), ("data.bin", b"\x00\x01\x02"),
                ("fake.png", b"this is not a png"), ("empty.png", b""), ("v1.glb", b"glTF" + struct.pack("<II", 1, 24) + bytes(16)),
                ("short.glb", b"glTF\x02\x00"), ("model.gltf", b'{"asset":{"version":"2.0"}}'),
                ("truncated.png", b"\x89PNG\r\n\x1a\nxx"), ("x.exe", b"MZ\x90\x00")]
@@ -364,3 +364,60 @@ def test_the_last_slot_goes_to_exactly_one_of_many_concurrent_uploads(rig, monke
     assert sorted(codes) == [201] + [409] * 5
     with Session(engine) as s:
         assert len(s.scalars(select(db.BoardItem.id).filter_by(session_id=sid)).all()) == boards.MAX_UPLOADS
+
+
+def docx(*extra, skip=()):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        parts = {"[Content_Types].xml": "<Types/>", "word/document.xml": "<w:document/>"}
+        for name in skip:
+            parts.pop(name)
+        for name, body in {**parts, **dict(extra)}.items():
+            z.writestr(name, body)
+    return out.getvalue()
+
+
+PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+SOURCE = {"Player.cs": b"class Player { }", "tool.py": b"print('x')", "shader.gdshader": b"shader_type spatial;",
+          "build.ps1": b"Write-Host hi", "run.bat": b"@echo off", "page.html": b"<html><script>1</script></html>",
+          "style.scss": b"a { b { c: d } }", "main.lua": b"print(1)", "world.tscn": b"[gd_scene]", "crlf.yaml": b"a: 1\r\nb: 2\r\n"}
+
+
+def test_pdf_docx_and_source_files_are_typed_by_their_bytes_and_served_as_inert_bytes(rig):
+    c = rig["client"]
+    cases = [("paper.pdf", PDF, boards.PDF_MEDIA, "document"), ("letter.docx", docx(), boards.DOCX_MEDIA, "document")]
+    cases += [(name, data, "text/x-source", "code") for name, data in SOURCE.items()]
+    for name, data, media, kind in cases:
+        r = send(rig, "application/octet-stream", name, data)
+        assert r.status_code == 201, (name, r.text)
+        item = r.json()
+        assert item["kind"] == kind and item["content"]["media_type"] == media and item["content"]["name"] == name
+        got = c.get(url(rig, "a", f"/{item['content']['upload']}"))
+        assert got.status_code == 200 and got.content == data
+        # source text is plain text, never markup; a PDF and a .docx are bytes the page only hands to a viewer
+        assert got.headers["content-type"] == boards.SERVED_AS.get(media, media)
+        assert got.headers["x-content-type-options"] == "nosniff"
+        assert got.headers["content-security-policy"] == "sandbox; default-src 'none'"
+
+
+def test_pdf_docx_source_and_old_doc_refusals(rig, monkeypatch):
+    ole = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + bytes(64)
+    cases = [("fake.pdf", b"not a pdf", "unsupported_type"), ("empty.pdf", b"", "unsupported_type"),
+             ("fake.docx", b"not a zip", "unsupported_type"),
+             ("plain.docx", docx(skip=("word/document.xml",)), "unsupported_type"),   # a zip, but not a Word document
+             ("macro.docx", docx(("word/vbaProject.bin", "x")), "unsupported_type"),
+             ("old.doc", ole, "old_doc"), ("old.doc", b"plain text under an old name", "old_doc"),
+             ("binary.py", b"a\x00b", "unsupported_type"), ("latin.cs", b"caf\xe9", "unsupported_type"),
+             ("tool.exe", b"MZ\x90\x00", "unsupported_type"), ("notes.rtf", b"{\\rtf1}", "unsupported_type")]
+    for name, data, code in cases:
+        r = send(rig, "application/pdf", name, data)
+        assert r.status_code == 415, (name, r.status_code)
+        assert r.json()["detail"] == code, (name, r.json())
+    # a name that says one thing and bytes another
+    assert send(rig, "application/pdf", "really-a-png.pdf", png()).status_code == 415
+    assert send(rig, "application/pdf", "really-a-pdf.png", PDF).status_code == 415
+    assert send(rig, "application/pdf", "really-a-docx.pdf", docx()).status_code == 415
+    assert send(rig, "application/pdf", "really-a-pdf.docx", PDF).status_code == 415
+    assert send(rig, "application/pdf", "really-a-pdf.py", PDF).status_code == 415
+    monkeypatch.setattr(boards, "MAX_DOCX_EXPANDED", 1000)  # a small stand in for a zip bomb
+    assert send(rig, "application/pdf", "bomb.docx", docx(("word/big.xml", b"0" * 5000))).status_code == 415

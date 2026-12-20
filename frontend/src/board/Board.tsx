@@ -564,6 +564,33 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     };
   }, [still]);
 
+  // Overlapping cards: a card's body and buttons take the pointer themselves (they are not the canvas), so where a card lies
+  // under another one they would swallow the press meant for the card on top. Under the pointer, every card but the visually
+  // top one is marked covered (see board.css) so the press falls through to the top card and Excalidraw drags it.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    let last = "";
+    const mark = (e: PointerEvent) => {
+      const board = apiRef.current;
+      if (!board) return;
+      const { x, y } = viewportCoordsToSceneCoords({ clientX: e.clientX, clientY: e.clientY }, board.getAppState());
+      const under = board.getSceneElements().filter((el) =>
+        isCard(el) && x >= el.x && x <= el.x + el.width && y >= el.y && y <= el.y + el.height);
+      const covered = under.slice(0, -1).map((el) => itemIdOf(el.link)!);
+      const key = covered.join(",");
+      if (key === last) return;
+      last = key;
+      root.querySelectorAll<HTMLElement>(".bd-card[data-item-id]").forEach((card) => {
+        if (covered.includes(card.dataset.itemId!)) card.setAttribute("data-covered", "");
+        else card.removeAttribute("data-covered");
+      });
+    };
+    root.addEventListener("pointermove", mark, { passive: true });
+    root.addEventListener("pointerdown", mark, { capture: true, passive: true });
+    return () => { root.removeEventListener("pointermove", mark); root.removeEventListener("pointerdown", mark, { capture: true }); };
+  }, []);
+
   const onChange = useCallback((elements: readonly ExcalidrawElement[], appState: AppState) => {
     let membership = false;
     const own: string[] = [];
@@ -883,7 +910,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
           ? <p key={t.id} className="bd-chip bd-toast" role="status">{t.text} <button type="button" className="bd-control" onClick={t.undo}>Undo</button></p>
           : <p key={t.id} className="bd-problem bd-toast" role="alert">{t.text}</p>)}
       </div>
-      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)} onCloseItem={() => closeItem(enlarged.id)}
+      {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)}
         onHistory={() => setHistoryOpen((o) => !o)}
         wrap={historyOpen ? (body) => <HistoryLayout key={enlarged.id} item={enlarged} projectId={projectId} sessionId={sessionId}
           onClose={() => setEnlargedId(null)}>{body}</HistoryLayout> : undefined} />}

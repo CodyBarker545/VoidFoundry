@@ -14,6 +14,7 @@ import logging
 import subprocess
 import tempfile
 import threading
+import zipfile
 from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path, PurePosixPath
@@ -58,12 +59,43 @@ MAX_PROMPT = 2000
 GAP, CARD_HEIGHT = 24, 300  # a column is as wide as its cards (400), with a gap of 24 between columns
 MODEL_EXT = {".glb", ".gltf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-DOCUMENT_EXT = {".md", ".markdown", ".txt"}
-CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".css", ".html", ".gd", ".gdshader", ".tscn", ".tres",
-            ".cs", ".cpp", ".h", ".rs", ".go", ".java", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sh", ".ps1",
-            ".sql", ".xml", ".svg"}
+PDF_MEDIA = "application/pdf"
+DOCX_MEDIA = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+DOCUMENT_EXT = {".md", ".markdown", ".txt", ".pdf", ".docx"}
+# Source and config files shown read-only as text (never run or rendered). A dropped file must carry one of these names.
+SOURCE_EXT = {".cs", ".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".gd", ".tscn", ".tres", ".gdshader", ".shader", ".hlsl",
+              ".glsl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml", ".html", ".css", ".scss", ".sql", ".sh", ".ps1",
+              ".bat", ".lua", ".java", ".kt", ".go", ".rs", ".c", ".h", ".cpp", ".hpp", ".rb", ".php", ".swift"}
+CODE_EXT = SOURCE_EXT | {".svg"}
+OLD_DOC = "Old .doc files can't be shown; save it as .docx"
 SERVED_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-                ".webp": "image/webp", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json"}
+                ".webp": "image/webp", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
+                ".pdf": PDF_MEDIA, ".docx": DOCX_MEDIA}
+MAX_DOCX_EXPANDED = 200 * 1024 * 1024  # what a .docx may unpack to; a zip bomb is refused before the browser opens it
+
+
+def is_docx(data: bytes) -> bool:
+    """A real .docx: a zip holding the content-types part and word/document.xml, no macro project, sane unpacked size."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            infos = z.infolist()
+            names = {i.filename for i in infos}
+            return ("[Content_Types].xml" in names and "word/document.xml" in names and "word/vbaProject.bin" not in names
+                    and len(infos) <= 5000 and sum(i.file_size for i in infos) <= MAX_DOCX_EXPANDED)
+    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError, RuntimeError):
+        return False
+
+
+def served_problem(path: str, data: bytes) -> bool:
+    """True when the bytes are not what the file's name says, for the types the board checks by content."""
+    ext = PurePosixPath(path).suffix.lower()
+    if ext == ".pdf":
+        return not data.startswith(b"%PDF-")
+    if ext == ".docx":
+        return not is_docx(data)
+    if ext in SOURCE_EXT or ext in (".md", ".markdown", ".txt"):
+        return b"\x00" in data
+    return False
 FILE_HEADERS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'",
                 "Content-Disposition": "inline", "Cache-Control": "private, max-age=3600"}
 
@@ -365,10 +397,13 @@ MAX_PARTS = 8
 # What an item's `content.upload` file is served as, by the type its content proved to be.
 UPLOAD_TYPES = {"image/png": ("png", "image"), "image/jpeg": ("jpg", "image"), "image/gif": ("gif", "image"),
                 "image/webp": ("webp", "image"), "model/gltf-binary": ("glb", "model"),
-                "text/markdown": ("md", "document"), "text/plain": ("txt", "document")}
-SERVED_AS = {"text/markdown": "text/plain; charset=utf-8", "text/plain": "text/plain; charset=utf-8"}
+                "text/markdown": ("md", "document"), "text/plain": ("txt", "document"),
+                PDF_MEDIA: ("pdf", "document"), DOCX_MEDIA: ("docx", "document"), "text/x-source": ("txt", "code")}
+SERVED_AS = {"text/markdown": "text/plain; charset=utf-8", "text/plain": "text/plain; charset=utf-8",
+             "text/x-source": "text/plain; charset=utf-8"}
 NAME_EXT = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
-            ".webp": "image/webp", ".glb": "model/gltf-binary", ".md": "text/markdown", ".txt": "text/plain"}
+            ".webp": "image/webp", ".glb": "model/gltf-binary", ".md": "text/markdown", ".txt": "text/plain",
+            ".pdf": PDF_MEDIA, ".docx": DOCX_MEDIA, **{ext: "text/x-source" for ext in SOURCE_EXT}}
 SHA = re.compile(r"[0-9a-f]{64}")
 
 
@@ -392,15 +427,24 @@ def sniff(name: str, data: bytes) -> str:
         if glb_problem(data) is not None:
             raise UploadError(415, "unsupported_type")
         found = "model/gltf-binary"
+    elif data.startswith(b"%PDF-"):
+        found = PDF_MEDIA
+    elif data[:4] == b"PK\x03\x04":
+        if not is_docx(data):  # some other zip (.xlsx, .zip, a macro document): not shown
+            raise UploadError(415, "unsupported_type")
+        found = DOCX_MEDIA
+    elif data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" and PurePosixPath(name.lower()).suffix == ".doc":
+        raise UploadError(415, "old_doc")
     else:
         found = NAME_EXT.get(PurePosixPath(name.lower()).suffix)
-        if found not in ("text/markdown", "text/plain") or b"\x00" in data:
-            raise UploadError(415, "unsupported_type")
+        if found not in ("text/markdown", "text/plain", "text/x-source") or b"\x00" in data:
+            raise UploadError(415, "old_doc" if PurePosixPath(name.lower()).suffix == ".doc" else "unsupported_type")
         try:
             text = data.decode("utf-8-sig").lstrip()
         except UnicodeDecodeError:
             raise UploadError(415, "unsupported_type") from None
-        if re.match(r"(?is)(?:<\?xml[^>]*\?>\s*)?(?:<!--.*?-->\s*)*"
+        # Source files are only ever shown as text (served as text/plain under a sandbox), so markup in them is just text.
+        if found != "text/x-source" and re.match(r"(?is)(?:<\?xml[^>]*\?>\s*)?(?:<!--.*?-->\s*)*"
                     r"<(?:!doctype\s+(?:html|svg)\b|/?(?:html|head|body|script|iframe|svg)\b)", text):
             raise UploadError(415, "unsupported_type")
         return found
@@ -873,6 +917,8 @@ def router(engine):
             data = read_blob(root, oid, MAX_FILE_BYTES + 1)
         except (GitError, OSError, ValueError, subprocess.SubprocessError):
             raise HTTPException(404) from None
+        if served_problem(path, data):
+            raise HTTPException(415, dict(code="unsupported_type"))
         kind = SERVED_TYPES.get(PurePosixPath(path).suffix.lower(), "text/plain; charset=utf-8")
         return Response(data, headers={**FILE_HEADERS, "Content-Type": kind})
 

@@ -344,3 +344,11 @@ def test_a_large_config_is_checked_in_well_under_two_seconds(shape):
     result = claude_adapter._too_deep(raw)
     assert time.perf_counter() - started_at < 2
     assert result is (shape in ("all openers", "deep object"))
+
+
+def test_an_old_word_file_is_refused_with_a_plain_reason(server):
+    for call in (("show_on_board", dict(title="x", path="docs/old.DOC")), ("show_comparison", dict(title="x", before="a.doc", after="b.docx"))):
+        reply = server.tool(call[0], **call[1])["result"]
+        assert reply["isError"] is True and "Old .doc files can't be shown; save it as .docx" in reply["content"][0]["text"]
+    for path in ("docs/new.docx", "docs/spec.pdf", "game/main.lua", "notes.docx.txt"):
+        assert "isError" not in server.tool("show_on_board", title="x", path=path)["result"], path

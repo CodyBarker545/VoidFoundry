@@ -11,6 +11,7 @@ import {
 import Markdown from "../Markdown";
 import { isAgentPost, isFileBacked, itemPath, NOTE_MAX, type BoardItem, type ItemKind } from "./api";
 import { unifiedDiff } from "./diff";
+import { docxToHtml } from "./docx";
 import { ITEM_DRAG_TYPE } from "../shell/reference";
 
 declare module "react" {
@@ -59,8 +60,8 @@ function modelHasExternalResources(bytes: ArrayBuffer) {
 }
 
 /** The file bytes of a file-backed item, fetched with the guard header; `missing` while the route is absent. */
-export function useFile(url: string | null, binary: boolean | "model") {
-  const [state, setState] = useState<{ text?: string; blobUrl?: string; missing?: boolean; externalModel?: boolean }>({});
+export function useFile(url: string | null, binary: boolean | "model" | "pdf" | "docx") {
+  const [state, setState] = useState<{ text?: string; blobUrl?: string; missing?: boolean; externalModel?: boolean; bytes?: ArrayBuffer; notPdf?: boolean }>({});
   useEffect(() => {
     if (!url) return;
     const abort = new AbortController();
@@ -69,13 +70,22 @@ export function useFile(url: string | null, binary: boolean | "model") {
     fetch(url, { headers: { "X-Void-Foundry": "local" }, signal: abort.signal })
       .then(async (r) => {
         if (!r.ok) throw new Error("missing");
-        if (binary) {
+        if (binary === "docx") {
+          const bytes = await r.arrayBuffer();
+          if (!abort.signal.aborted) setState({ bytes });
+        } else if (binary) {
           let blob: Blob;
           if (binary === "model") {
             const bytes = await r.arrayBuffer();
             if (abort.signal.aborted) return;
             if (modelHasExternalResources(bytes)) { setState({ externalModel: true }); return; }
             blob = new Blob([bytes]);
+          } else if (binary === "pdf") {
+            const bytes = await r.arrayBuffer();
+            if (abort.signal.aborted) return;
+            // By content, like the server: a file called .pdf that is not one is never handed to the browser's viewer.
+            if (new TextDecoder().decode(new Uint8Array(bytes, 0, Math.min(5, bytes.byteLength))) !== "%PDF-") { setState({ notPdf: true }); return; }
+            blob = new Blob([bytes], { type: "application/pdf" });
           } else blob = await r.blob();
           // Never create a URL after cleanup: nothing would revoke it.
           if (abort.signal.aborted) return;
@@ -110,6 +120,16 @@ export function highlight(text: string): ReactNode[] {
 
 function diffFileName(text: string, fallback: string) {
   return text.match(/^\+\+\+ b\/(.+)$/m)?.[1] ?? fallback;
+}
+
+/** Read-only source: line numbers beside the highlighted text. Nothing here runs or renders the file as markup. */
+export function CodeLines({ text, plain = false }: { text: string; plain?: boolean }) {
+  const count = useMemo(() => { let n = 1; for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) n++; return n; }, [text]);
+  const gutter = useMemo(() => Array.from({ length: count }, (_, i) => i + 1).join("\n"), [count]);
+  return <div className="bd-codebox">
+    <pre className="bd-gutter" aria-hidden="true" data-testid="line-numbers">{gutter}</pre>
+    <pre className="bd-code" tabIndex={0}>{plain ? text : highlight(text)}</pre>
+  </div>;
 }
 
 export function Missing() { return <p className="bd-missing muted">{NOT_AVAILABLE}</p>; }
@@ -210,7 +230,7 @@ function CodeFile({ item, fileUrl, diffUrl, text, enlarged }: {
       : <DiffText text={changes.text} fallback={item.title} enlarged={enlarged} />;
   } else {
     body = <>{long && <p className="bd-note-line muted">Showing only the first 1 MiB of this file.</p>}
-      <pre className="bd-code" tabIndex={0}>{highlight(long ? text.slice(0, TEXT_MAX) : text)}</pre></>;
+      <CodeLines text={long ? text.slice(0, TEXT_MAX) : text} /></>;
   }
   return <div className="bd-withtabs">{tabs}<div className="bd-tabbody">{body}</div></div>;
 }
@@ -258,9 +278,36 @@ function NoteBody({ text, onSave }: { text: string; onSave?: (text: string) => P
   </div>;
 }
 
+/** What a document card holds: a PDF or Word file (by its recorded type, else its name), or text. */
+export function documentType(item: BoardItem): "pdf" | "docx" | "text" {
+  if (item.content.media_type === "application/pdf" || /\.pdf$/i.test(itemPath(item) ?? "")) return "pdf";
+  if (item.content.media_type?.includes("wordprocessingml") || /\.docx$/i.test(itemPath(item) ?? "")) return "docx";
+  return "text";
+}
+
+/** A PDF in the browser's own viewer, from a same-origin blob: scrollable in the card and when enlarged. */
+function PdfView({ src, title }: { src: string; title: string }) {
+  return <iframe className="bd-pdf" src={src} title={title} />;
+}
+
+/** A Word document as formatted, sanitised HTML. */
+function DocxView({ bytes }: { bytes: ArrayBuffer }) {
+  const [state, setState] = useState<{ html?: string; failed?: boolean }>({});
+  useEffect(() => {
+    let live = true;
+    setState({});
+    docxToHtml(bytes).then((html) => { if (live) setState({ html }); }, () => { if (live) setState({ failed: true }); });
+    return () => { live = false; };
+  }, [bytes]);
+  if (state.failed) return <p className="bd-missing muted">This Word file could not be shown</p>;
+  if (state.html === undefined) return <Loading />;
+  return <div className="bd-doc bd-docx" dangerouslySetInnerHTML={{ __html: state.html }} />;
+}
+
 function LiveBody({ item, enlarged, fileUrl, diffUrl = null, compareUrls = null, onEditNote }: BodyProps) {
   const backed = isFileBacked(item);
-  const binary = item.kind === "model" ? "model" : item.kind === "image";
+  const kind = item.kind === "document" ? documentType(item) : "text";
+  const binary = item.kind === "model" ? "model" : item.kind === "image" ? true : kind === "pdf" ? "pdf" : kind === "docx" ? "docx" : false;
   const file = useFile(backed ? fileUrl : null, binary);
   if (backed && file.missing) return <Missing />;
   if (item.kind === "model") {
@@ -274,11 +321,16 @@ function LiveBody({ item, enlarged, fileUrl, diffUrl = null, compareUrls = null,
     if (!file.blobUrl) return <Loading />;
     return <img className="bd-image" src={file.blobUrl} alt={item.title} draggable={false} />;
   }
+  if (item.kind === "document" && backed && kind === "pdf") {
+    if (file.notPdf) return <p className="bd-missing muted">This is not a PDF file</p>;
+    return file.blobUrl ? <PdfView src={file.blobUrl} title={item.title} /> : <Loading />;
+  }
+  if (item.kind === "document" && backed && kind === "docx") return file.bytes ? <DocxView bytes={file.bytes} /> : <Loading />;
   const text = backed ? file.text : item.content.text ?? "";
   if (text === undefined) return <Loading />;
   if (item.kind === "code") return backed
     ? <CodeFile item={item} fileUrl={fileUrl} diffUrl={diffUrl} text={text} enlarged={enlarged} />
-    : <pre className="bd-code" tabIndex={0}>{highlight(text)}</pre>;
+    : <CodeLines text={text} />;
   if (item.kind === "diff") return <DiffText text={text} fallback={item.title} enlarged={enlarged} />;
   if (item.kind === "document") {
     const plain = backed && /\.txt$/i.test(itemPath(item) ?? "");
@@ -386,11 +438,9 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
   );
 }
 
-/** Full-screen viewer over everything. Esc (handled by the board) or the close button closes it. */
-export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose, onCloseItem, onHistory, wrap }: {
+/** Full-screen viewer over everything. Esc (handled by the board), the one ✕ and the backdrop only shrink the card back to normal size; the card itself is closed from its title bar on the board. */
+export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null, onClose, onHistory, wrap }: {
   item: BoardItem; fileUrl: string | null; diffUrl?: string | null; compareUrls?: CompareUrls; onClose: () => void;
-  /** Closes the item itself (it leaves the board); `onClose` only closes this viewer. */
-  onCloseItem?: () => void;
   /** Toggles the history panel; `wrap` puts that panel (when open) around the item body. */
   onHistory?: () => void; wrap?: (body: ReactNode) => ReactNode;
 }) {
@@ -407,8 +457,7 @@ export function EnlargedItem({ item, fileUrl, diffUrl = null, compareUrls = null
           <span className="bd-kind">{KIND_LABEL[item.kind]}</span>
           <span className="bd-hint">Esc to close</span>
           {onHistory && <button type="button" className="bd-btn" aria-label={`History of ${item.title}`} title="History" onClick={onHistory}><HistoryIcon size={14} /></button>}
-          <button type="button" className="bd-btn" aria-label="Close" onClick={onClose}><X size={14} /></button>
-          {onCloseItem && <button type="button" className="bd-btn" aria-label={`Close ${item.title}`} title="Close this card" onClick={onCloseItem}><X size={14} /></button>}
+          <button type="button" className="bd-btn" aria-label="Close" title="Back to the board" onClick={onClose}><X size={14} /></button>
         </div>
         {(wrap ?? ((body: ReactNode) => body))(<Body><ItemBody item={item} fileUrl={fileUrl} diffUrl={diffUrl} compareUrls={compareUrls} enlarged /></Body>)}
       </div>

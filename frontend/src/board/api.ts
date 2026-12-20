@@ -120,19 +120,25 @@ export class UploadRefused extends Error {
 }
 const UPLOAD_MESSAGES: Record<number, string> = {
   413: "is too large (at most 25 MiB).",
-  415: "is not a type the board can show (images, .glb models, .md and .txt files).",
+  415: "is not a type the board can show (images, .glb models, PDF and .docx files, .md and .txt files, and common code files).",
   409: "was not added: this board already has the most uploads it can hold.",
 };
 
 /** Upload one dropped file as a board item at scene position x, y. The server decides the type from the bytes. */
+export const OLD_DOC = "Old .doc files can't be shown; save it as .docx";
+
 export async function uploadFile(projectId: string, sessionId: string, file: File, x: number, y: number): Promise<BoardItem> {
+  if (/\.doc$/i.test(file.name)) throw new UploadRefused(415, `${file.name}: ${OLD_DOC}`);
   const form = new FormData();
   form.append("file", file, file.name);
   form.append("x", String(Math.round(x)));
   form.append("y", String(Math.round(y)));
   // No Content-Type: the browser adds the multipart boundary.
   const r = await fetch(boardUrl(projectId, sessionId) + "/uploads", { method: "POST", headers: HEADERS, body: form });
-  if (!r.ok) throw new UploadRefused(r.status, `${file.name} ${UPLOAD_MESSAGES[r.status] ?? "could not be uploaded."}`);
+  if (!r.ok) {
+    if (r.status === 415 && (await r.json().catch(() => null))?.detail === "old_doc") throw new UploadRefused(415, `${file.name}: ${OLD_DOC}`);
+    throw new UploadRefused(r.status, `${file.name} ${UPLOAD_MESSAGES[r.status] ?? "could not be uploaded."}`);
+  }
   return (await r.json()) as BoardItem;
 }
 
