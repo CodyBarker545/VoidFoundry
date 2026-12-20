@@ -60,11 +60,34 @@ test("dragging changes the width live and keeps --dock in sync", () => {
   expect(localStorage.getItem(KEY)).toBe("500");
 });
 
+test("the width is saved on release, not on every move", () => {
+  mount();
+  fireEvent.pointerDown(handle(), { clientX: 500, pointerId: 1, button: 0 });
+  fireEvent.pointerMove(handle(), { clientX: 520, pointerId: 1 });
+  fireEvent.pointerMove(handle(), { clientX: 540, pointerId: 1 });
+  expect(chat().style.width).toBe("480px");
+  expect(localStorage.getItem(KEY)).toBeNull();
+  fireEvent.pointerUp(handle(), { clientX: 540, pointerId: 1 });
+  expect(localStorage.getItem(KEY)).toBe("480");
+});
+
 test("with the sessions list shown the dock also clears the list", () => {
   localStorage.setItem("vf.sessions.hidden", "0");
   localStorage.setItem(KEY, "500");
   mount();
   expect(dock()).toBe("796px");
+  expect(handle().getAttribute("aria-valuemax")).toBe("824"); // 70% of 1600 less the 296 px of list and gaps
+});
+
+test("showing the sessions list re-clamps the chat so the dock never overflows", () => {
+  localStorage.setItem(KEY, "900");
+  mount();
+  expect(chat().style.width).toBe("900px");
+  fireEvent.click(screen.getByRole("button", { name: "Show sessions" }));
+  expect(chat().style.width).toBe("824px");
+  expect(dock()).toBe("1120px");
+  fireEvent.click(screen.getByRole("button", { name: "Hide sessions" }));
+  expect(chat().style.width).toBe("900px");
 });
 
 test("dragging is clamped to 320 px and to the maximum", () => {
@@ -116,10 +139,10 @@ test("a smaller window clamps the width again, and growing back restores it", ()
   localStorage.setItem(KEY, "800");
   mount();
   expect(chat().style.width).toBe("800px");
-  size(1000); // max = 700
-  expect(chat().style.width).toBe("700px");
-  expect(handle().getAttribute("aria-valuemax")).toBe("700");
-  expect(dock()).toBe("724px");
+  size(1000); // max = 700 - 24
+  expect(chat().style.width).toBe("676px"); // 70% of 1000 less 24
+  expect(handle().getAttribute("aria-valuemax")).toBe("676");
+  expect(dock()).toBe("700px");
   size(1600);
   expect(chat().style.width).toBe("800px");
 });
