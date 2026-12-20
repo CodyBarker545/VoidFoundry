@@ -24,8 +24,15 @@ export const rewindTarget = (turn: unknown, reason: string) =>
   reason === "before_rewind" ? "just before the earlier rewind" : `the end of turn ${typeof turn === "number" ? turn : "?"}`;
 
 /** Lines added and removed in a unified diff or a bare +/- hunk. */
-export function diffCounts(diff: string) {
+export function diffCounts(diff: string, change = "") {
   let added = 0, removed = 0;
+  // A created or deleted file may arrive as the bare file text (no hunk markers): every line then counts.
+  const whole = /^(add|added|create|created)$/i.test(change) ? "add" : /^(delete|deleted|remove|removed)$/i.test(change) ? "delete" : "";
+  if (whole && diff && !diff.split("\n").some((line) => line.startsWith("@@"))) {
+    const lines = diff.split("\n");
+    if (lines.at(-1) === "") lines.pop();
+    return whole === "add" ? { added: lines.length, removed: 0 } : { added: 0, removed: lines.length };
+  }
   for (const line of diff.split("\n")) {
     if (line.startsWith("+++") || line.startsWith("---")) continue;
     if (line.startsWith("+")) added++;
@@ -123,7 +130,7 @@ export function timeline(events: Entry[]): Turn[] {
       }
     } else if (kind === "file.changed") {
       const diff = text(data.diff);
-      turn.items.push({ kind: "file", key, path: text(data.path), change: text(data.change), diff, ...diffCounts(diff) });
+      turn.items.push({ kind: "file", key, path: text(data.path), change: text(data.change), diff, ...diffCounts(diff, text(data.change)) });
     } else if (kind === "plan.updated") {
       turn.items.push({ kind: "plan", key, data });
     } else if (kind === "approval.requested") {
