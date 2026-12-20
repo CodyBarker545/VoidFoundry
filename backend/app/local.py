@@ -979,3 +979,29 @@ def object_exists(root: Path, oid: str) -> bool:
     except GitError:
         return False
     return True
+
+
+def blob_ids(root: Path, trees: list[str], rel: str) -> list[str | None] | None:
+    """T-DIR-6: the blob id of the regular-looking file `rel` in each tree, with one Git process for the
+    whole list. An entry is None when the file is not there (or is not a blob). The result is None when
+    the path is unsafe or any tree object is missing. Reveals ids only, never content."""
+    if (not isinstance(rel, str) or len(rel) > 1000 or not _safe_relative(rel) or any(c in rel for c in "\x00\r\n")
+            or not all(REV.fullmatch(t or "") for t in trees)):
+        return None
+    if not trees:
+        return []
+    lines = "".join(f"{t}^{{tree}}\n{t}:{rel}\n" for t in trees).encode()
+    try:
+        out = git_bytes(["cat-file", "--batch-check"], cwd=root, timeout=30, input=lines).decode("utf-8", "replace")
+    except (GitError, OSError, subprocess.SubprocessError):
+        return None
+    rows = out.split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()
+    if len(rows) != 2 * len(trees) or any(r.endswith(" missing") or r.endswith(" ambiguous") for r in rows[0::2]):
+        return None
+    found = []
+    for row in rows[1::2]:
+        fields = row.split(" ")
+        found.append(fields[0] if len(fields) == 3 and fields[1] == "blob" and REV.fullmatch(fields[0]) else None)
+    return found
