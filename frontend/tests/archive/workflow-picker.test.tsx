@@ -1,11 +1,11 @@
 import { test, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
 import { QueryClientProvider, QueryClient } from "@tanstack/react-query";
-import Chat from "../src/Chat";
-import WorkflowPicker, { fillText } from "../src/chat/WorkflowPicker";
+import Chat from "../../src/archive/main-chat/Chat";
+import WorkflowPicker, { fillText } from "../../src/archive/main-chat/WorkflowPicker";
 
 // Keep the 3D viewer (and its `three` dependency) out of this test: it is unrelated to the picker.
-vi.mock("../src/changes/AssetPreview", () => ({ ChangeAssets: () => null }));
+vi.mock("../../src/changes/AssetPreview", () => ({ ChangeAssets: () => null }));
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 

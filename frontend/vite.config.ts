@@ -1,6 +1,6 @@
 import { cpSync, createReadStream, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
 
 // The board's fonts and decoders come from our own server (path "/board-assets/"), never from a CDN.
@@ -56,5 +56,6 @@ export default defineConfig({
     proxy: { "/api": { target: process.env.VF_ALTERNATE_CHECK === "1"
       ? "http://127.0.0.1:8001" : "http://127.0.0.1:8000", ws: true } },
   },
-  test: { environment: "jsdom" },
+  // Archived pages and their tests (T-DIR-9a) are kept in the repository but never run or bundled.
+  test: { environment: "jsdom", exclude: [...configDefaults.exclude, "src/archive/**", "tests/archive/**"] },
 });

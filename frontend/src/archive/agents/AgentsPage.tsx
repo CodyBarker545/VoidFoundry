@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import "../agents.css";
-import { badge } from "../validation/badge";
+import "./agents.css";
+import { badge } from "../../validation/badge";
 import { ChevronDown, ChevronRight, CodeXml, Hexagon, Lock, Orbit, ScanSearch } from "lucide-react";
 
 export type Agent = {

@@ -20,6 +20,8 @@ beforeAll(() => {
     if (path === "/api/health") return ok({ status: "online", database: "ok" });
     if (path === "/api/providers") return ok([]);
     if (path === "/api/workspace") return ok({ agents: [], chat_available: false, projects });
+    // The app opens on Projects without the chat backend, which reads the project readiness.
+    if (path.endsWith("/readiness")) return ok({ state: "not_ready", level: 0, execution_enabled: false, can_activate: false, items: [], activations: [] });
     if (path === "/api/projects/templates") return ok([{ name: "python-library", description: "A Python package." }]);
     if (init?.method === "POST") {
       calls.push({ path, headers: init.headers as Record<string, string>, body: JSON.parse(String(init.body)) });
