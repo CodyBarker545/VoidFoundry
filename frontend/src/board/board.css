@@ -67,6 +67,8 @@
 .bd-code { margin: 0; padding: 8px; font: 12px/1.45 ui-monospace, Consolas, monospace; color: #e6e6ef; background: #0d1117; min-height: 100%; box-sizing: border-box; white-space: pre; }
 .tok-c { color: #7d8590; } .tok-s { color: #a5d6ff; } .tok-n { color: #79c0ff; } .tok-k { color: #ff9bce; }
 .bd-doc, .bd-note { padding: 8px 10px; font-size: 13px; line-height: 1.45; user-select: text; }
+.bd-note-edit { display: flex; flex-direction: column; gap: 6px; }
+.bd-note-edit textarea { flex: 1 1 auto; min-height: 80px; width: 100%; box-sizing: border-box; resize: none; background: #0b0b10; color: #f2f1f7; border: 1px solid #8465cc; border-radius: 6px; padding: 6px; font: inherit; }
 .bd-note { white-space: pre-wrap; overflow-wrap: anywhere; background: #1f1b2e; min-height: 100%; box-sizing: border-box; }
 .bd-missing { margin: 0; padding: 12px; text-align: center; }
 

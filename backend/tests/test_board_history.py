@@ -254,3 +254,28 @@ def test_current_falls_back_to_newest_and_missing_start_tree_baseline(rig):
     assert [(v["status"], v["turn"], v["prompt"]) for v in body["versions"]] == [
         ("deleted", 3, "third"), ("changed", 2, "second"), ("start", 1, "first")]
     assert body["versions"][2]["previous"] is None and body["versions"][1]["previous"] == body["versions"][2]["revision"]
+
+
+def test_note_text_edit(rig):
+    """A person edits a note's text: notes only, 20000 characters at most, the derived title follows, and history shows it."""
+    sid = rig.session(rig.start)
+    base = f"/api/projects/{rig.pid}/sessions/{sid}/board"
+    new = lambda title, text: rig.client.post(f"{base}/items", json=dict(  # noqa: E731
+        kind="note", title=title, content=dict(text=text), x=0, y=0, width=300, height=200))
+    plain = new("first line", "first line\nmore").json()
+    named = new("My own title", "body").json()
+    code = rig.client.post(f"{base}/items", json=dict(kind="code", title="c", content=dict(text="x=1"), x=0, y=0, width=300, height=200)).json()
+    patch = lambda i, body: rig.client.patch(f"{base}/items/{i}", json=body)  # noqa: E731
+    assert history(rig, sid, plain["id"]).json().get("edited") is None
+    done = patch(plain["id"], dict(text="changed line\nmore"))
+    assert done.status_code == 200, done.text
+    assert done.json()["content"]["text"] == "changed line\nmore" and done.json()["title"] == "changed line"
+    assert patch(named["id"], dict(text="other")).json()["title"] == "My own title"  # a title the person chose stays
+    assert patch(plain["id"], dict(text="x" * 20_000)).status_code == 200
+    assert patch(plain["id"], dict(text="x" * 20_001)).status_code == 422
+    assert patch(code["id"], dict(text="y=2")).status_code == 422
+    assert patch(plain["id"], dict(text=None)).status_code == 422
+    assert rig.client.get(f"{base}").json()["items"][0]["content"]["text"] == "x" * 20_000
+    edited = history(rig, sid, plain["id"]).json()["edited"]
+    assert edited["by"] == "human" and edited["count"] == 2 and edited["at"]
+    assert history(rig, sid, code["id"]).json().get("edited") is None

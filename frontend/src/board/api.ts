@@ -20,7 +20,11 @@ export type BoardItem = {
 };
 export type BoardData = { scene: unknown[]; viewport: Viewport | null; revision: number; items: BoardItem[]; closed_count?: number };
 export type ClosedRow = { id: string; kind: ItemKind; title: string; origin: BoardItem["origin"]; source: BoardItem["source"]; closed_at: string | null };
-export type ItemPatch = Partial<Pick<BoardItem, "x" | "y" | "width" | "height" | "z" | "hidden" | "title" | "closed">>;
+export type ItemPatch = Partial<Pick<BoardItem, "x" | "y" | "width" | "height" | "z" | "hidden" | "title" | "closed">> & {
+  /** A note's new text (notes only; at most NOTE_MAX characters). */
+  text?: string;
+};
+export const NOTE_MAX = 20000;
 export type NewItem = {
   kind: ItemKind; title: string; content: ItemContent; x: number; y: number; width: number; height: number;
 };

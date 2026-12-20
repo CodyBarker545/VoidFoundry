@@ -86,6 +86,10 @@ beforeAll(() => {
       if (patchStatus >= 300) return res(patchStatus, { detail: "no" });
       const id = decodeURIComponent(url.slice((B + "/items/").length));
       const patch = JSON.parse(init.body);
+      if (typeof patch.text === "string") { // a note edit: the server rewrites content.text and a title taken from the first line
+        const row0 = [...open, ...closed].find((i) => i.id === id);
+        if (row0) { patch.content = { ...row0.content, text: patch.text }; delete patch.text; }
+      }
       const all = [...open, ...closed];
       const row = all.find((i) => i.id === id);
       if (!row) return res(404);
@@ -259,4 +263,93 @@ test("the properties panel is hidden for a selection of only cards and shown for
   expect(root.classList.contains("bd-cards-only")).toBe(false);
   await chosen([]);
   expect(root.classList.contains("bd-cards-only")).toBe(false);
+});
+
+const noteBody = () => document.querySelector(".bd-note") as HTMLElement;
+const editNote = async () => {
+  fireEvent.doubleClick(noteBody());
+  return (await screen.findByRole("textbox", { name: "Edit note" })) as HTMLTextAreaElement;
+};
+
+test("double-click turns a note into a textarea; Ctrl+Enter saves it and the new text shows", async () => {
+  open = [item("a")];
+  await mount();
+  const box = await editNote();
+  expect(box.value).toBe("a text");
+  fireEvent.change(box, { target: { value: "new words" } });
+  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit note" })).toBeNull());
+  expect(screen.getByText("new words")).toBeTruthy();
+  expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ text: "new words" }]);
+});
+
+test("leaving the box saves, Cmd+Enter saves, and an unchanged note saves nothing", async () => {
+  open = [item("a")];
+  await mount();
+  let box = await editNote();
+  fireEvent.blur(box);
+  await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit note" })).toBeNull());
+  expect(patches()).toHaveLength(0);
+  box = await editNote();
+  fireEvent.change(box, { target: { value: "by blur" } });
+  fireEvent.blur(box);
+  await waitFor(() => expect(screen.getByText("by blur")).toBeTruthy());
+  box = await editNote();
+  fireEvent.change(box, { target: { value: "by cmd" } });
+  fireEvent.keyDown(box, { key: "Enter", metaKey: true });
+  await waitFor(() => expect(screen.getByText("by cmd")).toBeTruthy());
+  expect(patches().map((c) => JSON.parse(c.body))).toEqual([{ text: "by blur" }, { text: "by cmd" }]);
+});
+
+test("Esc cancels the edit: the old text stays and nothing is saved, even though the box loses focus", async () => {
+  open = [item("a")];
+  await mount();
+  const box = await editNote();
+  fireEvent.change(box, { target: { value: "never saved" } });
+  fireEvent.keyDown(box, { key: "Escape" });
+  fireEvent.blur(box);
+  await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit note" })).toBeNull());
+  expect(screen.getByText("a text")).toBeTruthy();
+  await new Promise((r) => setTimeout(r, 50));
+  expect(patches()).toHaveLength(0);
+});
+
+test("while editing, keys never reach the whiteboard (letters, Delete, Backspace, Esc, shortcuts)", async () => {
+  open = [item("a")];
+  await mount();
+  const seen: string[] = [];
+  const spy = (e: KeyboardEvent) => seen.push(e.key);
+  document.addEventListener("keydown", spy);
+  document.addEventListener("keyup", spy);
+  fireEvent.keyDown(document.body, { key: "r" });
+  expect(seen).toEqual(["r"]); // the listener works
+  seen.length = 0;
+  const box = await editNote();
+  for (const key of ["r", "Delete", "Backspace", "Escape", "z"]) { fireEvent.keyDown(box, { key }); fireEvent.keyUp(box, { key }); }
+  fireEvent.keyDown(box, { key: "z", ctrlKey: true });
+  expect(seen).toEqual([]);
+  document.removeEventListener("keydown", spy);
+  document.removeEventListener("keyup", spy);
+});
+
+test("a failed save shows an error inline and keeps the text for another try", async () => {
+  open = [item("a")];
+  await mount();
+  const box = await editNote();
+  fireEvent.change(box, { target: { value: "keep me" } });
+  patchStatus = 500;
+  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  expect((await screen.findByRole("alert")).textContent).toMatch(/could not be saved/);
+  expect((screen.getByRole("textbox", { name: "Edit note" }) as HTMLTextAreaElement).value).toBe("keep me");
+  patchStatus = 200;
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "Edit note" }), { key: "Enter", ctrlKey: true });
+  await waitFor(() => expect(screen.queryByRole("textbox", { name: "Edit note" })).toBeNull());
+  expect(screen.getByText("keep me")).toBeTruthy();
+});
+
+test("only notes are editable: a document card has no edit box", async () => {
+  open = [item("d", { kind: "document", content: { text: "doc words" } })];
+  await mount();
+  fireEvent.doubleClick(screen.getByText("doc words"));
+  expect(screen.queryByRole("textbox", { name: "Edit note" })).toBeNull();
 });
