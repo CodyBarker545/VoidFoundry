@@ -25,6 +25,27 @@ const GEOMETRY = ["x", "y", "width", "height"] as const;
 
 const itemIdOf = (link: string | null | undefined) => (link?.startsWith(SCHEME) ? link.slice(SCHEME.length) : null);
 const isCard = (el: { link?: string | null }) => itemIdOf(el.link) !== null;
+type Box = { x: number; y: number; width: number; height: number };
+/** The parts of `card` (in its own coordinates, as [x, y, w, h]) that no box in `above` covers, as a clip-path; "path" pieces are disjoint. */
+export function coveredBy(card: Box, above: Box[]): number[][] {
+  return above.map((a) => {
+    const x1 = Math.max(card.x, a.x) - card.x, y1 = Math.max(card.y, a.y) - card.y;
+    const x2 = Math.min(card.x + card.width, a.x + a.width) - card.x, y2 = Math.min(card.y + card.height, a.y + a.height) - card.y;
+    return x2 > x1 && y2 > y1 ? [x1, y1, x2 - x1, y2 - y1] : null;
+  }).filter((r): r is number[] => r !== null);
+}
+export function clipPath(width: number, height: number, holes: number[][]): string {
+  let pieces: number[][] = [[0, 0, width, height]];
+  for (const [hx, hy, hw, hh] of holes) {
+    pieces = pieces.flatMap(([x, y, w, h]) => {
+      const ix1 = Math.max(x, hx), iy1 = Math.max(y, hy), ix2 = Math.min(x + w, hx + hw), iy2 = Math.min(y + h, hy + hh);
+      if (ix2 <= ix1 || iy2 <= iy1) return [[x, y, w, h]];
+      return [[x, y, w, iy1 - y], [x, iy2, w, y + h - iy2], [x, iy1, ix1 - x, iy2 - iy1], [ix2, iy1, x + w - ix2, iy2 - iy1]].filter((p) => p[2] > 0 && p[3] > 0);
+    });
+  }
+  const d = pieces.map(([x, y, w, h]) => `M${x} ${y}h${w}v${h}h${-w}z`).join("") || "M0 0z";
+  return `path("${d}")`;
+}
 const elementId = (itemId: string) => "item-" + itemId;
 const POLL_MS = 4000;
 const FRESH_MS = 3000;
@@ -482,6 +503,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     frontPending.current = true;
     setTimeout(() => { frontPending.current = false; if (mounted.current) moveLayer(id, "front"); }, 0);
   }
+  const markCoveredRef = useRef<() => void>(() => {});
   const bringToFrontRef = useRef(bringToFront);
   bringToFrontRef.current = bringToFront;
 
@@ -564,34 +586,37 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     };
   }, [still]);
 
-  // Overlapping cards: a card's body and buttons take the pointer themselves (they are not the canvas), so where a card lies
-  // under another one they would swallow the press meant for the card on top. Under the pointer, every card but the visually
-  // top one is marked covered (see board.css) so the press falls through to the top card and Excalidraw drags it.
-  useEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-    let last = "";
-    const mark = (e: PointerEvent) => {
-      const board = apiRef.current;
-      if (!board) return;
-      const { x, y } = viewportCoordsToSceneCoords({ clientX: e.clientX, clientY: e.clientY }, board.getAppState());
-      const under = board.getSceneElements().filter((el) =>
-        isCard(el) && x >= el.x && x <= el.x + el.width && y >= el.y && y <= el.y + el.height);
-      const covered = under.slice(0, -1).map((el) => itemIdOf(el.link)!);
-      const key = covered.join(",");
-      if (key === last) return;
-      last = key;
-      root.querySelectorAll<HTMLElement>(".bd-card[data-item-id]").forEach((card) => {
-        if (covered.includes(card.dataset.itemId!)) card.setAttribute("data-covered", "");
-        else card.removeAttribute("data-covered");
-      });
-    };
-    root.addEventListener("pointermove", mark, { passive: true });
-    root.addEventListener("pointerdown", mark, { capture: true, passive: true });
-    return () => { root.removeEventListener("pointermove", mark); root.removeEventListener("pointerdown", mark, { capture: true }); };
+  // Overlapping cards: a card's body, buttons and any iframe (a PDF) take the pointer themselves, below Excalidraw's canvas, so where a
+  // card lies under another they would swallow the press meant for the card on top. From the scene's geometry and order (not from where
+  // the pointer is: an iframe never reports it) each card is clipped to the part no higher card covers; a clipped-away part cannot be hit,
+  // so the press falls through to the canvas and Excalidraw drags the top card. The uncovered part of the lower card stays fully usable,
+  // except for a card holding an iframe, which is inert as a whole while covered.
+  const markCovered = useCallback(() => {
+    const board = apiRef.current, root = rootRef.current;
+    if (!board || !root) return;
+    const cards = board.getSceneElements().filter(isCard);
+    for (const [i, c] of cards.entries()) {
+      const el = root.querySelector<HTMLElement>(`.bd-card[data-item-id="${itemIdOf(c.link)}"]`);
+      if (!el) continue;
+      const above = coveredBy(c, cards.slice(i + 1));
+      // A card with an iframe (a PDF) is never clipped: Chrome's PDF viewer stops painting under a clipped ancestor and stays blank.
+      // It is inert as a whole while anything covers it instead (board.css): it cannot be scrolled then, but it paints and drags.
+      const framed = el.querySelector("iframe") !== null;
+      const key = above.map((r) => r.join(",")).join(";") + (framed ? "|frame" : "");
+      if (el.dataset.coveredKey === key) continue;
+      el.dataset.coveredKey = key;
+      el.removeAttribute("data-covered"); el.removeAttribute("data-covered-whole"); el.style.removeProperty("clip-path");
+      if (!above.length) continue;
+      if (framed) { el.setAttribute("data-covered-whole", ""); continue; }
+      el.setAttribute("data-covered", "");
+      el.style.setProperty("clip-path", clipPath(c.width, c.height, above));
+    }
   }, []);
+  markCoveredRef.current = markCovered;
+  useEffect(() => { markCovered(); }); // after every render: new card elements appear here
 
   const onChange = useCallback((elements: readonly ExcalidrawElement[], appState: AppState) => {
+    setTimeout(() => markCoveredRef.current(), 0); // after React has drawn the cards
     let membership = false;
     const own: string[] = [];
     for (const el of elements) {
