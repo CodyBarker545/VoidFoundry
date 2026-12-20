@@ -41,7 +41,7 @@ from sqlalchemy.orm import Session
 from . import database as db
 from . import assets, attachments, exitgate
 from .adapters.acp import AcpAdapter
-from .adapters.base import EFFORTS, Adapter, SessionContext
+from .adapters.base import EFFORTS, Adapter, SessionContext, standard_models
 from .events import event
 from .execution import CONTRACT_POLICY_CHANGED, OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
@@ -594,18 +594,21 @@ class SessionManager:
             return "ended"
         return outcome
 
-    def change_settings(self, sid: str, changes: dict) -> dict:
+    def change_settings(self, sid: str, changes: dict, spec=None) -> dict:
         """Operator change of model, effort or mode on an idle human session (workbench PATCH). `changes`
         holds only the keys the operator sent. Everything start() checks is checked again, nothing is
-        changed unless all of it passes, and the new values apply from the next turn."""
+        changed unless all of it passes, and the new values apply from the next turn. `spec` is the project's
+        CURRENT policy (the route passes it); the one captured at start is only the fallback."""
         live = self.live.get(sid)
         if live is None:
             raise SessionError("state", "session is not active")
         if live.driver != "human":
             raise SessionError("state", "only workbench sessions can be changed")
-        row, ctx, spec = self.row(sid), live.ctx, live.spec
+        row, ctx, spec = self.row(sid), live.ctx, spec or live.spec
         if row.state != "active":
             raise SessionError("state", "session is not active")
+        if not spec.permissions.agent_execution:
+            raise SessionError("disabled", "agent execution is disabled for this project")
         if not changes or set(changes) - {"model", "effort", "mode"}:
             raise SessionError("settings", "send model, effort or mode")
         provider = row.provider
@@ -623,7 +626,7 @@ class SessionManager:
             raise SessionError("effort", f"{provider} does not support the effort {new['effort']!r}")
         _, allowed = self._adapter_for(spec, provider, new["model"], new["mode"], None)
         if new["model"] is not None and new["model"] != row.model and new["model"] not in (
-                allowed or tuple(m for m, _ in getattr(live.adapter, "models", ()))):
+                allowed or tuple(m for m, _ in standard_models(live.adapter))):
             raise SessionError("provider", "model is not allowed for this project")
         changed = {key for key in new if new[key] != getattr(row, key)}
         if not changed:

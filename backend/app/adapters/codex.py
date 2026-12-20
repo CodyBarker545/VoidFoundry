@@ -1,14 +1,18 @@
 """Codex app-server v2. IDs are correlated per process, thread, turn and item."""
+import json
 import os
+import subprocess
+import threading
+import tomllib
 from itertools import chain
 from pathlib import Path
 
 from ..events import event
-from ..local import is_push, same_path
+from ..local import is_push, resolve_cli, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
 from .base import EFFORTS
-from .wire import Wire, counts, identifier, model_name, relative, require, string
+from .wire import ProtocolError, Wire, counts, identifier, model_name, relative, require, string
 
 
 def failure(error):
@@ -66,12 +70,57 @@ def changes(ctx, data):
     return result
 
 
+_models: list | None = None  # the model list, asked for once per backend start
+
+
+def _ask_models(timeout=5.0):
+    """The installed CLI's own catalog (app-server `model/list`): a catalog request, never a model call."""
+    argv = [*resolve_cli("codex"), "app-server", "--listen", "stdio://"]
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               text=True, encoding="utf8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    timer = threading.Timer(timeout, process.kill)
+    timer.start()
+    try:
+        for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"}}),
+                        dict(method="initialized"), dict(id=2, method="model/list", params={})):
+            process.stdin.write(json.dumps(message) + "\n")
+            process.stdin.flush()
+        for line in process.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == 2:
+                return [(model_name(item["model"]), str(item.get("displayName") or item["model"])[:60])
+                        for item in reply["result"]["data"] if not item.get("hidden")]
+        raise ProtocolError("exit")
+    finally:
+        timer.cancel()
+        process.kill()
+
+
+def _configured_model():
+    """The `model = "..."` line of the user's own Codex config: the fallback when the CLI cannot be asked."""
+    try:
+        value = tomllib.loads((codex_home() / "config.toml").read_text(encoding="utf8")).get("model")
+        return [(model_name(value), value)] if isinstance(value, str) else []
+    except (OSError, ValueError, ProtocolError):
+        return []
+
+
+
 class CodexAdapter(Wire):
     name = "codex"
     efforts = EFFORTS
-    # Static: the app-server `model/list` request is not made at listing time (it must work offline).
-    models = (("gpt-5-codex", "GPT-5 Codex"), ("gpt-5", "GPT-5"))
     version = "0.130.0"
+
+    @classmethod
+    def list_models(cls):
+        """The CLI's models (asked once, then cached); the config's own model when it cannot be asked."""
+        global _models
+        if _models is None:
+            try:
+                _models = _ask_models()
+            except Exception:  # noqa: BLE001 - any failure falls back, never blocks the form
+                _models = _configured_model()
+        return tuple(_models)
 
     def __init__(self, *, resume=None, fork=False):
         self.resume = identifier(resume) if resume else None
@@ -155,8 +204,9 @@ class CodexAdapter(Wire):
         if "mode" not in changed:
             return
         self.close(ctx)
-        self.failed, self.process, self.fork = False, None, False
-        self.resume = self.thread if self.used else None
+        self.failed, self.process = False, None
+        if self.used:  # otherwise keep a constructor-given resume/fork id: nothing new exists to resume
+            self.resume, self.fork = self.thread, False
         yield from self.start(ctx)
 
     def approval(self, ctx, request, method, params):

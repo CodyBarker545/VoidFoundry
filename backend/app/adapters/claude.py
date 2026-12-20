@@ -196,8 +196,9 @@ class ClaudeAdapter(Wire):
         the idle process is replaced by one that resumes the same conversation (a fresh start with the
         same session id when no message was sent yet). Not a model call."""
         self.close(ctx)
-        self.failed, self.process, self.fork, self.early = False, None, False, []
-        self.resume = self.session if self.used else None
+        self.failed, self.process, self.early = False, None, []
+        if self.used:  # otherwise keep a constructor-given resume/fork id: nothing new exists to resume
+            self.resume, self.fork = self.session, False
         yield from self.start(ctx)
 
     def set_mode(self, ctx, mode):
@@ -370,6 +371,20 @@ class ClaudeAdapter(Wire):
                 except ValueError:
                     pass
 
+    @staticmethod
+    def rate_limit(msg):
+        """The user-relevant part of a rate-limit notice: status, reset time and kind, as plain values."""
+        info = msg.get("rate_limit_info")
+        info = info if isinstance(info, dict) else {}
+        fields = {}
+        for key, name in (("status", "status"), ("resetsAt", "resets_at"), ("rateLimitType", "limit_type")):
+            value = info.get(key)
+            if isinstance(value, str) and 0 < len(value) <= 60 and "\0" not in value:
+                fields[name] = value
+            elif type(value) in (int, float) and 0 <= value < 2**53:
+                fields[name] = value
+        return event("provider.other", method="rate_limit_event", **fields)
+
     def clear_images(self):
         self.images.clear()
 
@@ -454,5 +469,7 @@ class ClaudeAdapter(Wire):
                 else:
                     yield event("turn.completed", turn_id=turn, reason=msg.get("stop_reason"))
                 return
+            elif kind == "rate_limit_event":
+                yield self.rate_limit(msg)
             else:
                 yield event("provider.other", method=kind)
