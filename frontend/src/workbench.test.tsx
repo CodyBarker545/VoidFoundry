@@ -717,8 +717,10 @@ test("the header is one line and the actions sit in the ⋯ menu", async () => {
     expect(screen.queryByRole("menuitem", { name })).toBeNull();
   }
   expect(screen.queryByText("Session usage")).toBeNull();
-  const line = screen.getByRole("heading", { name: "mock · fixture" }).parentElement!;
-  expect(line.textContent).toContain("high effort · active");
+  const line = screen.getByRole("heading", { name: "mock" }).parentElement!;
+  expect(line.textContent).toContain("active");
+  expect(screen.getByRole("group", { name: "Session settings" }).textContent).toContain("fixture");
+  expect(screen.getByRole("group", { name: "Session settings" }).textContent).toContain("high effort");
   fireEvent.click(menuButton);
   const menu = screen.getByRole("menu");
   for (const name of ["Keep branch", "Discard", "Session diff", "Review branch", "Copy session id"]) expect(within(menu).getByRole("menuitem", { name })).toBeTruthy();
@@ -751,7 +753,7 @@ test("the branch and provider session ids are hidden but on the header tooltip, 
   expect(screen.queryByText(/vf\/session/)).toBeNull();
   expect(screen.queryByText(/prov-123/)).toBeNull();
   expect(screen.queryByText(/provider session/)).toBeNull();
-  const tip = screen.getByRole("heading", { name: "mock · fixture" }).parentElement!.getAttribute("title") ?? "";
+  const tip = screen.getByRole("heading", { name: "mock" }).parentElement!.getAttribute("title") ?? "";
   expect(tip).toContain("Session session");
   expect(tip).toContain("Branch vf/session");
   expect(tip).toContain("Provider session prov-123");
@@ -854,4 +856,45 @@ test("a fenced code block is a code block with a copy button, and money and numb
   expect(code.closest("pre")).toBeTruthy();
   expect(screen.queryByText(/```/)).toBeNull();
   expect(screen.getByRole("button", { name: "Copy code" })).toBeTruthy();
+});
+
+test("the picker is mounted in the header, /model changes settings instead of sending, and refusals show inline", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  const patches: unknown[] = [];
+  let refuse = false;
+  fake([], false, { extra: (target, method, data) => {
+    if (target !== path + "/settings" || method !== "PATCH") return undefined;
+    patches.push(data);
+    return refuse ? Response.json({ detail: "Cannot change now." }, { status: 409 }) : Response.json({});
+  } });
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  expect(await screen.findByRole("group", { name: "Session settings" })).toBeTruthy();
+  const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  fireEvent.change(box, { target: { value: "/effort high" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(patches).toEqual([{ effort: "high" }]));
+  await waitFor(() => expect(box.value).toBe(""));
+  fireEvent.change(box, { target: { value: "/model nope" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect((await screen.findByRole("alert")).textContent).toMatch(/Unknown model/);
+  expect(box.value).toBe("/model nope");
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+  refuse = true;
+  fireEvent.change(box, { target: { value: "/mode ask" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  expect((await screen.findByRole("alert")).textContent).toBe("Cannot change now.");
+  expect(box.value).toBe("/mode ask");
+});
+
+test("a Switched-to line is one muted line, and an other-kind tool shows its own name", async () => {
+  sessionStorage.setItem("vf.workbench.session.synthetic", "session");
+  fake([{ sequence: 1, kind: "turn.started", data: {} },
+    { sequence: 2, kind: "settings.changed", data: { model: "sonnet", effort: "high", mode: "ask" } },
+    { sequence: 3, kind: "tool.started", data: { call_id: "t", tool: "other", summary: "ToolSearch" } },
+    { sequence: 4, kind: "tool.completed", data: { call_id: "t", status: "Completed" } }]);
+  render(<Workbench projectId="synthetic" onBack={() => {}} />);
+  const line = await screen.findByText("Switched to Sonnet · high effort · Ask mode");
+  expect(line.className).toContain("ss-lifecycle");
+  expect(screen.getByText("ToolSearch", { selector: ".ss-tool-name" })).toBeTruthy();
+  expect(screen.queryByText("other", { selector: ".ss-tool-name" })).toBeNull();
 });

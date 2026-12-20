@@ -11,6 +11,8 @@ import type { FormEvent } from "react";
 import { ApprovalCard, Transcript } from "./session/Transcript";
 import { Usage, formatMoney } from "./session/Usage";
 import { ActionsMenu, DismissButton } from "./session/ActionsMenu";
+import { ModelPicker } from "./session/ModelPicker";
+import { parseSlash } from "./session/slash";
 import { timeline, object, text, type ApprovalItem, type Entry, type Telemetry } from "./session/timeline";
 import "./workbench.css";
 
@@ -175,6 +177,8 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   const active = selected?.state === "active";
   const dismissed = useMemo(() => new Set(dismissedWarnings[id] ?? []), [dismissedWarnings, id]);
   const pendingApprovals = active ? turns.flatMap(turn => turn.items).filter((item): item is ApprovalItem => item.kind === "approval" && !item.outcome) : [];
+  const sessionProvider = directory?.providers.find(p => p.id === selected?.provider);
+  const sessionOptions = sessionProvider && { efforts: sessionProvider.efforts, models: sessionProvider.models };
   const note = error || pollError;
   const noteView = note ? <div className="wb-note">
     <p className="wb-alert" role="alert">{note}</p>
@@ -293,6 +297,22 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
   function send(e: FormEvent) {
     e.preventDefault();
     const input = message.trim();
+    const slash = parseSlash(input, { models: sessionProvider?.models, efforts: sessionProvider?.efforts,
+      modes: Array.from(new Set(sessionProvider?.models.flatMap(m => m.modes) ?? [])) });
+    if (slash.kind === "error") { setError(slash.message); return; }
+    if (slash.kind === "change") {
+      void act("settings:" + id, async () => {
+        const response = await fetch(url + "/settings", { method: "PATCH", cache: "no-store",
+          headers: { "X-Void-Foundry": "local", "Content-Type": "application/json" }, body: JSON.stringify(slash.change) });
+        if (!response.ok) {
+          const detail = object(await response.json().catch(() => null)).detail;
+          throw new Error(text(detail) || text(object(detail).detail) || "The change was refused.");
+        }
+        setMessage("");
+        refresh(value => value + 1);
+      });
+      return;
+    }
     if (input.startsWith("/")) {
       setMessage("");
       if (input === "/clear") setCuts(previous => ({ ...previous, [id]: entries.at(-1)?.sequence ?? 0 }));
@@ -494,8 +514,8 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
           <div className="wb-head-line" title={[
             "Session " + id, selected.branch ? "Branch " + selected.branch : "", providerSession ? "Provider session " + providerSession : "",
             "Mode " + (MODE_NAMES[selected.mode] ?? selected.mode), selected.turns + " turns"].filter(Boolean).join(" · ")}>
-            <h3>{selected.provider}{selected.model ? " · " + selected.model : ""}</h3>
-            <span className="wb-meta">{selected.effort ? selected.effort + " effort · " : ""}{selected.outcome || selected.state}</span>
+            <h3>{selected.provider}</h3>
+            <span className="wb-meta">{selected.outcome || selected.state}</span>
             <ContextMeter events={entries} />
           </div>
           <div className="wb-head-actions">
@@ -504,7 +524,7 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
                 void act("interrupt:" + id, async () => { await request(url + "/interrupt", { data: {} }); })}>
                 Interrupt
               </button>}
-            {/* ModelPicker slot */}
+            <ModelPicker projectId={projectId} session={selected} options={sessionOptions} onChanged={() => refresh(value => value + 1)} />
             <ActionsMenu>
               {selected.state === "active" &&
                 <button type="button" role="menuitem" disabled={!selected.branch || working || ending} onClick={() => setConfirming(previous => ({ ...previous, [id]: "keep" }))}>Keep branch</button>}

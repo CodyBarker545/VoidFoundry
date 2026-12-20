@@ -80,7 +80,8 @@ test("the session screen: three columns, newest first, search, select, new sessi
   // Selecting opens it in the middle and writes the hash.
   fireEvent.click(within(list).getByRole("button", { name: /claude/ }));
   expect(window.location.hash).toBe("#/session/mid");
-  await screen.findByRole("heading", { name: "claude · sonnet" });
+  await screen.findByRole("heading", { name: "claude" });
+  expect(screen.getByRole("group", { name: "Session settings" }).textContent).toContain("sonnet");
   expect(within(list).getByRole("button", { name: /claude/ }).getAttribute("aria-current")).toBe("true");
   expect(calls).toContain(base + "/mid");
   // The board layer swaps to the opened session (and is only loaded once a session is open).
@@ -133,7 +134,8 @@ test("reloading with a session in the URL hash reopens it", async () => {
   cleanup();
   window.location.hash = "#/session/new";
   mount();
-  await screen.findByRole("heading", { name: "codex · gpt-x" });
+  await screen.findByRole("heading", { name: "codex" });
+  expect(screen.getByRole("group", { name: "Session settings" }).textContent).toContain("gpt-x");
   expect(screen.getByRole("button", { name: /codex/ }).getAttribute("aria-current")).toBe("true");
 });
 

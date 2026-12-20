@@ -139,11 +139,13 @@ export function timeline(events: Entry[]): Turn[] {
       let tool = id ? tools.get(id) : undefined;
       if (!tool) {
         tool = { kind: "tool", key, label: text(data.tool) || "Tool", summary: "", status: "Running", input: "", output: "" };
+        // "other" is a kind word, not a name: show the tool's own name (the summary) in plain words.
+        if (tool.label === "other" && text(data.summary)) tool.label = text(data.summary);
         if (id) tools.set(id, tool);
         turn.items.push(tool);
       }
       if (kind === "tool.started") {
-        tool.summary = text(data.summary);
+        tool.summary = tool.label === text(data.summary) ? "" : text(data.summary);
         // The adapters send only a summary (the command or path), so it doubles as the input.
         tool.input = inputText(data) || text(data.summary) || tool.input;
       }
@@ -210,7 +212,7 @@ export function timeline(events: Entry[]): Turn[] {
       gather("collapsed", key, kind, data);
     } else if (kind === "settings.changed") {
       const name = (value: unknown) => typeof value === "string" && value ? value[0].toUpperCase() + value.slice(1) : "";
-      turn.items.push({ kind: "notice", key, text: ["Switched to " + (name(data.model) || "the default model"), typeof data.effort === "string" && data.effort ? data.effort + " effort" : "", name(data.mode) ? name(data.mode) + " mode" : ""].filter(Boolean).join(" · ") });
+      turn.items.push({ kind: "notice", key, tone: "lifecycle", text: ["Switched to " + (name(data.model) || "the default model"), typeof data.effort === "string" && data.effort ? data.effort + " effort" : "", name(data.mode) ? name(data.mode) + " mode" : ""].filter(Boolean).join(" · ") });
     } else if (kind === "session.warning") {
       turn.items.push({ kind: "notice", key, text: text(data.text) || "Session warning", tone: "warning" });
     } else {
