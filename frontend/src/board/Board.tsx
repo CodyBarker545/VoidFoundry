@@ -605,7 +605,8 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
       const item = items.current.get(id);
       const framed = item?.kind === "document" && isFileBacked(item) && documentType(item) === "pdf"
         && !item.content.deleted && !isMinimized(item);
-      const key = above.map((r) => r.join(",")).join(";") + (framed ? "|frame" : "");
+      // The clip is built from the card's size too: a resize can leave the overlap itself unchanged.
+      const key = above.map((r) => r.join(",")).join(";") + (above.length ? "@" + c.width + "x" + c.height : "") + (framed ? "|frame" : "");
       if (el.dataset.coveredKey === key) continue;
       el.dataset.coveredKey = key;
       el.removeAttribute("data-covered"); el.removeAttribute("data-covered-whole"); el.style.removeProperty("clip-path");
@@ -618,8 +619,14 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   markCoveredRef.current = markCovered;
   useEffect(() => { markCovered(); }); // after every render: new card elements appear here
 
+  // At most one cover check waits, however fast the changes come; the last change always gets one after it.
+  const coverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dropCoverCheck = useCallback(() => { if (coverTimer.current !== null) clearTimeout(coverTimer.current); }, []);
+  useEffect(() => dropCoverCheck, [dropCoverCheck]);
+
   const onChange = useCallback((elements: readonly ExcalidrawElement[], appState: AppState) => {
-    setTimeout(() => markCoveredRef.current(), 0); // after React has drawn the cards
+    dropCoverCheck();
+    coverTimer.current = setTimeout(() => markCoveredRef.current(), 0); // after React has drawn the cards
     let membership = false;
     const own: string[] = [];
     for (const el of elements) {
@@ -665,7 +672,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     latest.current = { scene, viewport };
     if (sceneTimer.current) clearTimeout(sceneTimer.current);
     sceneTimer.current = setTimeout(sendScene, SAVE_SCENE_MS);
-  }, [queuePatch, sendScene]);
+  }, [queuePatch, sendScene, dropCoverCheck]);
 
   const initialData = useMemo(() => {
     const vp = data.viewport;

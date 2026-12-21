@@ -5,6 +5,7 @@ revision so a stale tab cannot overwrite a newer save) and item cards (notes, co
 now; files and models from T-DIR-4). Items are never deleted: hiding is the delete. Past (ended)
 sessions keep a rearrangeable board.
 """
+import copy
 import io
 import json
 import math
@@ -15,6 +16,7 @@ import subprocess
 import tempfile
 import threading
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from email.message import Message
 from pathlib import Path, PurePosixPath
@@ -75,15 +77,37 @@ MAX_DOCX_EXPANDED = 200 * 1024 * 1024  # what a .docx may unpack to; a zip bomb 
 
 
 def is_docx(data: bytes) -> bool:
-    """A real .docx: a zip holding the content-types part and word/document.xml, no macro project, sane unpacked size."""
+    """A real .docx: a zip holding the content-types part and word/document.xml, no macro project, and members
+    that really unpack to what they declare, MAX_DOCX_EXPANDED in all.
+
+    The declared sizes are not trusted, because the browser's unzipper inflates the whole stream whatever they
+    say, while zipfile stops at the declared size (and, with a CRC forged to match that prefix, reports no
+    error). So every member is inflated here, in chunks that are counted and dropped. Guarded: the real size of
+    each member as listed in the central directory zipfile reads, its CRC, and the total work (entries may not
+    share compressed bytes; only stored and deflated members, the ones that inflate in bounded steps)."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             infos = z.infolist()
             names = {i.filename for i in infos}
             return ("[Content_Types].xml" in names and "word/document.xml" in names and "word/vbaProject.bin" not in names
-                    and len(infos) <= 5000 and sum(i.file_size for i in infos) <= MAX_DOCX_EXPANDED)
-    except (zipfile.BadZipFile, OSError, ValueError, NotImplementedError, RuntimeError):
+                    and len(infos) <= 5000 and sum(i.file_size for i in infos) <= MAX_DOCX_EXPANDED
+                    and sum(i.compress_size for i in infos) <= len(data)
+                    and all(_unpacks_as_declared(z, i) for i in infos))
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError, NotImplementedError, RuntimeError):
         return False
+
+
+def _unpacks_as_declared(z: zipfile.ZipFile, info: zipfile.ZipInfo) -> bool:
+    """Read one member through, never holding more than a chunk; False or an error when it is not as declared."""
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        return False
+    probe = copy.copy(info)
+    probe.file_size = info.file_size + 1  # zipfile cuts at this size: one byte of room shows a longer stream
+    size = 0
+    with z.open(probe) as member:
+        while chunk := member.read(65536):
+            size += len(chunk)
+    return size == info.file_size
 
 
 def served_problem(path: str, data: bytes) -> bool:

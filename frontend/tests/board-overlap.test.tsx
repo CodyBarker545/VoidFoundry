@@ -119,7 +119,7 @@ test("a card without an iframe is clipped to its uncovered part", async () => {
   await mount();
   await waitFor(() => expect(covered("low")).toBe(true));
   expect(covered("high")).toBe(false);
-  expect(card("low").dataset.coveredKey).toBe("140,0,160,200"); // low spans x 10..310, high starts at 150
+  expect(card("low").dataset.coveredKey).toBe("140,0,160,200@300x200"); // low spans x 10..310, high starts at 150
   expect(card("low").hasAttribute("data-covered-whole")).toBe(false);
 });
 
@@ -146,4 +146,36 @@ test("sending a card to the front swaps which card is clipped", async () => {
   fireEvent.click(await screen.findByRole("menuitem", { name: "Bring to front" }));
   await waitFor(() => expect(h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""))).toEqual(["high", "low"]));
   await waitFor(() => { expect(covered("high")).toBe(true); expect(covered("low")).toBe(false); });
+});
+
+// Change one card's element the way Excalidraw reports a resize: new geometry, then onChange.
+const resize = (id: string, geometry: Record<string, number>) => act(() => {
+  h.els = h.els.map((e: any) => e.link?.endsWith("/" + id) ? { ...e, ...geometry, version: e.version + 1 } : e);
+  h.force();
+  h.props.onChange(h.els, h.app);
+});
+
+test("resizing a covered card redraws its clip, also when the overlap itself does not change", async () => {
+  open = [note("low", 10, 0), note("high", 150, 1)];
+  await mount();
+  await waitFor(() => expect(card("low").style.clipPath).toBe('path("M0 0h140v200h-140z")'));
+  resize("low", { height: 400 }); // the overlap stays 140,0,160,200: only the card grew
+  await waitFor(() => expect(card("low").style.clipPath).toBe('path("M0 200h300v200h-300zM0 0h140v200h-140z")'));
+  resize("low", { width: 600, height: 200 }); // wider than the card on top: the part right of it is usable too
+  await waitFor(() => expect(card("low").style.clipPath).toBe('path("M0 0h140v200h-140zM440 0h160v200h-160z")'));
+});
+
+test("a burst of changes keeps one cover check pending, and unmounting drops it", async () => {
+  open = [note("low", 10, 0), note("high", 150, 1)];
+  await mount();
+  await act(() => new Promise((r) => setTimeout(r, 300))); // the mount's own timers are done
+  vi.useFakeTimers();
+  try {
+    act(() => { for (let i = 0; i < 5; i++) h.props.onChange(h.els, h.app); });
+    expect(vi.getTimerCount()).toBe(1);
+    cleanup();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });
