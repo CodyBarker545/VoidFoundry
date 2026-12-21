@@ -21,7 +21,7 @@ from ..secretscan import find_secret
 from ..worker import MAX_LINE
 from .base import EFFORTS, SessionContext
 from .claude import IMAGES
-from .wire import ProtocolError, Wire, counts, encode_frame, frame, identifier, model_name, relative, require, string
+from .wire import InputTooLarge, ProtocolError, Wire, counts, encode_frame, frame, identifier, model_name, relative, require, string
 
 
 def failure(error):
@@ -490,7 +490,10 @@ class CodexAdapter(Wire):
             self.board_calls.clear()
 
     def validate_turn_input(self, ctx, text):
-        encode_frame(dict(id=self.sequence + 1, method="turn/start", params=self.turn_params(ctx, text)))
+        data = dict(id=self.sequence + 1, method="turn/start", params=self.turn_params(ctx, text))
+        if len(json.dumps(data, separators=(",", ":"))) > MAX_LINE:
+            raise InputTooLarge("protocol")
+        encode_frame(data)
 
     def turn_params(self, ctx, text):
         params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}

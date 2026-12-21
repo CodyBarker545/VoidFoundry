@@ -123,3 +123,29 @@ def test_session_dispatch_failures_do_not_fall_back(rig, case, monkeypatch):
         if case in ("secret", "worker"):
             assert not prompts
     assert snapshot(rig.root) == before
+
+
+@pytest.mark.slow
+def test_a_prompt_that_cannot_be_prepared_ends_the_task_cleanly(rig, monkeypatch):
+    """The driver gets send()'s refusal and must finish the run: no live session, worktree or lease."""
+    client, worker, prompts, fake = launch(rig, [[]], scoped("first", "gameplay_engineer"))
+    start_session = MockAdapter.start
+
+    def real_start(self, ctx):
+        yield from start_session(self, ctx)
+        self.real = True  # only real adapters are preflighted; the refusal comes before any budget use
+
+    def refuse(self, ctx, text):
+        raise ValueError("synthetic")
+
+    monkeypatch.setattr(MockAdapter, "start", real_start)
+    monkeypatch.setattr(MockAdapter, "validate_turn_input", refuse, raising=False)
+    with client as c:
+        pid, _, _, run_id = start(c, None)
+        drive(c, run_id)
+        [execution] = executions(rig.engine)
+        assert (execution.state, execution.error) == ("failed", "session")
+        assert not prompts and not c.app.state.sessions.live
+        assert not worker.workspaces(pid) and not active_leases(rig.engine)
+        [record] = sessions(rig.engine)
+        assert record.turns == 0 and record.state != "active"

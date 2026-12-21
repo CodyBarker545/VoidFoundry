@@ -43,6 +43,7 @@ from . import database as db
 from . import assets, attachments, audit, exitgate
 from .adapters.acp import AcpAdapter
 from .adapters.base import EFFORTS, Adapter, SessionContext, standard_models
+from .adapters.wire import InputTooLarge
 from .events import event
 from .execution import CONTRACT_POLICY_CHANGED, OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
@@ -711,23 +712,33 @@ class SessionManager:
             raise SessionError("time", "session time limit reached")
         images = self._images(sid, live, list(attachment_ids)) if attachment_ids else []
         clear = getattr(live.adapter, "clear_images", lambda: None)
-        input_failed = False
-        try:  # Validate the complete input before spending a model call.
+        try:  # An unsendable message is refused before the turn counts or a model call is spent.
             for image in images:
                 live.adapter.attach(*image)
             if live.adapter.real and (validate := getattr(live.adapter, "validate_turn_input", None)):
                 validate(live.ctx, text)
-        except Exception:  # noqa: BLE001
-            input_failed = True
+        except InputTooLarge:
+            clear()  # the images stay unsent and can be sent again
+            raise SessionError("message_too_large", "This message is too large to send to the agent, so nothing "
+                               "was sent. Shorten the text" + (" or attach fewer images" if images else "")
+                               + ", then send it again.") from None
+        except Exception as exc:  # noqa: BLE001
             clear()
-        if not input_failed and live.adapter.real and (self.budget is None or not self.budget.take()):
+            log.warning("turn input could not be prepared: session_id=%s (%s)", sid, type(exc).__name__)
+            raise SessionError("input", "The message could not be prepared for the agent, so nothing was sent. "
+                               "Edit it or remove the images, then send it again.") from None
+        if live.adapter.real and (self.budget is None or not self.budget.take()):
             clear()
             raise SessionError("budget", "no approved model calls remain")
         live.ctx.cancel.clear()
         if live.task_cancel is not None:
             live.ctx.cancel = live.task_cancel
-        self._update(sid, turns=row.turns + 1)
-        tool_calls, scope = row.tool_calls, self._scope(live)
+        try:
+            self._update(sid, turns=row.turns + 1)
+            tool_calls, scope = row.tool_calls, self._scope(live)
+        except Exception:
+            clear()  # a database error is not an agent failure, but must not leave images queued
+            raise
 
         def sent(ids):  # an image counts as sent only once the adapter has it
             if live.driver == "human":
@@ -739,9 +750,6 @@ class SessionManager:
                     sent([])
                     clear()
                     return "interrupted"
-            if input_failed:
-                sent([])  # the message is recorded; its images stay unsent and can be sent again
-                raise RuntimeError("turn input could not be prepared")
             sent([i for i, _, _ in images])
             outcome = self._turn(sid, live, text, tool_calls, pol, scope)
         except Exception:  # noqa: BLE001 - an adapter or worker fault fails the turn, closed

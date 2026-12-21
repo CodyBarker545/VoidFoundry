@@ -8,9 +8,13 @@ from contextlib import contextmanager
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
+from backend.app import database as db
 from backend.app import local as lm
 from backend.app import main
+from backend.app.adapters.codex import CodexAdapter
 from backend.app.adapters.mock import MockAdapter
 from backend.app.execution import OPERATOR
 from backend.app.gitsafe import GitError, git
@@ -454,13 +458,13 @@ def test_an_image_counts_as_sent_only_when_the_adapter_received_it(workbench, mo
     with monkeypatch.context() as patched:
         patched.setattr(adapter, "attach", lambda *args: (_ for _ in ()).throw(RuntimeError("attach failed")))
         first = client.post(url + "/messages", json=body)
-    assert first.json()["outcome"] == "failed"
-    # The message is recorded with no images, then the turn fails: the image was never handed over.
-    assert sent() == [[]] and kinds().index("message.sent") < kinds().index("turn.failed")
+    assert first.status_code == 409 and first.json()["detail"]["code"] == "input"
+    # Refused before the turn: nothing is recorded and the image was never handed over.
+    assert sent() == [] and "turn.failed" not in kinds()
     assert "attachment.added" not in kinds() and adapter.received == [] and adapter.pending == []
     second = client.post(url + "/messages", json=body)  # the same id still sends
     assert second.status_code == 200 and second.json()["outcome"] == "completed"
-    assert sent() == [[], [one["attachment_id"]]] and "attachment.added" in kinds()
+    assert sent() == [[one["attachment_id"]]] and "attachment.added" in kinds()
     assert [i for i, _, _ in adapter.received] == [one["attachment_id"]]
     assert client.post(url + "/messages", json=body).json()["detail"]["code"] == "attachment_unknown"  # now sent once
 
@@ -511,13 +515,13 @@ def test_a_failed_attach_spends_no_budget_and_no_budget_leaves_no_images(workben
     body = {"text": "Look", "attachments": [one["attachment_id"]]}
     with monkeypatch.context() as patched:
         patched.setattr(adapter, "attach", lambda *args: (_ for _ in ()).throw(RuntimeError("attach failed")))
-        assert client.post(url + "/messages", json=body).json()["outcome"] == "failed"
+        assert client.post(url + "/messages", json=body).json()["detail"]["code"] == "input"
     assert manager.budget.units == 2  # no model was called, so nothing was spent
     with monkeypatch.context() as patched:
         def refuse_frame(ctx, text):
             raise ValueError("input too large")
         patched.setattr(adapter, "validate_turn_input", refuse_frame, raising=False)
-        assert client.post(url + "/messages", json=body).json()["outcome"] == "failed"
+        assert client.post(url + "/messages", json=body).json()["detail"]["code"] == "input"
     assert adapter.pending == [] and manager.budget.units == 2
     assert client.post(url + "/messages", json=body).json()["outcome"] == "completed"
     assert manager.budget.units == 1  # a normal send spends exactly one unit
@@ -816,3 +820,112 @@ def test_a_refused_worktree_check_gives_a_specific_checkpoint_warning(lo, monkey
     assert [e["code"] for e in events_of(lo.engine, sid, "session.warning")] == ["checkpoint_refused", "checkpoint_failed"]
     monkeypatch.setattr(lo.local, "checkpoint", real)
     manager.end(sid, "discard")
+
+
+class FakeCodexProcess:
+    """A scripted app-server: just enough replies for CodexAdapter to start a thread and run turns."""
+
+    def __init__(self):
+        self.sent, self.queue, self.turns, self.status = [], [], 0, "completed"
+
+    def send(self, line):
+        message = json.loads(line)
+        self.sent.append(message)
+        method, params = message.get("method"), message.get("params")
+        if method == "initialize":
+            result = dict(userAgent="codex/0.178.0")
+        elif method == "thread/start":
+            result = dict(cwd=params["cwd"], approvalPolicy=params["approvalPolicy"], approvalsReviewer="user",
+                          sandbox=dict(type="workspaceWrite"), model="fixture",
+                          thread=dict(id="synthetic-thread", cliVersion="0.178.0"))
+        elif method == "turn/start":
+            self.turns += 1
+            result = dict(turn=dict(id=f"t{self.turns}", status="inProgress"))
+        else:
+            return
+        self.queue.append(json.dumps(dict(id=message["id"], result=result)))
+        if method == "turn/start":
+            self.queue.append(json.dumps(dict(method="turn/completed", params=dict(
+                threadId="synthetic-thread", turn=dict(id=f"t{self.turns}", status=self.status)))))
+
+    def lines(self, cancel, deadline):
+        while self.queue:
+            yield self.queue.pop(0)
+
+    def poll(self):
+        return None
+
+    def finish(self):
+        return 0
+
+    def kill(self):
+        pass
+
+
+class FakeCodex(CodexAdapter):
+    """The real adapter, including its input preflight, over the scripted process."""
+
+    def launch(self, ctx, argv):
+        self.process = FakeCodexProcess()
+
+    @classmethod
+    def list_models(cls):
+        return ()
+
+    @classmethod
+    def model_catalog_pending(cls):
+        return False
+
+
+def test_an_unsendable_message_is_refused_before_the_turn_and_loses_nothing(lo, monkeypatch):
+    spec = lo.make(mode_ceiling="ask")
+    monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "0")
+    monkeypatch.setenv("VF_SCHEDULER", "0")
+    monkeypatch.setattr(main, "catalog", lambda: [spec])
+    app = main.create(lo.engine, {}, adapters={"mock": FakeCodex}, local_worker=lo.local)
+    with TestClient(app, base_url="http://localhost", headers=HEADERS) as client:
+        url, row = create(client, f"/api/projects/{lo.pid}/sessions")
+        manager, sid = client.app.state.sessions, row["id"]
+        live = manager.live[sid]
+        adapter, process = live.adapter, live.adapter.process
+        monkeypatch.setattr(manager, "budget", Budget(3))
+        one = client.post(url + "/attachments", json={"media_type": "image/png", "data": png((5, 5, 5))}).json()
+        oversized = {"text": "\U0001F600" * 90_000, "attachments": [one["attachment_id"]]}
+
+        def untouched():
+            assert manager.row(sid).turns == 0 and manager.budget.units == 3 and not process.turns
+            assert adapter.images == [] and live.failed_turn is False
+            assert not {"message.sent", "turn.failed"} & set(kinds_of(lo.engine, sid))
+
+        refused = client.post(url + "/messages", json=oversized)
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "message_too_large"
+        detail = refused.json()["detail"]["detail"]
+        assert "too large" in detail and "Shorten" in detail and "fewer images" in detail
+        untouched()
+
+        # A database error before the turn starts must not leave the images queued either.
+        for name in ("_update", "_scope"):
+            with monkeypatch.context() as patched:
+                patched.setattr(manager, name, lambda *a, **k: (_ for _ in ()).throw(OSError("synthetic")))
+                with pytest.raises(OSError):
+                    manager.send(sid, "Look", [one["attachment_id"]])
+            assert adapter.images == [] and live.failed_turn is False
+        monkeypatch.setattr(manager, "budget", Budget(3))
+        with Session(lo.engine) as s, s.begin():
+            s.get(db.AgentSession, sid).turns = 0
+
+        # The same image can be sent again with a message that fits.
+        sent = client.post(url + "/messages", json={"text": "Look", "attachments": [one["attachment_id"]]})
+        assert sent.json()["outcome"] == "completed"
+        turn = next(m for m in process.sent if m.get("method") == "turn/start")
+        assert [i["type"] for i in turn["params"]["input"]] == ["text", "image"]
+
+        # A real adapter failure still blocks Keep.
+        process.status = "failed"
+        assert client.post(url + "/messages", json={"text": "Again"}).json()["outcome"] == "failed"
+        assert live.failed_turn is True
+
+
+def kinds_of(engine, sid):
+    with Session(engine) as s:
+        return [e.kind for e in s.scalars(select(db.SessionEvent).filter_by(session_id=sid))]

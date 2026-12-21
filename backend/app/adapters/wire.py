@@ -24,6 +24,10 @@ class ModeMismatch(ProtocolError):
         super().__init__("mode_mismatch")
 
 
+class InputTooLarge(ProtocolError):
+    """The operator's message does not fit in one frame: refused before the turn starts."""
+
+
 def require(condition):
     if not condition:
         raise ProtocolError("protocol")
