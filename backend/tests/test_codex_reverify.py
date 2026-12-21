@@ -16,6 +16,7 @@ from backend.app import database as db
 from backend.app.adapters.codex import CodexAdapter
 from backend.app.gitsafe import git
 from backend.app.policy import WORKSPACES
+from backend.tests.test_local import local_ctx
 
 FAKE = r'''
 import json, os, sys, time
@@ -163,7 +164,12 @@ def test_adapter_argv_and_requests_match_the_plan():
         "workspace-write", "on-request", "user", {"web_search": "disabled"})
     for key in ("cwd", "sandbox", "approvalPolicy", "approvalsReviewer", "config", "model"):
         assert f'"{key}"' in source or f"{key}=" in source
-    assert 'self.rpc(ctx, "initialize", {"clientInfo": {"name": "void_foundry", "version": "1"}})' in source
+    worker, ctx = local_ctx(CodexAdapter, [], path="/work/fixture")
+    list(CodexAdapter().start(ctx))
+    init = next(frame["params"] for frame in worker.sent if frame.get("method") == "initialize")
+    assert init["clientInfo"] == params["initialize"]["clientInfo"]
+    assert init["capabilities"] == {"experimentalApi": True}
+    assert "capabilities" not in params["initialize"]
 
 
 # ------------------------------------------------------------ record
