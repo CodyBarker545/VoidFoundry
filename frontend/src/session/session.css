@@ -108,7 +108,7 @@
 .code-block:hover .code-copy, .code-copy:focus { opacity: 1; }
 .ss-fold > summary { cursor: pointer; list-style-position: inside; font-size: var(--fs-sm); color: var(--text-muted); padding: 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ss-fold > summary:hover { color: var(--text); }
-.ss-fold-failed > summary { color: var(--danger-fg); }
+.ss-fold-count { color: var(--warning-fg); }
 .ss-fold-body { display: grid; gap: var(--space-1); margin: var(--space-1) 0 0 var(--space-2); padding-left: var(--space-2); border-left: 1px solid var(--border-subtle); min-width: 0; }
 .ss-record { font-size: var(--fs-sm); color: var(--text-muted); overflow-wrap: anywhere; margin: 0; }
 .ss-events { list-style: none; margin: 0; padding: var(--space-1) 0 0 var(--space-3); display: grid; gap: 2px; font-size: var(--fs-xs); color: var(--text-muted); }

@@ -202,6 +202,14 @@ function classify(label: string): "ran" | "read" | "searched" | "edited" | "used
   if (/^(edit|write|patch|update|multiedit|notebook)/.test(name)) return "edited";
   return "used";
 }
+/** The summary reads as one line; only its trailing "N failed" is marked, so one failed step does not colour the rest. */
+function FoldLine({ run }: { run: Item[] }) {
+  const line = foldSummary(run);
+  const failed = run.filter(item => item.kind === "tool" && toolFailed(item)).length;
+  if (!failed) return <>{line}</>;
+  const mark = failed + " failed";
+  return <>{line.slice(0, -mark.length)}<span className="ss-fold-count">{mark}</span></>;
+}
 export function foldSummary(run: Item[]): string {
   const count = { ran: 0, read: 0, searched: 0, edited: 0, used: 0 };
   let approvals = 0, failed = 0;
@@ -229,8 +237,8 @@ export function Transcript({ turns, attachments, canApprove, approve, busy, rewi
       if (!Array.isArray(entry)) return row(entry);
       const live = running && turnIndex === turns.length - 1 && !all.slice(index + 1).some(Array.isArray);
       const latest = [...entry].reverse().find((item): item is ToolRow => item.kind === "tool");
-      return <details className={"ss-fold" + (entry.some(item => item.kind === "tool" && toolFailed(item)) ? " ss-fold-failed" : "")} key={entry[0].key}>
-        <summary>{live ? "Running: " + (latest ? latest.summary || latest.label : foldSummary(entry)) : foldSummary(entry)}</summary>
+      return <details className="ss-fold" key={entry[0].key}>
+        <summary>{!live ? <FoldLine run={entry} /> : latest ? "Running: " + (latest.summary || latest.label) : <>Running: <FoldLine run={entry} /></>}</summary>
         <div className="ss-fold-body">{entry.map(row)}</div>
       </details>;
     })}
