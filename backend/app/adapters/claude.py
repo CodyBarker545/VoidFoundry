@@ -124,6 +124,8 @@ class ClaudeAdapter(Wire):
         self.board = True  # the platform board tool is ours (False once its name is found taken)
         self.notices = []
         self.used = False  # True once a user message was written: only then can the CLI resume the session
+        self.switching = None  # the mode set_mode is asking for, while its reply is outstanding
+        self.plan_left = False  # a plan was approved and the CLI has not yet reported the new mode
 
     def control(self, subtype, **fields):
         self.sequence += 1
@@ -144,6 +146,7 @@ class ClaudeAdapter(Wire):
 
     def start(self, ctx):
         self.ceiling = ctx.mode_ceiling or ctx.mode
+        self.switching, self.plan_left = None, False
         self.session = self.resume if self.resume and not self.fork else str(uuid.UUID(ctx.ref.session_id))
         argv = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                 "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
@@ -204,7 +207,11 @@ class ClaudeAdapter(Wire):
 
     def set_mode(self, ctx, mode):
         require(mode in MODES and list(MODES).index(mode) <= list(MODES).index(self.ceiling))
-        reply = self.ack(ctx, "set_permission_mode", mode=MODES[mode])
+        self.switching = mode
+        try:
+            reply = self.ack(ctx, "set_permission_mode", mode=MODES[mode])
+        finally:
+            self.switching = None
         require(reply.get("mode") in (("default", "manual") if mode == "ask" else (MODES[mode],)))
         ctx.mode = mode
 
@@ -333,25 +340,34 @@ class ClaudeAdapter(Wire):
         result = (dict(behavior="allow", updatedInput=data)
                   if eligible and decision == "allow" and not ctx.cancel.is_set()
                   else dict(behavior="deny", message=message))
-        delivered = None
+        delivered, process = None, self.process
         try:
             self.write(dict(type="control_response", response=dict(subtype="success", request_id=key,
                                                                   response=result)))
-            if delivery is None or self.process is None or self.process.poll() is None:
+            # Only the process that was written to, still running, proves the write got through.
+            if delivery is None or (process is not None and self.process is process and process.poll() is None):
                 delivered = result["behavior"] == "allow"
         finally:
             if delivery:
                 delivery(delivered)
         if delivery and delivered is None:
             raise ProtocolError("exit")
+        if delivery and delivered:
+            self.plan_left = True
 
-    @staticmethod
-    def check_mode(ctx, msg):
-        """A mode the CLI reports (system/init, and system/status when it changes) must be the session's."""
-        if "permissionMode" in msg:
-            expected = ("default", "manual") if ctx.mode == "ask" else (MODES[ctx.mode],)
-            if msg["permissionMode"] not in expected:
-                raise ModeMismatch
+    def check_mode(self, ctx, msg):
+        """A mode the CLI reports (system/init, and system/status when it changes) must be the session's.
+        Two reports may still name the old mode: during set_mode's own request, and "plan" between an
+        approved plan and the first report of the new mode (at most until the turn ends)."""
+        if "permissionMode" not in msg:
+            return
+        reported = msg["permissionMode"]
+        names = lambda mode: ("default", "manual") if mode == "ask" else (MODES[mode],)  # noqa: E731
+        if reported in names(ctx.mode):
+            self.plan_left = False
+        elif not ((self.switching and reported in names(self.switching))
+                  or (self.plan_left and ctx.mode == "ask" and reported == "plan")):
+            raise ModeMismatch
 
     def system(self, msg, ctx):
         if msg["subtype"] == "init":
@@ -366,6 +382,8 @@ class ClaudeAdapter(Wire):
                     self.cli_version = version
                     return event("session.cli", provider=self.name, version=version,
                                  verified=version == self.version, fixture_version=self.version)
+        if msg["subtype"] == "status":
+            self.check_mode(ctx, msg)  # also the statuses read while waiting for a control reply
         if msg["subtype"] == "compact_boundary":
             return event("context.usage", compacted=True)
         if msg["subtype"] == "status":
@@ -454,6 +472,7 @@ class ClaudeAdapter(Wire):
             yield event("attachment.added", attachment_id=key, media_type=mime, sha256=sha256(data).hexdigest())
         self.images.clear()
         self.used = True
+        self.plan_left = False  # anything reported from here on was sent after the approval
         self.write(dict(type="user", uuid=turn, session_id=self.session, parent_tool_use_id=None,
                         message=dict(role="user", content=blocks)))
         calls, interrupted, requests = {}, None, 0
@@ -474,8 +493,6 @@ class ClaudeAdapter(Wire):
                 reply = msg["response"]
                 require(interrupted and reply["request_id"] == interrupted and reply["subtype"] == "success")
             elif kind == "system":
-                if msg.get("subtype") == "status":
-                    self.check_mode(ctx, msg)
                 yield self.system(msg, ctx)
             elif kind == "stream_event":
                 part = msg["event"]

@@ -1,7 +1,11 @@
 """Replay Codex's experimental client tools with a disposable session."""
+import os
+if os.name == "nt":
+    import _winapi
+
 import pytest
 
-from backend.app.adapters.codex import BOARD_NAMESPACE, DYNAMIC_CALL, CodexAdapter, holds_secret
+from backend.app.adapters.codex import BOARD_NAMESPACE, DYNAMIC_CALL, CodexAdapter, holds_secret, inside
 from backend.app.adapters.wire import ProtocolError
 from backend.tests.test_board_auto import post_turn, rig  # noqa: F401
 from backend.tests.test_local import local_ctx
@@ -320,3 +324,62 @@ def test_mode_change_restart_still_offers_the_tools(turn_sent):
                           id=turn_id, status="completed", items=[])))]
     list(adapter.turn(ctx, "synthetic"))
     assert answered(fresh, 50)["success"] is True
+
+
+@pytest.mark.parametrize("kind", ["writeStdin", "humanCommand", "synthetic-marker", 7, {}, ""])
+def test_a_non_command_kind_is_declined_without_a_command_card(kind):
+    decision, asked, warnings = approve(command_approval(kind=kind, approvalId="callback-2"))
+    assert decision == "decline" and not asked
+    [warning] = warnings
+    assert warning["code"] == "approval_declined" and "not a new command" in warning["text"]
+    assert "synthetic-marker" not in warning["text"] and "writeStdin" not in warning["text"]
+
+
+@pytest.mark.parametrize("extra", [dict(), dict(kind=None), dict(kind="command"),
+                                   dict(availableDecisions=None, cwd=None),
+                                   dict(availableDecisions=["accept", "decline"], cwd="/work/fixture"),
+                                   dict(cwd="/work/fixture/sub folder (2)/é", environmentId="synthetic")])
+def test_an_ordinary_command_approval_is_still_asked(extra):
+    decision, asked, warnings = approve(command_approval(**extra))
+    assert decision == "accept" and not warnings
+    assert asked == [("command", {"call_id": "i1", "command": "ls"})]
+
+
+@pytest.mark.parametrize("field, value, words", [
+    ("availableDecisions", ["decline", "cancel"], "plain approval"),
+    ("availableDecisions", ["acceptForSession", "decline"], "plain approval"),
+    ("availableDecisions", [], "plain approval"),
+    ("cwd", "/work", "session folder"),
+    ("cwd", "/work/fixture-synthetic-marker", "session folder"),
+    ("cwd", "/work/fixture/../synthetic-marker", "session folder"),
+    ("cwd", "synthetic-marker", "session folder"),
+    ("cwd", "", "session folder"),
+    ("cwd", "/work/fixture/\0", "session folder"),
+    ("cwd", 7, "session folder"),
+])
+def test_an_unoffered_accept_or_an_outside_folder_is_declined(field, value, words):
+    decision, asked, warnings = approve(command_approval(**{field: value}))
+    assert decision == "decline" and not asked
+    [warning] = warnings
+    assert warning["code"] == "approval_declined" and words in warning["text"]
+    assert "synthetic-marker" not in warning["text"]
+
+
+@pytest.mark.parametrize("extra", [dict(kind="writeStdin"), dict(availableDecisions=["decline"]), dict(cwd="/")])
+def test_a_push_declined_for_another_reason_is_still_recorded(extra):
+    frame = command_approval(**extra)
+    frame["params"]["command"] = "git push origin main"
+    decision, asked, warnings = approve(frame)
+    assert decision == "decline" and asked[0][1]["push"] is True and warnings
+
+
+def test_a_link_inside_the_worktree_that_leaves_it_is_outside(tmp_path):
+    root, outside = tmp_path / "wt", tmp_path / "outside"
+    (root / "sub").mkdir(parents=True)
+    outside.mkdir()
+    if os.name == "nt":
+        _winapi.CreateJunction(str(outside), str(root / "link"))
+    else:
+        (root / "link").symlink_to(outside, target_is_directory=True)
+    assert inside(str(root / "sub"), str(root)) and inside("\\\\?\\" + str(root), str(root)) == (os.name == "nt")
+    assert not inside(str(root / "link"), str(root))
