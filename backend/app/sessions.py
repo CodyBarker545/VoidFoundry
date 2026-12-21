@@ -672,7 +672,7 @@ class SessionManager:
         try:  # Validate the complete input before spending a model call.
             for image in images:
                 live.adapter.attach(*image)
-            if validate := getattr(live.adapter, "validate_turn_input", None):
+            if live.adapter.real and (validate := getattr(live.adapter, "validate_turn_input", None)):
                 validate(live.ctx, text)
         except Exception:  # noqa: BLE001
             input_failed = True
