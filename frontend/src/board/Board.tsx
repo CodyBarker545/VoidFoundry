@@ -7,7 +7,7 @@ import {
 import "@excalidraw/excalidraw/index.css";
 import type { AppState, ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import type { ExcalidrawElement, NonDeleted, ExcalidrawEmbeddableElement } from "@excalidraw/excalidraw/element/types";
-import { Archive, Eye, PencilRuler, Plus } from "lucide-react";
+import { Archive, Eye, PencilRuler, Plus, X } from "lucide-react";
 import {
   compareUrls as itemCompareUrls, createItem, itemDiffUrl, itemFileUrl, isFileBacked, isProjectFile, itemPath, loadBoard, loadClosed, patchItem,
   saveScene, StaleBoard, TooLarge, UploadRefused, uploadFile,
@@ -908,8 +908,11 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
         {hiddenItems.length > 0 && <button type="button" className="bd-control" aria-expanded={hiddenOpen}
           onClick={() => setHiddenOpen(!hiddenOpen)}><Eye size={14} /> Show hidden ({hiddenItems.length})</button>}
         {hiddenOpen && hiddenItems.length > 0 && <ul className="bd-hidden-list" aria-label="Hidden items">
-          {hiddenItems.map((i) => <li key={i.id}><button type="button" onClick={() => { setHidden(i.id, false); setHiddenOpen(false); }}>
-            Show {i.title}</button></li>)}
+          {hiddenItems.map((i) => <li key={i.id} className="bd-hidden-row">
+            <button type="button" onClick={() => { setHidden(i.id, false); setHiddenOpen(false); }}>Show {i.title}</button>
+            <button type="button" className="bd-remove-hidden" aria-label={`Remove ${i.title} from board`}
+              title="Remove from board" onClick={() => closeItem(i.id)}><X size={14} aria-hidden="true" /></button>
+          </li>)}
         </ul>}
         {closedCount > 0 && <button type="button" className="bd-control" aria-expanded={closedOpen}
           onClick={toggleClosed}><Archive size={14} /> Closed ({closedCount})</button>}

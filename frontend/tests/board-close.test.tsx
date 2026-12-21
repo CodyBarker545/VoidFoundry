@@ -125,6 +125,23 @@ const closeBtn = (title: string) => screen.getByRole("button", { name: `Close ${
 const reopenBtn = (id: string) => screen.getByRole("button", { name: `Reopen ${id} title` });
 const closedList = () => screen.queryByRole("region", { name: "Closed items" });
 const undoBtn = () => screen.getByRole("button", { name: "Undo" });
+
+test("removing a hidden card closes it without showing it first", async () => {
+  open = [item("a", { hidden: true }), item("b", { hidden: true })];
+  await mount();
+  fireEvent.click(screen.getByRole("button", { name: "Show hidden (2)" }));
+  const list = screen.getByRole("list", { name: "Hidden items" });
+  fireEvent.click(within(list).getByRole("button", { name: "Remove a title from board" }));
+
+  expect(within(list).queryByRole("button", { name: "Show a title" })).toBeNull();
+  expect(within(list).getByRole("button", { name: "Show b title" })).toBeTruthy();
+  expect(cardsShown()).toEqual([]);
+  await waitFor(() => expect(closed.map((row) => row.id)).toEqual(["a"]));
+  expect(patches().map((call) => JSON.parse(call.body))).toEqual([{ closed: true }]);
+  fireEvent.click(screen.getByRole("button", { name: "Closed (1)" }));
+  expect(await screen.findByRole("button", { name: "Reopen a title" })).toBeTruthy();
+});
+
 const deferred = () => {
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });

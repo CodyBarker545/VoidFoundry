@@ -64,6 +64,9 @@
 }
 .bd-hidden-list button { background: transparent; color: #f2f1f7; border: 0; text-align: left; cursor: pointer; padding: 4px; width: 100%; }
 .bd-hidden-list button:hover { background: #2b2140; }
+.bd-hidden-row { display: flex; align-items: center; gap: 4px; }
+.bd-hidden-row button:first-child { min-width: 0; overflow-wrap: anywhere; }
+.bd-hidden-row button.bd-remove-hidden { display: grid; place-items: center; flex: 0 0 28px; height: 28px; }
 .bd-note-form textarea { width: 100%; box-sizing: border-box; resize: vertical; background: #0b0b10; color: #f2f1f7; border: 1px solid #3a3848; border-radius: 6px; padding: 6px; }
 .bd-note-form div { display: flex; gap: 6px; justify-content: flex-end; }
 .bd-problem { flex-basis: 100%; margin: 0; padding: 6px 8px; background: #3a1d24; color: #ffd9de; border-radius: 6px; }
