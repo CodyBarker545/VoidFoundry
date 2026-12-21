@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import App from "../src/App";
+import { useState } from "react";
+import { ChangesPage, TasksPage } from "../src/Execution";
 import type { Execution, RunDetail } from "../src/Execution";
 import { Reexecute } from "../src/validation/Reexecute";
 import type { Regression } from "../src/validation/Regressions";
@@ -110,7 +111,13 @@ test("shows the test ID and preserves check-level regression text", async () => 
   ]);
 });
 
-test.each(["listed", "unlisted"])("links only kept branches from Changes and opens their %s run on Tasks", async listing => {
+function ReviewFlow() {
+  const [runId, setRunId] = useState("");
+  return runId ? <TasksPage projectId="p" initialRunId={runId} />
+    : <ChangesPage projectId="p" onReviewRun={setRunId} />;
+}
+
+test.each(["listed", "unlisted"])("links only kept branches from Changes and opens their %s run on the Tasks page", async listing => {
   const patches = [
     { id: "held", status: "proposed", outcome: "blocked", branch: "vf/held" },
     { id: "kept", status: "proposed", outcome: "proposed", branch: "vf/kept" },
@@ -123,10 +130,6 @@ test.each(["listed", "unlisted"])("links only kept branches from Changes and ope
       session: { id: patch.id, live: false, state: "ended", outcome: patch.outcome, branch: patch.branch } })) };
   const fetch = mock((path, method) => {
     expect(method).toBe("GET");
-    if (path === "/api/health") return Response.json({ status: "online" });
-    if (path === "/api/providers") return Response.json([]);
-    if (path === "/api/workspace") return Response.json({ agents: [], chat_available: true,
-      projects: [{ id: "p", path: "synthetic", name: "Fixture", default: true }] });
     if (path === `${base}/changes`) return Response.json({
       apply_note: "Applying patches to a project is disabled until Milestone D.",
       changes: patches.map(({ id, status, execution }) => ({ id, status, execution, sha256: revision,
@@ -139,10 +142,8 @@ test.each(["listed", "unlisted"])("links only kept branches from Changes and ope
       || path === `${base}/sessions/applied/review`) return Response.json({ reviews: null, approval: null });
     throw new Error(`Unexpected request ${path}`);
   });
-  mount(<App />);
-  const changes = screen.getByRole<HTMLButtonElement>("button", { name: /Changes/ });
-  await waitFor(() => expect(changes.disabled).toBe(false));
-  fireEvent.click(changes);
+  // The two pages are hidden from the menu, so the test wires them together itself.
+  mount(<ReviewFlow />);
   const name = "Review and merge on Tasks";
   await waitFor(() => expect(screen.getAllByRole("button", { name })).toHaveLength(2));
   for (const id of ["discarded", "applied", "no-branch"]) {
@@ -150,7 +151,6 @@ test.each(["listed", "unlisted"])("links only kept branches from Changes and ope
     expect(card.queryByRole("button", { name })).toBeNull();
   }
   fireEvent.click(within(screen.getByText("task-held").closest("section")!).getByRole("button", { name }));
-  expect(screen.getByRole("heading", { name: "Tasks" })).toBeTruthy();
   const runView = await screen.findByLabelText("Run view");
   expect(within(runView).getByLabelText("Branch vf/held")).toBeTruthy();
   expect(fetch.mock.calls.some(([path]) => path === `${base}/tasks`)).toBe(true);

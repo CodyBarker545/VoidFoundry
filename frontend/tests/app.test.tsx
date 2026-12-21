@@ -71,7 +71,9 @@ test("renders server data, switches project and disables pages that need the cha
   for (const name of ["Overview", "Main Chat", "Agents", "Tasks", "Assets"]) {
     expect(screen.queryByRole("button", { name })).toBeNull();
   }
-  expect(screen.getByRole("button", { name: /Changes/ }).hasAttribute("disabled")).toBe(true);
+  for (const name of [/Changes/, /Knowledge/, /Tasks/]) expect(screen.queryByRole("button", { name })).toBeNull();
+  // Sessions still needs the chat backend; until then it is shown as planned.
+  expect(screen.getByRole("button", { name: /Sessions/ }).hasAttribute("disabled")).toBe(true);
 });
 test("does not imply connectivity when offline", async () => {
   vi.stubGlobal("fetch", async () => ({ ok: false }));
