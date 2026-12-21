@@ -503,6 +503,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     frontPending.current = true;
     setTimeout(() => { frontPending.current = false; if (mounted.current) moveLayer(id, "front"); }, 0);
   }
+  const pickedRef = useRef<string | null>(null); // the selected card as last seen
   const markCoveredRef = useRef<() => void>(() => {});
   const bringToFrontRef = useRef(bringToFront);
   bringToFrontRef.current = bringToFront;
@@ -653,7 +654,10 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     paintGrid(fxRef.current, appState, lastGrid);
     const selected = appState.selectedElementIds ?? {};
     const picked = elements.find((el) => selected[el.id] && !el.isDeleted && isCard(el));
-    if (picked) bringToFrontRef.current(itemIdOf(picked.link)!);
+    // Only a newly picked card comes to the front: one that stays selected can still be sent back.
+    const pickedId = picked ? itemIdOf(picked.link) : null;
+    if (pickedId && pickedId !== pickedRef.current) bringToFrontRef.current(pickedId);
+    pickedRef.current = pickedId;
     // Excalidraw's properties panel is for shapes: hide it while only Foundry cards are selected.
     const chosen = elements.filter((el) => selected[el.id] && !el.isDeleted);
     rootRef.current?.classList.toggle("bd-cards-only", chosen.length > 0 && chosen.every(isCard));
@@ -824,6 +828,38 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
       onLayer={(op) => moveLayer(item.id, op)} onFront={() => bringToFrontRef.current(item.id)} />;
   }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // A press that starts on the canvas (a drag, a resize, a press on a selected card). While it is held, card iframes take no pointer
+  // events, so a drag that jumps into a PDF is not swallowed by it. It also brings the selected card forward when the press is on it.
+  const releasePress = useRef<() => void>(() => {});
+  useEffect(() => () => releasePress.current(), []);
+  const onPointerDownCapture = useCallback((e: React.PointerEvent) => {
+    const root = rootRef.current;
+    if (!root || !(e.target instanceof HTMLCanvasElement)) return;
+    releasePress.current();
+    const ends = ["pointerup", "pointercancel", "lostpointercapture"];
+    const release = () => {
+      root.removeAttribute("data-pressing");
+      ends.forEach((type) => window.removeEventListener(type, release, true));
+      window.removeEventListener("blur", release); // not in capture: only the window's own blur
+    };
+    releasePress.current = release;
+    root.setAttribute("data-pressing", "");
+    ends.forEach((type) => window.addEventListener(type, release, true));
+    window.addEventListener("blur", release);
+    const { button, clientX, clientY } = e;
+    if (button !== 0) return;
+    setTimeout(() => { // after Excalidraw has applied the press to its selection
+      const board = apiRef.current, id = pickedRef.current;
+      if (!board || !id) return;
+      const state = board.getAppState();
+      const { x, y } = viewportCoordsToSceneCoords({ clientX, clientY }, state);
+      const reach = 16 / state.zoom.value; // the resize handles sit just outside the card
+      const el = board.getSceneElements().find((c) => itemIdOf(c.link) === id);
+      if (el && x >= el.x - reach && x <= el.x + el.width + reach && y >= el.y - reach && y <= el.y + el.height + reach)
+        bringToFrontRef.current(id);
+    }, 0);
+  }, []);
+
   // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
   const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
     const board = apiRef.current;
@@ -875,6 +911,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
 
   return (
     <div className={toolsOpen ? "bd-root bd-tools-open" : "bd-root"} ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}
+      onPointerDownCapture={onPointerDownCapture}
       onDragOverCapture={(e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
       onDropCapture={(e) => {
         if (!hasFiles(e)) return;

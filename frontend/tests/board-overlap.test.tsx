@@ -1,4 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vitest";
+// @ts-expect-error: the frontend has no Node types; the test runner does
+import { readFileSync } from "node:fs";
 import { act, cleanup, configure, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 // Overlapping cards (T-BOARD-FILES): a card's body, buttons and iframe (a PDF) take the pointer themselves, so where a card lies under
@@ -178,4 +180,74 @@ test("a burst of changes keeps one cover check pending, and unmounting drops it"
   } finally {
     vi.useRealTimers();
   }
+});
+
+const order = () => h.els.filter((e: any) => e.link).map((e: any) => e.link.replace("foundry://item/", ""));
+const tick = () => act(() => new Promise((r) => setTimeout(r, 30))); // lets a deferred bring-to-front run
+const select = (...ids: string[]) => act(() => {
+  h.app = { ...h.app, selectedElementIds: Object.fromEntries(ids.map((i) => ["item-" + i, true])) } as typeof h.app;
+  h.props.onChange(h.els, h.app);
+});
+/** jsdom has no canvas Excalidraw: a bare one inside the board stands in for the drawing surface. */
+const boardCanvas = () => document.querySelector(".bd-root")!.appendChild(document.createElement("canvas"));
+/** jsdom has no PointerEvent: a MouseEvent of that name carries the button and position. */
+const press = (target: Element, clientX = 0, clientY = 0) =>
+  fireEvent(target, new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX, clientY }));
+const layer = async (id: string, name: string) => {
+  fireEvent.click(card(id).querySelector(".bd-grip")!);
+  fireEvent.click(await screen.findByRole("menuitem", { name }));
+  await tick();
+};
+
+test("a selected card can be sent back and stays there until it is pressed or picked again", async () => {
+  open = [note("low", 10, 0), note("high", 150, 1)];
+  await mount();
+  const canvas = boardCanvas();
+  try {
+    await select("low");
+    await waitFor(() => expect(order()).toEqual(["high", "low"])); // picking a card brings it to the front
+    for (const op of ["Send to back", "Send backward"]) {
+      await layer("low", op);
+      expect(order()).toEqual(["low", "high"]); // still selected, and it stays down
+      await select("low"); // any further change with the same selection
+      await tick();
+      expect(order()).toEqual(["low", "high"]);
+      press(canvas, 900, 500); // a press elsewhere is not on the card
+      fireEvent.pointerUp(canvas);
+      await tick();
+      expect(order()).toEqual(["low", "high"]);
+      press(canvas, 40, 30); // pressed again (to drag or resize it)
+      fireEvent.pointerUp(canvas);
+      await waitFor(() => expect(order()).toEqual(["high", "low"]));
+    }
+    await layer("low", "Send to back");
+    await select();
+    await select("low"); // newly picked
+    await waitFor(() => expect(order()).toEqual(["high", "low"]));
+  } finally {
+    h.app = { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 };
+  }
+});
+
+test("while a press that began on the canvas is held, the board is marked so card iframes ignore the pointer", async () => {
+  open = [note("low", 10, 0)];
+  await mount();
+  const canvas = boardCanvas();
+  const root = document.querySelector(".bd-root") as HTMLElement;
+  const held = () => root.hasAttribute("data-pressing");
+  const ends = [
+    () => fireEvent.pointerUp(document.body),
+    () => fireEvent.pointerCancel(document.body),
+    () => fireEvent(canvas, new Event("lostpointercapture", { bubbles: true })),
+    () => fireEvent.blur(window),
+  ];
+  for (const end of ends) {
+    press(canvas);
+    expect(held()).toBe(true);
+    end();
+    expect(held()).toBe(false);
+  }
+  press(card("low").querySelector(".bd-body")!); // a press inside a card is the card's own
+  expect(held()).toBe(false);
+  expect(readFileSync("src/board/board.css", "utf8")).toContain(".bd-root[data-pressing] .bd-card iframe { pointer-events: none; }");
 });
