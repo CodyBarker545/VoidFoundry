@@ -15,7 +15,7 @@ from time import monotonic
 
 from .. import board_mcp, policy
 from ..events import event
-from ..local import is_push, local_env, resolve_cli, same_path
+from ..local import _plain, is_push, local_env, resolve_cli, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
 from ..worker import MAX_LINE
@@ -86,6 +86,38 @@ def widening(params) -> list[str]:
     if params.get("grantRoot") is not None:
         words.append("write access under another folder for the rest of the session")
     return words
+
+
+def inside(cwd, root) -> bool:
+    """Whether a declared working folder is the session worktree or below it. Unreadable means no."""
+    if not isinstance(cwd, str) or "\0" in cwd:
+        return False
+    try:
+        base, path = _plain(Path(os.path.abspath(root))), _plain(Path(os.path.abspath(cwd)))
+        real = _plain(Path(os.path.realpath(base)))
+        # Lexical first, so an outside (possibly network) path is never touched.
+        return ((path.is_relative_to(base) or path.is_relative_to(real))
+                and _plain(Path(os.path.realpath(path))).is_relative_to(real))
+    except (OSError, ValueError):
+        return False
+
+
+def refusals(ctx, method, params) -> list[str]:
+    """Why a request cannot be shown as a card whose Allow means what it says, in fixed words."""
+    reasons = []
+    if method == "item/commandExecution/requestApproval":
+        # Absent is an ordinary command (older servers). requiredHumanApproval is not advertised.
+        if params.get("kind") not in (None, "command"):
+            reasons.append("it is not a new command (such as input to a running terminal)")
+        offered = params.get("availableDecisions")
+        if isinstance(offered, list) and "accept" not in offered:
+            reasons.append("a plain approval was not offered")
+        # environmentId is not judged: there is no live evidence of what an ordinary request sends.
+        if params.get("cwd") is not None and not inside(params["cwd"], ctx.ref.path):
+            reasons.append("it would not run in the session folder")
+    if wider := widening(params):
+        reasons.append("it also asked for " + " and ".join(wider))
+    return reasons
 
 
 BOARD_NAMESPACE = "void_foundry_board"
@@ -382,8 +414,8 @@ class CodexAdapter(Wire):
             return event("provider.other", method=method, denied=True)
         item = identifier(params["itemId"])
         details = {"call_id": item}
-        if wider := widening(params):
-            # No card: "accept" would grant more than it can show, so an Allow could not be honoured.
+        if reasons := refusals(ctx, method, params):
+            # No card: its Allow could not be honoured, or would grant more than it can show.
             self.files.pop(item, None)
             command = params.get("command")
             if isinstance(command, str) and len(command) <= 4000 and is_push(command) and not find_secret(command):
@@ -391,7 +423,7 @@ class CodexAdapter(Wire):
                 ctx.decide("command", dict(details, command=command, push=True))
             self.write({"id": request, "result": {"decision": "decline"}})
             return event("session.warning", code="approval_declined",
-                         text="Declined a Codex approval request: it also asked for " + " and ".join(wider) + ".")
+                         text="Declined a Codex approval request: " + "; ".join(reasons) + ".")
         if method == "item/fileChange/requestApproval":
             kind = "file_change"
             paths = [c["path"] for c in self.files.pop(item, [])]

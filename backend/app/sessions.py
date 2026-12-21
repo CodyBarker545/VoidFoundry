@@ -944,6 +944,8 @@ class SessionManager:
                         self._update(sid, usage=accumulate(self.row(sid).usage, ev.data))
                     if terminal:
                         settled = True
+                        if ev.data.get("error") == "mode_mismatch":
+                            self._mode_mismatch(sid, live)
                         break
                     if time.monotonic() > settle_by:
                         break

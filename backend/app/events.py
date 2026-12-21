@@ -56,8 +56,13 @@ def bounded(value: Any, depth: int = 0) -> Any:
     if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
         return value
     if isinstance(value, dict):
-        items = list(value.items())[:MAX_ITEMS]
-        return {str(k)[:80]: bounded(v, depth + 1) for k, v in items}
+        # Keys are screened before the cut too. A redacted key never takes an ordinary key's place.
+        items = [(str(k), v) for k, v in list(value.items())[:MAX_ITEMS]]
+        items = [(None if find_secret(k[:SCREEN_LIMIT]) else k[:80], v) for k, v in items]
+        taken = {k for k, _ in items}
+        spare = (name for n in range(1, 2 * MAX_ITEMS + 2)
+                 if (name := "[redacted key]" if n == 1 else f"[redacted key {n}]") not in taken)
+        return {next(spare) if k is None else k: bounded(v, depth + 1) for k, v in items}
     if isinstance(value, (list, tuple)):
         return [bounded(v, depth + 1) for v in list(value)[:MAX_ITEMS]]
     return bounded(repr(value), depth)

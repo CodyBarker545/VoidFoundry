@@ -11,12 +11,13 @@ from fastapi.testclient import TestClient
 from backend.app import audit, main
 from backend.app.adapters.claude import ClaudeAdapter, MAX_PLAN
 from backend.app.adapters.mock import MockAdapter
+from backend.app.adapters.wire import ModeMismatch
 from backend.app.execution import OPERATOR
 from backend.app.sessions import SessionManager
 from backend.tests.test_adapters import setup
 from backend.tests.test_local import lo  # noqa: F401 - fixture
 from backend.tests.test_orchestration import HEADERS
-from backend.tests.test_workbench import audit_rows, create, hanging_sends, wait_for
+from backend.tests.test_workbench import Budget, audit_rows, create, hanging_sends, wait_for
 
 PLAN = "# Plan\n\n1. Add the taunt tests\n2. Fix `taunt()`\n"
 ASK = {"ask": "mode_change", "details": {"tool": "ExitPlanMode", "to": "ask", "plan": PLAN}}
@@ -222,8 +223,8 @@ class FakeCli:
                 self.exit = 1
                 self.queue.put(None)
                 return
-            if self.after_allow:
-                self.push(type="system", subtype="status", status=None, permissionMode=self.after_allow,
+            for reported in self.after_allow or ():
+                self.push(type="system", subtype="status", status=None, permissionMode=reported,
                           session_id=self.session)
             self.ask("edit", "Edit", {"file_path": self.root + "/src/taunt.py"})
         else:
@@ -326,8 +327,9 @@ def assert_refused_next_turn(card):
     assert reply.status_code >= 400 and "End this session" in reply.text and card.cli.turns == turns
 
 
-def test_a_delivered_approval_ends_in_ask_and_the_very_next_edit_is_eligible(lo, monkeypatch):  # noqa: F811
-    with claude_session(lo, monkeypatch, after_allow="default") as card:
+@pytest.mark.parametrize("after_allow", [("default",), ("plan", "default")], ids=["new-mode", "queued-old-first"])
+def test_a_delivered_approval_ends_in_ask_and_the_very_next_edit_is_eligible(lo, monkeypatch, after_allow):  # noqa: F811
+    with claude_session(lo, monkeypatch, after_allow=after_allow) as card:
         card.answer()
         edit = wait_card(card.client, card.url, "file_change")
         assert card.mode() == "ask"  # applied before the CLI's next request was read
@@ -363,8 +365,8 @@ def test_a_cancel_between_the_decision_and_the_write_leaves_plan(lo, monkeypatch
         assert_not_applied(card, "cancelled")
 
 
-@pytest.mark.parametrize("cli", [dict(after_allow="plan"), dict(init_modes=("plan", "plan"))],
-                         ids=["status", "next-init"])
+@pytest.mark.parametrize("cli", [dict(after_allow=("default", "plan")), dict(after_allow=("acceptEdits",)),
+                                 dict(init_modes=("plan", "plan"))], ids=["status", "wider", "next-init"])
 def test_a_cli_that_reports_another_mode_stops_the_session(lo, monkeypatch, cli):  # noqa: F811
     with claude_session(lo, monkeypatch, **cli) as card:
         card.answer()
@@ -413,4 +415,143 @@ def test_a_delivered_allow_that_cannot_be_recorded_stops_the_session(lo, monkeyp
         card.answer()
         assert card.outcome() == "failed" and card.mode() == "plan"
         assert card.events("settings.changed") == []
+        assert_refused_next_turn(card)
+
+
+# ---------------------------------------------------------------- mode reports (T-REVIEW3)
+
+class OverLimitCli(FakeCli):
+    """Calls more tools than the cap allows, then reports another mode while being interrupted."""
+
+    def send(self, line):
+        msg = json.loads(line)
+        self.sent.append(msg)
+        if msg["type"] == "user":
+            self.turns += 1
+            self.push(type="assistant", session_id=self.session, message=dict(content=[
+                dict(type="tool_use", id=f"toolu_{n}", name="Read", input={"file_path": "a"}) for n in range(3)]))
+        else:
+            self.push(type="control_response", response=dict(
+                subtype="success", request_id=msg["request_id"], response={}))
+            if msg["request"]["subtype"] == "interrupt":
+                self.push(type="system", subtype="status", status=None, permissionMode="bypassPermissions",
+                          session_id=self.session)
+
+
+def test_a_mode_mismatch_while_settling_at_the_tool_call_limit_stops_the_session(lo, monkeypatch):  # noqa: F811
+    planning(lo, monkeypatch)
+    spec = lo.make(mode_ceiling="ask", max_tool_calls=2)
+    monkeypatch.setattr(main, "catalog", lambda: [spec])
+    app = main.create(lo.engine, {}, adapters={"mock": ClaudeAdapter}, local_worker=lo.local)
+    made = []
+    monkeypatch.setattr(lo.local, "spawn", lambda ref, argv: made.append(OverLimitCli(argv)) or made[-1])
+    with TestClient(app, base_url="http://localhost", headers=HEADERS) as client:
+        url, row = create(client, f"/api/projects/{lo.pid}/sessions")
+        manager, sid = client.app.state.sessions, row["id"]
+        monkeypatch.setattr(manager, "budget", Budget(3))
+        assert client.post(url + "/messages", json={"text": "Go"}).json()["outcome"] == "failed"
+        events = client.get(url + "/events").json()["events"]
+        assert [e["data"]["error"] for e in events if e["kind"] == "turn.failed"] == ["tool_call_limit"]
+        assert [e["data"]["code"] for e in events if e["kind"] == "session.warning"
+                and e["data"]["code"] == "mode_mismatch"] == ["mode_mismatch"]
+        assert len(audit_rows(client, "workbench.mode_mismatch")) == 1
+        for reply in (client.post(url + "/messages", json={"text": "Next"}),
+                      client.patch(url + "/settings", json={"mode": "plan"})):
+            assert reply.status_code == 409 and reply.json()["detail"]["code"] == "settings_sync", reply.text
+        assert manager.budget.units == 2 and manager.row(sid).turns == 1 and made[0].turns == 1 == len(made)
+
+
+def approved_then(reports, *, mode="plan"):
+    """The adapter after an approved and written plan, then CLI reports in this order."""
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    ctx.mode, adapter.session, adapter.process = mode, "s", worker
+
+    def delivery(delivered):
+        assert delivered is True
+        ctx.mode = "ask"
+
+    def decide(kind, details):
+        ctx.on_delivery = delivery
+        return "allow"
+
+    ctx.decide, adapter.write = decide, lambda data: None
+    adapter.permission(ctx, dict(request_id="r1", request=dict(
+        subtype="can_use_tool", tool_name="ExitPlanMode", input={"plan": PLAN}, tool_use_id="toolu_1")))
+    for subtype, reported in reports:
+        adapter.system(dict(type="system", subtype=subtype, session_id="s", permissionMode=reported), ctx)
+
+
+@pytest.mark.parametrize("reports", [
+    [("status", "plan"), ("status", "default")],
+    [("init", "plan"), ("status", "plan"), ("status", "manual")],
+])
+def test_a_plan_report_queued_before_the_new_mode_is_accepted(reports):
+    approved_then(reports)
+
+
+@pytest.mark.parametrize("reports", [
+    [("status", "default"), ("status", "plan")],
+    [("status", "plan"), ("init", "default"), ("init", "plan")],
+    [("status", "acceptEdits")],
+    [("status", "plan"), ("status", "bypassPermissions")],
+])
+def test_after_the_new_mode_or_with_a_wider_one_it_is_a_mismatch(reports):
+    with pytest.raises(ModeMismatch):
+        approved_then(reports)
+
+
+def status_frame(mode):
+    return dict(type="system", subtype="status", status=None, permissionMode=mode)
+
+
+def ack(n, **response):
+    return dict(type="control_response", response=dict(subtype="success", request_id=f"vf-{n}", response=response))
+
+
+def test_a_mode_status_before_the_initialize_reply_is_checked():
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    worker.incoming[:0] = [status_frame("acceptEdits")]
+    with pytest.raises(ModeMismatch):
+        list(adapter.start(ctx))
+    assert worker.killed
+
+
+def test_a_mode_change_accepts_its_own_report_and_refuses_another():
+    for reported, ok in (("plan", True), ("default", True), ("acceptEdits", False)):
+        adapter, ctx, worker, _ = setup(ClaudeAdapter)
+        list(adapter.start(ctx))
+        worker.incoming[:0] = [status_frame(reported), ack(2, mode="plan")]
+        if ok:
+            adapter.set_mode(ctx, "plan")
+            assert ctx.mode == "plan"
+            with pytest.raises(ModeMismatch):  # the change is over: only the new mode matches
+                adapter.check_mode(ctx, status_frame("default"))
+        else:
+            with pytest.raises(ModeMismatch):
+                adapter.set_mode(ctx, "plan")
+
+
+def test_a_settings_mode_change_restarts_and_checks_reports_against_the_new_mode():
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    list(adapter.start(ctx))
+    ctx.mode = "plan"
+    worker.argv, worker.incoming = None, [status_frame("plan"), ack(2)]
+    list(adapter.apply_settings(ctx, {"mode"}))
+    assert worker.argv[worker.argv.index("--permission-mode") + 1] == "plan"
+
+
+def test_a_transport_lost_right_after_the_plan_write_is_unknown_delivery(lo, monkeypatch):  # noqa: F811
+    write = SyntheticClaude.write
+
+    def lose(adapter, data):
+        write(adapter, data)
+        response = data.get("response", {})
+        if response.get("request_id") == "plan":
+            adapter.process = None
+
+    monkeypatch.setattr(SyntheticClaude, "write", lose)
+    with claude_session(lo, monkeypatch) as card:
+        card.answer()
+        assert card.outcome() == "failed" and card.cli.answers() == {"plan": "allow"}
+        assert_not_applied(card, "delivery_unknown")
         assert_refused_next_turn(card)
