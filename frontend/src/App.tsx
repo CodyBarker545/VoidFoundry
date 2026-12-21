@@ -2,21 +2,13 @@ import { useState } from "react";
 import Projects from "./Projects";
 import { ReadinessPanel } from "./projects/ReadinessPanel";
 import { AddProject, type AddMode } from "./projects/AddProject";
-import { ValidationPage } from "./Validation";
-import { AnalyticsPage } from "./Analytics";
-import { SettingsPage } from "./Settings";
-import { KnowledgePage } from "./Knowledge";
-import { ChangesPage, TasksPage } from "./Execution";
+import { SettingsViews, type SettingsView } from "./settings/SettingsViews";
 import { useQuery } from "@tanstack/react-query";
 import { SessionScreen } from "./shell/SessionScreen";
 import "./shell/shell.css";
 import {
   Layers,
   FolderOpen,
-  GitBranch,
-  ShieldCheck,
-  BookOpen,
-  ChartColumn,
   Settings,
   RefreshCw,
   ChevronRight,
@@ -30,10 +22,6 @@ import {
 const nav = [
   ["Sessions", SessionsIcon],
   ["Projects", FolderOpen],
-  ["Changes", GitBranch],
-  ["Validation", ShieldCheck],
-  ["Knowledge", BookOpen],
-  ["Analytics", ChartColumn],
   ["Settings", Settings],
 ] as const;
 // The retired pages (Overview, Main Chat, Agents, Tasks, Assets) were archived in T-DIR-9a: see src/archive/README.md.
@@ -88,7 +76,7 @@ export default function App() {
   const [requested, set] = useState(""),
     [open, toggle] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [taskRun, setTaskRun] = useState("");
+  const [settingsView, setSettingsView] = useState<SettingsView>("general");
   const [adding, setAdding] = useState<AddMode | null>(null);
   const health = useData<{ status: string; database: string }>("health", 15000);
   const workspace = useData<{ projects: Project[]; chat_available?: boolean }>(
@@ -124,7 +112,7 @@ export default function App() {
                   disabled={planned}
                   aria-current={page === label ? "page" : undefined}
                   {...(rail ? { "aria-label": label, title: label } : {})}
-                  onClick={() => { setTaskRun(""); set(label); }}
+                  onClick={() => { setSettingsView("general"); set(label); }}
                 >
                   <Icon />
                   <span className="nav-label">{label}</span>
@@ -156,7 +144,6 @@ export default function App() {
               onChange={(event) => {
                 localStorage.setItem("vf.project", event.target.value);
                 selectProject(event.target.value);
-                setTaskRun("");
               }}
             >
               {projects.map((p) => (
@@ -202,15 +189,8 @@ export default function App() {
             <>
               {page === "Sessions" && !active && <p className="muted">Select a project to see its sessions.</p>}
               {page === "Sessions" && active && <SessionScreen key={active.id} projectId={active.id} />}
-              {page === "Tasks" && active && <TasksPage key={active.id} projectId={active.id} initialRunId={taskRun} />}
-              {page === "Validation" && active && <ValidationPage key={active.id} projectId={active.id} />}
-              {page === "Analytics" && active && <AnalyticsPage key={active.id} projectId={active.id} />}
-              {page === "Knowledge" && active && <KnowledgePage key={active.id} projectId={active.id} />}
-              {page === "Settings" && <SettingsPage key={active?.id ?? ""} projectId={active?.id} />}
-              {page === "Changes" && active && <ChangesPage key={active.id} projectId={active.id} onReviewRun={id => {
-                setTaskRun(id);
-                set("Tasks");
-              }} />}
+              {page === "Settings" && <SettingsViews view={settingsView} onView={setSettingsView}
+                projectId={active?.id} ready={Boolean(workspace.data?.chat_available)} />}
               {page === "Projects" && active && <ReadinessPanel key={`readiness-${active.id}`} project={active} />}
               {page === "Projects" && active && workspace.data?.chat_available &&
                 <Projects key={active.id} project={active} select={id => {
@@ -262,7 +242,6 @@ export default function App() {
         await workspace.refetch();
         localStorage.setItem("vf.project", id);
         selectProject(id);
-        setTaskRun("");
       }} />}
     </div>
   );

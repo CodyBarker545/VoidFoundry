@@ -94,3 +94,50 @@ test("Settings nav is enabled and opens the page", async () => {
   fireEvent.click(nav);
   expect(await screen.findByText("Execution and validation policy")).toBeTruthy();
 });
+
+test("Settings opens on General and switches to Validation and Analytics", async () => {
+  mockReads(url => url.endsWith("/sessions") ? ok({ sessions: [], providers: [], enabled: false }) : undefined);
+  mount(<App />);
+  const menu = await screen.findByRole("button", { name: "Settings" });
+  fireEvent.click(menu);
+  const views = within(screen.getByRole("group", { name: "Settings views" }));
+  const general = views.getByRole("button", { name: "General" });
+  const validation = views.getByRole("button", { name: "Validation" }) as HTMLButtonElement;
+  const analytics = views.getByRole("button", { name: "Analytics" }) as HTMLButtonElement;
+  await waitFor(() => expect(validation.disabled).toBe(false));
+  expect(general.getAttribute("aria-pressed")).toBe("true");
+  expect(await screen.findByText("Execution and validation policy")).toBeTruthy();
+
+  fireEvent.click(validation);
+  expect(validation.getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("group", { name: "Validation views" })).toBeTruthy();
+  expect(screen.queryByText("Execution and validation policy")).toBeNull();
+  expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeTruthy();
+
+  fireEvent.click(analytics);
+  expect(await screen.findByText("No sessions yet.")).toBeTruthy();
+  expect(screen.queryByRole("group", { name: "Validation views" })).toBeNull();
+
+  // Opening Settings from the menu lands on General again.
+  fireEvent.click(menu);
+  expect(general.getAttribute("aria-pressed")).toBe("true");
+  expect(await screen.findByText("Execution and validation policy")).toBeTruthy();
+});
+
+test.each([
+  ["the chat backend", { projects: [proj], agents: [], chat_available: false }],
+  ["a project", { projects: [], agents: [], chat_available: true }],
+])("without %s only General is available in Settings", async (_, workspace) => {
+  mockReads(url => url.endsWith("/api/workspace") ? ok(workspace) : undefined);
+  mount(<App />);
+  await screen.findByText("Backend online");
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const views = within(screen.getByRole("group", { name: "Settings views" }));
+  for (const name of ["Validation", "Analytics"]) {
+    expect((views.getByRole("button", { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  const general = views.getByRole("button", { name: "General" }) as HTMLButtonElement;
+  expect(general.disabled).toBe(false);
+  expect(general.getAttribute("aria-pressed")).toBe("true");
+  expect(await screen.findByText("Execution and validation policy")).toBeTruthy();
+});

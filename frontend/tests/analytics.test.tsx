@@ -115,20 +115,24 @@ const workspace = (projects: object[], chat = true) => ({
 });
 const proj = { id: "a", name: "Demo", path: "sample", default: true, execution_enabled: false, technologies: [], specialties: [] };
 
-test("enables the Analytics nav item only with an active project and opens the page", async () => {
+test("enables the Analytics view in Settings only with an active project and opens the page", async () => {
   mockReads(url => url.endsWith("health") ? ok({ status: "online" }) : url.endsWith("providers") ? ok([])
     : url.endsWith("workspace") ? ok(workspace([proj])) : ok({ sessions, providers: [], enabled: false }));
   mount(<App />);
-  const nav = await screen.findByRole("button", { name: "Analytics" });
-  await waitFor(() => expect((nav as HTMLButtonElement).disabled).toBe(false));
+  const nav = await screen.findByRole("button", { name: "Settings" });
   fireEvent.click(nav);
+  const view = within(screen.getByRole("group", { name: "Settings views" })).getByRole("button", { name: "Analytics" });
+  await waitFor(() => expect((view as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(view);
   expect(await screen.findByLabelText("Totals")).toBeTruthy();
 });
 
-test("keeps the Analytics nav item disabled without an active project", async () => {
+test("keeps the Analytics view disabled without an active project", async () => {
   mockReads(url => url.endsWith("health") ? ok({ status: "online" }) : url.endsWith("providers") ? ok([])
     : ok(workspace([])));
   mount(<App />);
   await screen.findByText("Backend online");
-  expect((screen.getByRole("button", { name: /Analytics/ }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const views = within(screen.getByRole("group", { name: "Settings views" }));
+  expect((views.getByRole("button", { name: "Analytics" }) as HTMLButtonElement).disabled).toBe(true);
 });

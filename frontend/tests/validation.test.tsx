@@ -157,7 +157,7 @@ test("Changes matches exact execution IDs, shares run reads and opens the source
   ]);
 });
 
-test("Validation navigation requires an active project and loads the selected project's runs", async () => {
+test("the Validation view in Settings requires an active project and follows the selected project", async () => {
   const workspace = deferred<unknown>();
   mockReads(url => {
     if (url.endsWith("/workspace")) return workspace.promise;
@@ -167,16 +167,20 @@ test("Validation navigation requires an active project and loads the selected pr
     throw new Error("Unexpected request " + url);
   });
   mount(<App />);
-  const nav = screen.getByRole("button", { name: /Validation/ }) as HTMLButtonElement;
+  fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+  const nav = within(screen.getByRole("group", { name: "Settings views" }))
+    .getByRole("button", { name: "Validation" }) as HTMLButtonElement;
   expect(nav.disabled).toBe(true);
   workspace.resolve(ok({ agents: [], chat_available: true, projects: [
     { id: "p", name: "One", path: "one", default: true }, { id: "q", name: "Two", path: "two" },
   ] }));
   await waitFor(() => expect(nav.disabled).toBe(false));
   fireEvent.click(nav);
-  expect(screen.getByRole("heading", { name: "Validation" })).toBeTruthy();
+  expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeTruthy();
+  expect(screen.getByRole("group", { name: "Validation views" })).toBeTruthy();
   expect(await screen.findByRole("button", { name: "Run first" })).toBeTruthy();
   fireEvent.change(screen.getByRole("combobox", { name: "Active project" }), { target: { value: "q" } });
   expect(await screen.findByRole("button", { name: "Run second" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Run first" })).toBeNull();
+  expect(nav.getAttribute("aria-pressed")).toBe("true");
 });
