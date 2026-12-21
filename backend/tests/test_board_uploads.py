@@ -3,7 +3,9 @@
 One app, one database and a few sessions at module scope (docs/TESTING.md rule 4). No model, no Git, no
 worker. Uploads are sent with httpx's own multipart encoder (python-multipart is not a dependency)."""
 import io
+import random
 import struct
+import zlib
 import zipfile
 
 import pytest
@@ -421,3 +423,57 @@ def test_pdf_docx_source_and_old_doc_refusals(rig, monkeypatch):
     assert send(rig, "application/pdf", "really-a-pdf.py", PDF).status_code == 415
     monkeypatch.setattr(boards, "MAX_DOCX_EXPANDED", 1000)  # a small stand in for a zip bomb
     assert send(rig, "application/pdf", "bomb.docx", docx(("word/big.xml", b"0" * 5000))).status_code == 415
+
+
+def declare(data: bytes, name: str, size: int, crc: int | None = None) -> bytes:
+    """`data` with one member's central directory entry claiming another unpacked size (and CRC)."""
+    out, at = bytearray(data), 0
+    while True:
+        at = out.index(b"PK\x01\x02", at)
+        if out[at + 46:at + 46 + struct.unpack_from("<H", out, at + 28)[0]] == name.encode():
+            break
+        at += 4
+    struct.pack_into("<I", out, at + 24, size)
+    if crc is not None:
+        struct.pack_into("<I", out, at + 16, crc)
+    return bytes(out)
+
+
+def test_a_docx_is_judged_by_what_it_really_unpacks_to(monkeypatch):
+    big = b"0" * 100_000
+    honest = docx(("word/big.xml", big))
+    assert boards.is_docx(honest)
+    # what zipfile does with an understated size and a CRC forged to match: it returns the prefix, no error
+    hidden = declare(honest, "word/big.xml", 10, zlib.crc32(big[:10]))
+    with zipfile.ZipFile(io.BytesIO(hidden)) as z:
+        assert z.read("word/big.xml") == big[:10]
+    assert not boards.is_docx(hidden)
+    assert not boards.is_docx(declare(honest, "word/big.xml", 10))       # understated, real CRC
+    assert not boards.is_docx(declare(honest, "word/big.xml", 200_000))  # overstated
+    assert not boards.is_docx(declare(honest, "word/big.xml", len(big), 1))  # wrong CRC
+    broken = bytearray(honest)
+    start = broken.index(b"word/big.xml") + len("word/big.xml")  # its local header's name, then its compressed bytes
+    broken[start:start + 8] = b"\xff" * 8
+    assert not boards.is_docx(bytes(broken))
+    monkeypatch.setattr(boards, "MAX_DOCX_EXPANDED", 1000)
+    assert not boards.is_docx(hidden)  # over the cap however little it declares
+    monkeypatch.undo()
+    other = io.BytesIO()  # only stored and deflated members can be read in bounded steps
+    with zipfile.ZipFile(other, "w", zipfile.ZIP_BZIP2) as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("word/document.xml", "<w:document/>")
+    assert not boards.is_docx(other.getvalue())
+
+
+def test_docx_entries_cannot_share_compressed_bytes():
+    """Entries pointing at one stream would inflate it once each; zipfile only warns about that."""
+    data = docx(("word/big.bin", random.Random(1).randbytes(10_000)))
+    end = data.rindex(b"PK\x05\x06")
+    count, size, offset = struct.unpack_from("<HII", data, end + 10)
+    record = data[data.rindex(b"PK\x01\x02", 0, end):end]  # the last member's central entry, listed once more
+    twice = (data[:end] + record + data[end:end + 8]
+             + struct.pack("<HHII", count + 1, count + 1, size + len(record), offset) + data[end + 20:])
+    with zipfile.ZipFile(io.BytesIO(twice)) as z:
+        assert len(z.infolist()) == count + 1
+    assert boards.is_docx(data)
+    assert not boards.is_docx(twice)

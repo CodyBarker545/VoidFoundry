@@ -14,7 +14,7 @@ import {
   type BoardData, type BoardItem, type ClosedRow, type ItemPatch, type Viewport,
 } from "./api";
 import { deliver, referenceText, useReferenceBridge, type BoardReference } from "../shell/reference";
-import { documentType, EnlargedItem, ItemCard, KIND_ICON, type LayerOp } from "./viewers";
+import { documentType, EnlargedItem, ItemCard, KIND_ICON, LayerMenu, type LayerOp } from "./viewers";
 import { HistoryLayout } from "./History";
 import "./board.css";
 
@@ -494,6 +494,9 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     bump();
   }
 
+  const moveLayerRef = useRef(moveLayer);
+  moveLayerRef.current = moveLayer;
+
   /** A press on a card (or its selection) brings it to the front; a press on the top card does nothing. Deferred so it never runs inside a pointer handler. */
   const frontPending = useRef(false);
   function bringToFront(id: string) {
@@ -503,6 +506,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     frontPending.current = true;
     setTimeout(() => { frontPending.current = false; if (mounted.current) moveLayer(id, "front"); }, 0);
   }
+  const pickedRef = useRef<string | null>(null); // the selected card as last seen
   const markCoveredRef = useRef<() => void>(() => {});
   const bringToFrontRef = useRef(bringToFront);
   bringToFrontRef.current = bringToFront;
@@ -605,7 +609,8 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
       const item = items.current.get(id);
       const framed = item?.kind === "document" && isFileBacked(item) && documentType(item) === "pdf"
         && !item.content.deleted && !isMinimized(item);
-      const key = above.map((r) => r.join(",")).join(";") + (framed ? "|frame" : "");
+      // The clip is built from the card's size too: a resize can leave the overlap itself unchanged.
+      const key = above.map((r) => r.join(",")).join(";") + (above.length ? "@" + c.width + "x" + c.height : "") + (framed ? "|frame" : "");
       if (el.dataset.coveredKey === key) continue;
       el.dataset.coveredKey = key;
       el.removeAttribute("data-covered"); el.removeAttribute("data-covered-whole"); el.style.removeProperty("clip-path");
@@ -618,8 +623,14 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   markCoveredRef.current = markCovered;
   useEffect(() => { markCovered(); }); // after every render: new card elements appear here
 
+  // At most one cover check waits, however fast the changes come; the last change always gets one after it.
+  const coverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dropCoverCheck = useCallback(() => { if (coverTimer.current !== null) clearTimeout(coverTimer.current); }, []);
+  useEffect(() => dropCoverCheck, [dropCoverCheck]);
+
   const onChange = useCallback((elements: readonly ExcalidrawElement[], appState: AppState) => {
-    setTimeout(() => markCoveredRef.current(), 0); // after React has drawn the cards
+    dropCoverCheck();
+    coverTimer.current = setTimeout(() => markCoveredRef.current(), 0); // after React has drawn the cards
     let membership = false;
     const own: string[] = [];
     for (const el of elements) {
@@ -646,7 +657,10 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     paintGrid(fxRef.current, appState, lastGrid);
     const selected = appState.selectedElementIds ?? {};
     const picked = elements.find((el) => selected[el.id] && !el.isDeleted && isCard(el));
-    if (picked) bringToFrontRef.current(itemIdOf(picked.link)!);
+    // Only a newly picked card comes to the front: one that stays selected can still be sent back.
+    const pickedId = picked ? itemIdOf(picked.link) : null;
+    if (pickedId && pickedId !== pickedRef.current) bringToFrontRef.current(pickedId);
+    pickedRef.current = pickedId;
     // Excalidraw's properties panel is for shapes: hide it while only Foundry cards are selected.
     const chosen = elements.filter((el) => selected[el.id] && !el.isDeleted);
     rootRef.current?.classList.toggle("bd-cards-only", chosen.length > 0 && chosen.every(isCard));
@@ -665,7 +679,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     latest.current = { scene, viewport };
     if (sceneTimer.current) clearTimeout(sceneTimer.current);
     sceneTimer.current = setTimeout(sendScene, SAVE_SCENE_MS);
-  }, [queuePatch, sendScene]);
+  }, [queuePatch, sendScene, dropCoverCheck]);
 
   const initialData = useMemo(() => {
     const vp = data.viewport;
@@ -817,17 +831,79 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
       onLayer={(op) => moveLayer(item.id, op)} onFront={() => bringToFrontRef.current(item.id)} />;
   }, [fileUrl, diffUrl, compareUrls, sendToChat, fresh, tick]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
-  const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
+  // A press that starts on the canvas (a drag, a resize, a press on a selected card). While it is held, card iframes take no pointer
+  // events, so a drag that jumps into a PDF is not swallowed by it. It also brings the selected card forward when the press is on it.
+  const releasePress = useRef<() => void>(() => {});
+  useEffect(() => () => releasePress.current(), []);
+  const onPointerDownCapture = useCallback((e: React.PointerEvent) => {
+    const root = rootRef.current;
+    if (!root || !(e.target instanceof HTMLCanvasElement)) return;
+    releasePress.current();
+    const ends = ["pointerup", "pointercancel", "lostpointercapture"];
+    const release = () => {
+      root.removeAttribute("data-pressing");
+      ends.forEach((type) => window.removeEventListener(type, release, true));
+      window.removeEventListener("blur", release); // not in capture: only the window's own blur
+    };
+    releasePress.current = release;
+    root.setAttribute("data-pressing", "");
+    ends.forEach((type) => window.addEventListener(type, release, true));
+    window.addEventListener("blur", release);
+    const { button, clientX, clientY } = e;
+    if (button !== 0) return;
+    setTimeout(() => { // after Excalidraw has applied the press to its selection
+      const board = apiRef.current, id = pickedRef.current;
+      if (!board || !id) return;
+      const state = board.getAppState();
+      const { x, y } = viewportCoordsToSceneCoords({ clientX, clientY }, state);
+      const reach = 16 / state.zoom.value; // the resize handles sit just outside the card
+      const el = board.getSceneElements().find((c) => itemIdOf(c.link) === id);
+      if (el && x >= el.x - reach && x <= el.x + el.width + reach && y >= el.y - reach && y <= el.y + el.height + reach)
+        bringToFrontRef.current(id);
+    }, 0);
+  }, []);
+
+  /** The topmost card at a point of the window, from the scene (Excalidraw's canvas takes the pointer there, not the card). */
+  const cardAt = useCallback((clientX: number, clientY: number) => {
     const board = apiRef.current;
-    if (!board) return;
-    const target = e.target as HTMLElement;
-    if (!(target instanceof HTMLCanvasElement) && !target.closest(".bd-titlebar")) return;
-    const { x, y } = viewportCoordsToSceneCoords({ clientX: e.clientX, clientY: e.clientY }, board.getAppState());
+    if (!board) return undefined;
+    const { x, y } = viewportCoordsToSceneCoords({ clientX, clientY }, board.getAppState());
     const hit = [...board.getSceneElements()].reverse().find((el) =>
       isCard(el) && x >= el.x && x <= el.x + el.width && y >= el.y && y <= el.y + el.height);
-    const id = hit && itemIdOf(hit.link);
-    const found = id ? items.current.get(id) : undefined;
+    return hit && items.current.get(itemIdOf(hit.link)!);
+  }, []);
+
+  // A right-click on a card opens its layer menu: Excalidraw's own menu orders elements, but the board owns the order of cards.
+  const [cardMenu, setCardMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const closeCardMenu = useCallback(() => setCardMenu(null), []);
+  const onContextMenuCapture = useCallback((e: React.MouseEvent) => {
+    if (!(e.target instanceof HTMLCanvasElement)) return;
+    const found = cardAt(e.clientX, e.clientY);
+    if (!found) return; // empty board or a drawing: Excalidraw's menu
+    e.preventDefault(); e.stopPropagation();
+    setCardMenu({ id: found.id, x: e.clientX, y: e.clientY });
+  }, [cardAt]);
+
+  // Excalidraw's layer shortcuts (ctrl or cmd with [ and ]; all the way with shift, or alt on a Mac) act on the one selected card.
+  const onKeyDownCapture = useCallback((e: React.KeyboardEvent) => {
+    const board = apiRef.current;
+    const step = e.code === "BracketLeft" ? -1 : e.code === "BracketRight" ? 1 : 0;
+    if (!board || !step || !(e.ctrlKey || e.metaKey) || (e.target as Element).closest("input, textarea, [contenteditable]")) return;
+    const selected = board.getAppState().selectedElementIds ?? {};
+    const chosen = board.getSceneElements().filter((el) => selected[el.id]);
+    const id = chosen.length === 1 ? itemIdOf(chosen[0].link) : null; // drawings or several elements: left to Excalidraw
+    if (!id) return;
+    e.preventDefault(); e.stopPropagation();
+    const far = e.shiftKey || (e.metaKey && e.altKey);
+    moveLayerRef.current(id, step < 0 ? (far ? "back" : "backward") : (far ? "front" : "forward"));
+  }, []);
+
+  // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
+  const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (!(target instanceof HTMLCanvasElement) && !target.closest(".bd-titlebar")) return;
+    const found = cardAt(e.clientX, e.clientY);
+    const id = found?.id;
     if (id && found) {
       e.stopPropagation();
       if (isMinimized(found)) { toggleMinimized(id); return; } // a collapsed card opens back up
@@ -865,9 +941,11 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   const all = [...items.current.values()];
   const hiddenItems = all.filter((i) => i.hidden);
   const enlarged = enlargedId ? items.current.get(enlargedId) : undefined;
+  const menuItem = cardMenu ? items.current.get(cardMenu.id) : undefined;
 
   return (
     <div className={toolsOpen ? "bd-root bd-tools-open" : "bd-root"} ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}
+      onPointerDownCapture={onPointerDownCapture} onContextMenuCapture={onContextMenuCapture} onKeyDownCapture={onKeyDownCapture}
       onDragOverCapture={(e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
       onDropCapture={(e) => {
         if (!hasFiles(e)) return;
@@ -941,6 +1019,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
           ? <p key={t.id} className="bd-chip bd-toast" role="status">{t.text} <button type="button" className="bd-control" onClick={t.undo}>Undo</button></p>
           : <p key={t.id} className="bd-problem bd-toast" role="alert">{t.text}</p>)}
       </div>
+      {cardMenu && menuItem && <LayerMenu at={cardMenu} title={menuItem.title} onPick={(op) => moveLayer(menuItem.id, op)} onClose={closeCardMenu} />}
       {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)}
         onHistory={() => setHistoryOpen((o) => !o)}
         wrap={historyOpen ? (body) => <HistoryLayout key={enlarged.id} item={enlarged} projectId={projectId} sessionId={sessionId}
