@@ -17,6 +17,8 @@ Run artifacts live in the sibling `VoidFoundryWorkspaces/runs` folder. Reports n
 
 The client-owned tools use the installed CLI 0.178.0 experimental schema. Two approved gpt-6.2-sol Plan-mode turns produced the expected note and comparison events, with the comparison posted after resuming the same thread. A separate approved Ask-mode turn edited a synthetic source file and posted a note. The browser showed the checkpoint diff, saved a subsequent note edit and rendered the locally added Gentle Guardian model from Pawns of Divinity. Run record `board-proof-22bebec`.
 
+On 2026-12-21 the operator authorized proceeding to main after the final cross-provider review gap was described. The exact candidate still requires its full push gate. See [TICKETS](TICKETS.md) for the review disposition.
+
 ## Earlier evidence
 
 - [Implementation log through 2026-12-20](evidence/2026-12-20-implementation.md)
