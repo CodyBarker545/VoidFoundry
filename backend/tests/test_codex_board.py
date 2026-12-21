@@ -1,7 +1,7 @@
 """Replay Codex's experimental client tools with a disposable session."""
 import pytest
 
-from backend.app.adapters.codex import BOARD_NAMESPACE, DYNAMIC_CALL, CodexAdapter
+from backend.app.adapters.codex import BOARD_NAMESPACE, DYNAMIC_CALL, CodexAdapter, holds_secret
 from backend.app.adapters.wire import ProtocolError
 from backend.tests.test_board_auto import post_turn, rig  # noqa: F401
 from backend.tests.test_local import local_ctx
@@ -161,3 +161,162 @@ def test_combined_image_input_is_checked_and_failed_turn_clears_attachments():
     adapter.failed = True
     assert list(adapter.turn(ctx, "short"))[-1].kind == "turn.failed"
     assert adapter.images == []
+
+
+def command_approval(method="item/commandExecution/requestApproval", **extra):
+    params = dict(threadId=THREAD, turnId=TURN, itemId="i1", command="ls", **extra)
+    return dict(id=60, method=method, params=params)
+
+
+def answered(worker, request_id):
+    return next(m["result"] for m in worker.sent if m.get("id") == request_id and "result" in m)
+
+
+def approve(frame):
+    """Run one approval request in a turn whose operator would allow anything."""
+    adapter, ctx, worker, _ = start()
+    asked = []
+    ctx.decide = lambda kind, details: asked.append((kind, details)) or "allow"
+    worker.incoming = worker.incoming[:2] + [frame, dict(method="turn/completed", params=dict(
+        threadId=THREAD, turn=dict(id=TURN, status="completed", items=[])))]
+    events = list(adapter.turn(ctx, "synthetic"))
+    assert events[-1].kind == "turn.completed"
+    return answered(worker, 60)["decision"], asked, [e.data for e in events if e.kind == "session.warning"]
+
+
+@pytest.mark.parametrize("field, value, words", [
+    ("additionalPermissions", {"network": {"enabled": True}}, "network access"),
+    ("additionalPermissions", {"fileSystem": {"write": ["/private/synthetic-marker"]}}, "file access"),
+    ("additionalPermissions", {}, "additional permissions"),
+    ("networkApprovalContext", {"host": "synthetic-marker.test", "protocol": "https"}, "network access"),
+    ("grantRoot", "/private/synthetic-marker", "write access"),
+])
+def test_wider_than_shown_approvals_are_declined_with_a_reason(field, value, words):
+    method = ("item/fileChange" if field == "grantRoot" else "item/commandExecution") + "/requestApproval"
+    decision, asked, warnings = approve(command_approval(method, **{field: value}))
+    assert decision == "decline" and not asked  # no card: its Allow could not be honoured
+    [warning] = warnings
+    assert warning["code"] == "approval_declined" and words in warning["text"]
+    assert "synthetic-marker" not in warning["text"]
+
+
+def test_null_permission_fields_behave_as_before():
+    decision, asked, warnings = approve(command_approval(additionalPermissions=None, networkApprovalContext=None))
+    assert decision == "accept" and not warnings
+    assert asked == [("command", {"call_id": "i1", "command": "ls"})]
+
+
+def test_push_with_wider_permissions_is_still_recorded():
+    frame = command_approval(additionalPermissions={"network": {"enabled": True}})
+    frame["params"]["command"] = "git push origin main"
+    decision, asked, warnings = approve(frame)
+    assert decision == "decline" and asked[0][1]["push"] is True and warnings
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_unsupported_cli_says_the_board_tool_is_off_once(resume):
+    _, _, _, events = start(version="0.130.0", resume=resume)
+    [warning] = [e.data for e in events if e.kind == "session.warning"]
+    assert warning["code"] == "board_tool_off"
+    assert "0.130.0" in warning["text"] and "0.178.0" in warning["text"]
+
+
+def test_no_board_warning_for_the_supported_or_an_isolated_cli():
+    for kwargs in (dict(), dict(resume=True), dict(local=False)):
+        _, _, _, events = start(**kwargs)
+        assert not [e for e in events if e.kind == "session.warning"]
+
+
+def test_quoted_credential_is_refused():
+    args = dict(title="Note", text='password = "hunter2abcdef"')
+    worker, events = replay([request(arguments=args), completion(arguments=args)])
+    assert answered(worker, 50)["success"] is False and not posts(events)
+
+
+def test_nested_argument_strings_are_screened():
+    assert holds_secret({"a": [{"b": 'password = "hunter2abcdef"'}]})
+    assert holds_secret({'password = "hunter2abcdef"': 1})
+    assert not holds_secret({"a": [{"b": "plain"}], "n": 3, "z": None})
+
+
+def live_turn(frames, after_start=None, on_reply=None):
+    """A turn whose cancel flag or reply pipe can be changed part way through."""
+    adapter, ctx, worker, _ = start()
+    completed = dict(method="turn/completed", params=dict(
+        threadId=THREAD, turn=dict(id=TURN, status="interrupted" if after_start or on_reply else "completed", items=[])))
+    worker.incoming = worker.incoming[:2] + frames + [completed]
+    send = worker.send
+
+    def sending(line):
+        send(line)
+        if on_reply and worker.sent[-1].get("id") == 50 and "result" in worker.sent[-1]:
+            on_reply(ctx)
+
+    worker.send = sending
+    turn, events = adapter.turn(ctx, "synthetic"), []
+    for ev in turn:
+        events.append(ev)
+        if ev.kind == "turn.started" and after_start:
+            after_start(ctx)
+    return adapter, worker, events
+
+
+def test_cancel_before_a_board_request_refuses_it():
+    _, worker, events = live_turn([request(), completion()], after_start=lambda ctx: ctx.cancel.set())
+    assert answered(worker, 50)["success"] is False and not posts(events)
+    assert events[-1].kind == "turn.interrupted"
+
+
+def test_cancel_between_request_and_completion_posts_nothing():
+    _, worker, events = live_turn([request(), completion()], on_reply=lambda ctx: ctx.cancel.set())
+    assert answered(worker, 50)["success"] is True and not posts(events)
+    assert events[-1].kind == "turn.interrupted"
+
+
+def test_repeated_request_id_fails_the_turn():
+    _, worker, events = live_turn([request(), request(callId="c2"), completion(), completion(id="c2")])
+    assert events[-1].kind == "turn.failed" and not posts(events)
+    assert len([m for m in worker.sent if m.get("id") == 50]) == 1
+
+
+def test_reply_write_failure_records_nothing():
+    def broken(ctx):
+        raise OSError("synthetic pipe")
+
+    adapter, _, events = live_turn([request(), completion()], on_reply=broken)
+    assert events[-1].kind == "turn.failed" and not posts(events)
+    assert adapter.board_calls == {}
+
+
+def test_completion_for_a_different_namespace_or_tool_posts_nothing():
+    for changed in (completion(namespace="other"), completion(tool="show_comparison")):
+        _, events = replay([request(), changed, completion()])
+        assert not posts(events)
+
+
+@pytest.mark.parametrize("turn_sent", [False, True])
+def test_mode_change_restart_still_offers_the_tools(turn_sent):
+    adapter, ctx, worker, _ = start()
+    completed = dict(method="turn/completed", params=dict(
+        threadId=THREAD, turn=dict(id=TURN, status="completed", items=[])))
+    if turn_sent:
+        worker.incoming = worker.incoming[:2] + [completed]
+        list(adapter.turn(ctx, "synthetic"))
+    fresh, _ = local_ctx(CodexAdapter, [], path="/work/fixture")
+    fresh.incoming[0]["result"]["userAgent"] = "codex/0.178.0"
+    fresh.incoming[1]["result"]["thread"]["cliVersion"] = "0.178.0"
+    fresh.incoming[1]["result"].update(approvalPolicy="on-request", sandbox={"type": "readOnly"})
+    ctx.worker, ctx.mode, adapter.sequence = fresh, "plan", 0
+    list(adapter.apply_settings(ctx, {"mode"}))
+    opened = next(m for m in fresh.sent if m.get("method", "").startswith("thread/"))
+    if turn_sent:  # Codex restores the thread's tools itself
+        assert opened["method"] == "thread/resume" and "dynamicTools" not in opened["params"]
+    else:
+        assert opened["method"] == "thread/start" and opened["params"]["dynamicTools"][0]["name"] == BOARD_NAMESPACE
+    turn_id = "t2"
+    reply = dict(id=3, result=dict(turn=dict(id=turn_id, status="inProgress")))
+    fresh.incoming = [reply, request(turnId=turn_id),
+                      dict(method="turn/completed", params=dict(threadId=THREAD, turn=dict(
+                          id=turn_id, status="completed", items=[])))]
+    list(adapter.turn(ctx, "synthetic"))
+    assert answered(fresh, 50)["success"] is True
