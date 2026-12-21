@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Workbench from "./Workbench";
 import { SessionTimeline } from "./Execution";
 
@@ -990,4 +990,59 @@ test("a Codex board post (tool mcp, then serverRequest/resolved, then board.post
   expect((await screen.findAllByText("show_on_board")).some(node => node.className === "ss-tool-name")).toBe(true);
   expect(screen.queryByText("mcp")).toBeNull();
   await waitFor(() => expect(changed).toHaveBeenCalled());
+});
+
+for (const code of ["message_too_large", "input"]) {
+  test("a " + code + " refusal that arrives after switching sessions gives the draft back to its own session", async () => {
+    let refuse = () => {};
+    const calls = fake([], false, { extra: (target, method) => {
+      if (target !== path + "/messages" || method !== "POST") return undefined;
+      return new Promise<Response>(resolve => {
+        refuse = () => resolve({ ok: false, status: 409, json: async () => ({ detail: { code, detail: "Refused: " + code } }) } as Response);
+      }) as unknown as Response;
+    } });
+    const view = (sessionId: string) => <Workbench embedded projectId="synthetic" sessionId={sessionId} />;
+    const { rerender } = render(view("session"));
+    const box = async () => await screen.findByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    fireEvent.change(await box(), { target: { value: "Draft for A" } });
+    fireEvent.change(screen.getByLabelText("Choose images"), { target: { files: [image("a.png")] } });
+    await screen.findByAltText("a.png");
+    fireEvent.keyDown(await box(), { key: "Enter" });
+    await waitFor(() => expect(calls.some(call => call.path === path + "/messages")).toBe(true));
+
+    rerender(view("second"));
+    await waitFor(() => expect(screen.getByTitle(/^Session second/)).toBeTruthy());
+    fireEvent.change(await box(), { target: { value: "Draft for B" } });
+    await act(async () => { refuse(); });
+    expect(screen.queryByText("Refused: " + code)).toBeNull();
+    expect((await box()).value).toBe("Draft for B");
+    expect(screen.queryByAltText("a.png")).toBeNull();
+
+    rerender(view("session"));
+    await waitFor(() => expect(screen.getByTitle(/^Session session/)).toBeTruthy());
+    expect((await box()).value).toBe("Draft for A");
+    expect(await screen.findByAltText("a.png")).toBeTruthy();
+    rerender(view("second"));
+    await waitFor(() => expect(screen.getByTitle(/^Session second/)).toBeTruthy());
+    expect((await box()).value).toBe("Draft for B");
+  });
+}
+
+test("a refusal keeps newer text put in the sending session, and shows its error while that session is open", async () => {
+  let refuse = () => {};
+  const calls = fake([], false, { extra: (target, method) => {
+    if (target !== path + "/messages" || method !== "POST") return undefined;
+    return new Promise<Response>(resolve => {
+      refuse = () => resolve({ ok: false, status: 409, json: async () => ({ detail: { code: "input", detail: "Refused input" } }) } as Response);
+    }) as unknown as Response;
+  } });
+  render(<Workbench embedded projectId="synthetic" sessionId="session" />);
+  const box = await screen.findByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  fireEvent.change(box, { target: { value: "Sent text" } });
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(calls.some(call => call.path === path + "/messages")).toBe(true));
+  fireEvent.change(box, { target: { value: "Newer text" } });
+  await act(async () => { refuse(); });
+  expect(box.value).toBe("Newer text");
+  expect(screen.getByRole("alert").textContent).toContain("Refused input");
 });
