@@ -1,16 +1,24 @@
 /* Analytics and benchmarks (T-UI-8c). Wide tables sit in .table-wrap; numbers use .num. */
-.analytics-totals {
+/* Equal tiles. The extra specificity beats the shared `dl.kv` and `.kv > div` rules in style.css. */
+dl.kv.analytics-totals {
+  align-items: stretch;
   grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
   gap: var(--space-3);
 }
-.analytics-totals > div {
+dl.kv.analytics-totals > div {
   display: flex;
   flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  justify-content: flex-start;
   gap: var(--space-1);
   padding: var(--space-3) var(--space-4);
   background: var(--surface-2);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
+}
+.analytics-totals :is(dt, dd) {
+  flex: none;
 }
 .analytics-totals dt {
   font-size: var(--fs-xs);
