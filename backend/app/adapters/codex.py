@@ -116,8 +116,7 @@ def _ask_models(timeout=5.0) -> list[tuple[str, str]]:
         timer = threading.Timer(timeout, expire)
         try:
             timer.start()
-            for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"},
-                                                            "capabilities": {"experimentalApi": True} if ctx.local else None}),
+            for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"}}),
                             dict(method="initialized"), dict(id=2, method="model/list", params={})):
                 process.stdin.write(json.dumps(message) + "\n")
                 process.stdin.flush()
