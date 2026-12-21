@@ -15,7 +15,7 @@ from ..local import is_push
 from ..scope import normalize, protected
 from ..secretscan import find_secret
 from .base import EFFORTS
-from .wire import ProtocolError, Wire, counts, identifier, model_name, relative, require, string
+from .wire import ModeMismatch, ProtocolError, Wire, counts, identifier, model_name, relative, require, string
 
 log = logging.getLogger(__name__)
 MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits", "full": "bypassPermissions"}
@@ -326,20 +326,37 @@ class ClaudeAdapter(Wire):
             log.warning("claude permission request for unsupported tool %r", tool[:80])
             message = f"Tool {tool[:80]} is not supported for approval"
         decision = ctx.decide(kind, details)
+        delivery, ctx.on_delivery = ctx.on_delivery, None
         spoken, ctx.deny_message = ctx.deny_message, None
         if tool == "ExitPlanMode" and spoken and decision != "allow":
             message = spoken[:1200]
         result = (dict(behavior="allow", updatedInput=data)
                   if eligible and decision == "allow" and not ctx.cancel.is_set()
                   else dict(behavior="deny", message=message))
-        self.write(dict(type="control_response", response=dict(subtype="success", request_id=key,
-                                                              response=result)))
+        delivered = None
+        try:
+            self.write(dict(type="control_response", response=dict(subtype="success", request_id=key,
+                                                                  response=result)))
+            if delivery is None or self.process is None or self.process.poll() is None:
+                delivered = result["behavior"] == "allow"
+        finally:
+            if delivery:
+                delivery(delivered)
+        if delivery and delivered is None:
+            raise ProtocolError("exit")
+
+    @staticmethod
+    def check_mode(ctx, msg):
+        """A mode the CLI reports (system/init, and system/status when it changes) must be the session's."""
+        if "permissionMode" in msg:
+            expected = ("default", "manual") if ctx.mode == "ask" else (MODES[ctx.mode],)
+            if msg["permissionMode"] not in expected:
+                raise ModeMismatch
 
     def system(self, msg, ctx):
         if msg["subtype"] == "init":
             require(msg["session_id"] == self.session)
-            if "permissionMode" in msg:
-                require(msg["permissionMode"] == MODES[ctx.mode])
+            self.check_mode(ctx, msg)
             if "claude_code_version" in msg:
                 version = string(msg["claude_code_version"])
                 if not ctx.local:
@@ -457,6 +474,8 @@ class ClaudeAdapter(Wire):
                 reply = msg["response"]
                 require(interrupted and reply["request_id"] == interrupted and reply["subtype"] == "success")
             elif kind == "system":
+                if msg.get("subtype") == "status":
+                    self.check_mode(ctx, msg)
                 yield self.system(msg, ctx)
             elif kind == "stream_event":
                 part = msg["event"]
