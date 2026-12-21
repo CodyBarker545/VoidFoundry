@@ -838,17 +838,20 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   const onPointerDownCapture = useCallback((e: React.PointerEvent) => {
     const root = rootRef.current;
     if (!root || !(e.target instanceof HTMLCanvasElement)) return;
-    releasePress.current();
-    const ends = ["pointerup", "pointercancel", "lostpointercapture"];
-    const release = () => {
-      root.removeAttribute("data-pressing");
-      ends.forEach((type) => window.removeEventListener(type, release, true));
-      window.removeEventListener("blur", release); // not in capture: only the window's own blur
-    };
-    releasePress.current = release;
-    root.setAttribute("data-pressing", "");
-    ends.forEach((type) => window.addEventListener(type, release, true));
-    window.addEventListener("blur", release);
+    if (!root.hasAttribute("data-pressing")) { // a second pointer leaves the first one's press alone
+      const { pointerId } = e;
+      const ends = ["pointerup", "pointercancel", "lostpointercapture"];
+      const end = (event: Event) => { if ((event as PointerEvent).pointerId === pointerId) release(); };
+      const release = () => {
+        root.removeAttribute("data-pressing");
+        ends.forEach((type) => window.removeEventListener(type, end, true));
+        window.removeEventListener("blur", release); // not in capture: only the window's own blur
+      };
+      releasePress.current = release;
+      root.setAttribute("data-pressing", "");
+      ends.forEach((type) => window.addEventListener(type, end, true));
+      window.addEventListener("blur", release);
+    }
     const { button, clientX, clientY } = e;
     if (button !== 0) return;
     setTimeout(() => { // after Excalidraw has applied the press to its selection

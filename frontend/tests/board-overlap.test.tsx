@@ -253,6 +253,40 @@ test("while a press that began on the canvas is held, the board is marked so car
   expect(readFileSync("src/board/board.css", "utf8")).toContain(".bd-root[data-pressing] .bd-card iframe { pointer-events: none; }");
 });
 
+const pointer = (target: Element, type: string, pointerId: number) => {
+  const event = new MouseEvent(type, { bubbles: true, button: 0 });
+  Object.defineProperty(event, "pointerId", { value: pointerId });
+  fireEvent(target, event);
+};
+
+test("only the pointer that started a canvas press releases it; a window blur always does", async () => {
+  open = [note("low", 10, 0)];
+  await mount();
+  const canvas = boardCanvas();
+  const root = document.querySelector(".bd-root") as HTMLElement;
+  const held = () => root.hasAttribute("data-pressing");
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    pointer(canvas, "pointerdown", 1);
+    pointer(document.body, type, 2);
+    expect(held()).toBe(true);
+    pointer(canvas, type, 1);
+    expect(held()).toBe(false);
+  }
+  pointer(canvas, "pointerdown", 1);
+  pointer(canvas, "pointerdown", 2); // a second finger does not take the press over
+  pointer(document.body, "pointerup", 2);
+  expect(held()).toBe(true);
+  pointer(document.body, "pointerup", 1);
+  expect(held()).toBe(false);
+  pointer(canvas, "pointerdown", 1);
+  fireEvent.blur(window);
+  expect(held()).toBe(false);
+  pointer(canvas, "pointerdown", 3); // after a release, any pointer can start the next press
+  expect(held()).toBe(true);
+  pointer(document.body, "pointerup", 3);
+  expect(held()).toBe(false);
+});
+
 const drawing = () => screen.getByTestId("drawing");
 const choose = async (name: string) => {
   const entry = await screen.findByRole("menuitem", { name });

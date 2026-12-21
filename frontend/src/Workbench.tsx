@@ -356,9 +356,9 @@ export default function Workbench({ projectId, onBack, sessionId, onSessionChang
           data: sending.length ? { text: input, attachments: sending.map(item => item.id) } : { text: input } });
         if (current.current === id && reply.outcome === "failed") setError("The agent turn failed. See the timeline.");
       } catch (e) {
-        if (current.current === id) setMessage(previous => previous || input);
+        setMessage(previous => previous || input); // drafts are per session: this is the sender's, whichever is selected
         if ((e as { code?: string }).code !== "attachment_unknown") setAttached(previous => ({ ...previous, [id]: previous[id]?.length ? previous[id] : sending }));
-        throw e;
+        if (current.current === id) throw e; // the banner belongs to the selected session
       }
     });
   }
