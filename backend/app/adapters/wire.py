@@ -17,6 +17,13 @@ class ProtocolError(ValueError):
     """Fixed categories only. Never propagate a raw frame or provider error."""
 
 
+class ModeMismatch(ProtocolError):
+    """The CLI reported a permission mode other than the one Foundry holds for the session."""
+
+    def __init__(self):
+        super().__init__("mode_mismatch")
+
+
 def require(condition):
     if not condition:
         raise ProtocolError("protocol")

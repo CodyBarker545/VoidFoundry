@@ -111,6 +111,9 @@ class MockAdapter:
                 yield event("tool.completed", call_id=call, status="ok")
             elif "ask" in step:
                 decision = ctx.decide(step["ask"], step.get("details", {}))
+                delivery, ctx.on_delivery = ctx.on_delivery, None
+                if delivery:  # nothing to write: the mock has the decision as soon as it is returned
+                    delivery(decision == "allow")
                 yield event("message.completed", text=f"Request {step['ask']} was {decision}.")
             elif "todo" in step:
                 yield event("plan.updated", items=step["todo"])
