@@ -158,7 +158,10 @@
 .bd-filter button { background: transparent; color: #c9c6d6; border: 0; border-radius: 4px; padding: 4px 8px; font-size: 12px; cursor: pointer; }
 .bd-filter button[aria-pressed="true"] { background: #2b2140; color: #fff; }
 .bd-agent { color: #ffd9a8; background: #3a2a14; border-radius: 4px; padding: 1px 6px; font-size: 11px; white-space: nowrap; }
-.bd-grip { display: inline-flex; align-items: center; color: #8d8aa0; cursor: grab; padding: 0 2px; }
+.bd-grip {
+  display: inline-flex; align-items: center; color: #8d8aa0; cursor: grab; padding: 0 2px;
+  pointer-events: auto; /* as .bd-btn: Excalidraw turns pointer events off for the card (the covered-card rule is more specific) */
+}
 .bd-grip:hover { color: #fff; }
 .bd-grip + .bd-btn, .bd-btn + .bd-btn { margin-left: 4px; }
 .bd-chip { margin: 6px 0 0; padding: 4px 10px; border-radius: 999px; background: #2b2140; color: #e6e1f5; font-size: 12px; width: fit-content; }

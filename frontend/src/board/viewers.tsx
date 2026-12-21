@@ -2,7 +2,7 @@
 import { ModelViewerElement } from "@google/model-viewer";
 import { DiffModeEnum, DiffView } from "@git-diff-view/react";
 import "@git-diff-view/react/styles/diff-view.css";
-import { Component, useCallback, useEffect,useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type DetailedHTMLProps, type HTMLAttributes, type ReactNode, useLayoutEffect } from "react";
 import { createPortal } from "react-dom";
 import {
   Box, ChevronsDown, ChevronsUp, Code, Columns2, FileDiff, FileText, GripVertical, History as HistoryIcon, Image as ImageIcon,
@@ -377,8 +377,15 @@ const AgentBadge = ({ item }: { item: BoardItem }) => (isAgentPost(item) ? <span
 export type LayerOp = "front" | "forward" | "backward" | "back";
 const LAYER_OPS: [LayerOp, string][] = [["front", "Bring to front"], ["forward", "Bring forward"], ["backward", "Send backward"], ["back", "Send to back"]];
 
-/** The layer menu: fixed to the page (the card clips its own overflow). Closes on a pick, Esc or a press elsewhere. */
-function LayerMenu({ at, title, onPick, onClose }: { at: { x: number; y: number }; title: string; onPick: (op: LayerOp) => void; onClose: () => void }) {
+/** The layer menu: fixed to the page (the card clips its own overflow) and kept inside the window. Closes on a pick, Esc or a press elsewhere. */
+export function LayerMenu({ at, title, onPick, onClose }: { at: { x: number; y: number }; title: string; onPick: (op: LayerOp) => void; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState(at);
+  useLayoutEffect(() => {
+    const inside = (from: number, size: number, room: number) => Math.max(8, Math.min(from, room - size - 8));
+    const menu = box.current!;
+    setPlace({ x: inside(at.x, menu.offsetWidth, window.innerWidth), y: inside(at.y, menu.offsetHeight, window.innerHeight) });
+  }, [at.x, at.y]);
   useEffect(() => {
     const away = (e: Event) => { if (!(e.target as HTMLElement | null)?.closest?.(".bd-layer-menu")) onClose(); };
     const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
@@ -387,7 +394,7 @@ function LayerMenu({ at, title, onPick, onClose }: { at: { x: number; y: number 
     return () => { document.removeEventListener("pointerdown", away, true); window.removeEventListener("keydown", key, true); };
   }, [onClose]);
   return createPortal(
-    <div className="bd-layer-menu" role="menu" aria-label={`Layer order of ${title}`} style={{ left: at.x, top: at.y }}
+    <div className="bd-layer-menu" ref={box} role="menu" aria-label={`Layer order of ${title}`} style={{ left: place.x, top: place.y }}
       onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
       {LAYER_OPS.map(([op, label]) => <button key={op} type="button" role="menuitem"
         onClick={() => { onPick(op); onClose(); }}>{op === "front" || op === "forward" ? <ChevronsUp size={12} /> : <ChevronsDown size={12} />}{label}</button>)}
@@ -400,7 +407,7 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
   minimized?: boolean;
   onEditNote?: (text: string) => Promise<void>;
   onEnlarge: () => void; onMinimize: () => void; onClose?: () => void; onSend?: () => void; onHistory?: () => void;
-  /** Change this card's place in the stack; `onFront` is a press on the card (it comes to the front). */
+  /** Change this card's place in the stack; `onFront` is a press on the card (it comes to the front), other than on its layer controls. */
   onLayer?: (op: LayerOp) => void; onFront?: () => void;
 }) {
   const turn = turnLabel(item);
@@ -409,7 +416,11 @@ export function ItemCard({ item, fileUrl, diffUrl = null, compareUrls = null, fr
   const minLabel = (minimized ? "Expand " : "Minimize ") + item.title;
   return (
     <div className={"bd-card" + (fresh ? " bd-fresh" : "") + (minimized ? " bd-minimized" : "")} data-item-id={item.id}
-      onPointerDownCapture={onFront}>
+      onPointerDownCapture={onFront && ((e) => {
+        // A right or middle press, the grip and the layer menu (a portal, but its events pass through here) leave the order alone.
+        if (e.button > 0 || (e.target as Element).closest(".bd-grip, .bd-layer-menu")) return;
+        onFront();
+      })}>
       <div className="bd-titlebar" title={itemPath(item)}
         onContextMenu={onLayer ? (e) => { e.preventDefault(); setMenu({ x: e.clientX, y: e.clientY }); } : undefined}>
         <span className="bd-kind-icon" aria-hidden="true">{KIND_ICON[item.kind]}</span>

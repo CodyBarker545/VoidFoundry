@@ -14,7 +14,7 @@ import {
   type BoardData, type BoardItem, type ClosedRow, type ItemPatch, type Viewport,
 } from "./api";
 import { deliver, referenceText, useReferenceBridge, type BoardReference } from "../shell/reference";
-import { documentType, EnlargedItem, ItemCard, KIND_ICON, type LayerOp } from "./viewers";
+import { documentType, EnlargedItem, ItemCard, KIND_ICON, LayerMenu, type LayerOp } from "./viewers";
 import { HistoryLayout } from "./History";
 import "./board.css";
 
@@ -494,6 +494,9 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     bump();
   }
 
+  const moveLayerRef = useRef(moveLayer);
+  moveLayerRef.current = moveLayer;
+
   /** A press on a card (or its selection) brings it to the front; a press on the top card does nothing. Deferred so it never runs inside a pointer handler. */
   const frontPending = useRef(false);
   function bringToFront(id: string) {
@@ -860,17 +863,47 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
     }, 0);
   }, []);
 
-  // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
-  const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
+  /** The topmost card at a point of the window, from the scene (Excalidraw's canvas takes the pointer there, not the card). */
+  const cardAt = useCallback((clientX: number, clientY: number) => {
     const board = apiRef.current;
-    if (!board) return;
-    const target = e.target as HTMLElement;
-    if (!(target instanceof HTMLCanvasElement) && !target.closest(".bd-titlebar")) return;
-    const { x, y } = viewportCoordsToSceneCoords({ clientX: e.clientX, clientY: e.clientY }, board.getAppState());
+    if (!board) return undefined;
+    const { x, y } = viewportCoordsToSceneCoords({ clientX, clientY }, board.getAppState());
     const hit = [...board.getSceneElements()].reverse().find((el) =>
       isCard(el) && x >= el.x && x <= el.x + el.width && y >= el.y && y <= el.y + el.height);
-    const id = hit && itemIdOf(hit.link);
-    const found = id ? items.current.get(id) : undefined;
+    return hit && items.current.get(itemIdOf(hit.link)!);
+  }, []);
+
+  // A right-click on a card opens its layer menu: Excalidraw's own menu orders elements, but the board owns the order of cards.
+  const [cardMenu, setCardMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const closeCardMenu = useCallback(() => setCardMenu(null), []);
+  const onContextMenuCapture = useCallback((e: React.MouseEvent) => {
+    if (!(e.target instanceof HTMLCanvasElement)) return;
+    const found = cardAt(e.clientX, e.clientY);
+    if (!found) return; // empty board or a drawing: Excalidraw's menu
+    e.preventDefault(); e.stopPropagation();
+    setCardMenu({ id: found.id, x: e.clientX, y: e.clientY });
+  }, [cardAt]);
+
+  // Excalidraw's layer shortcuts (ctrl or cmd with [ and ]; all the way with shift, or alt on a Mac) act on the one selected card.
+  const onKeyDownCapture = useCallback((e: React.KeyboardEvent) => {
+    const board = apiRef.current;
+    const step = e.code === "BracketLeft" ? -1 : e.code === "BracketRight" ? 1 : 0;
+    if (!board || !step || !(e.ctrlKey || e.metaKey) || (e.target as Element).closest("input, textarea, [contenteditable]")) return;
+    const selected = board.getAppState().selectedElementIds ?? {};
+    const chosen = board.getSceneElements().filter((el) => selected[el.id]);
+    const id = chosen.length === 1 ? itemIdOf(chosen[0].link) : null; // drawings or several elements: left to Excalidraw
+    if (!id) return;
+    e.preventDefault(); e.stopPropagation();
+    const far = e.shiftKey || (e.metaKey && e.altKey);
+    moveLayerRef.current(id, step < 0 ? (far ? "back" : "backward") : (far ? "front" : "forward"));
+  }, []);
+
+  // Double-click on a card (canvas or title bar) enlarges it; hit-tested here so it works however Excalidraw has the card active.
+  const onDoubleClickCapture = useCallback((e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
+    if (!(target instanceof HTMLCanvasElement) && !target.closest(".bd-titlebar")) return;
+    const found = cardAt(e.clientX, e.clientY);
+    const id = found?.id;
     if (id && found) {
       e.stopPropagation();
       if (isMinimized(found)) { toggleMinimized(id); return; } // a collapsed card opens back up
@@ -908,10 +941,11 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
   const all = [...items.current.values()];
   const hiddenItems = all.filter((i) => i.hidden);
   const enlarged = enlargedId ? items.current.get(enlargedId) : undefined;
+  const menuItem = cardMenu ? items.current.get(cardMenu.id) : undefined;
 
   return (
     <div className={toolsOpen ? "bd-root bd-tools-open" : "bd-root"} ref={rootRef} onDoubleClickCapture={onDoubleClickCapture}
-      onPointerDownCapture={onPointerDownCapture}
+      onPointerDownCapture={onPointerDownCapture} onContextMenuCapture={onContextMenuCapture} onKeyDownCapture={onKeyDownCapture}
       onDragOverCapture={(e) => { if (hasFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
       onDropCapture={(e) => {
         if (!hasFiles(e)) return;
@@ -985,6 +1019,7 @@ function Scene({ projectId, sessionId, data, reload, live, refresh }: {
           ? <p key={t.id} className="bd-chip bd-toast" role="status">{t.text} <button type="button" className="bd-control" onClick={t.undo}>Undo</button></p>
           : <p key={t.id} className="bd-problem bd-toast" role="alert">{t.text}</p>)}
       </div>
+      {cardMenu && menuItem && <LayerMenu at={cardMenu} title={menuItem.title} onPick={(op) => moveLayer(menuItem.id, op)} onClose={closeCardMenu} />}
       {enlarged && <EnlargedItem item={enlarged} fileUrl={fileUrl(enlarged)} diffUrl={diffUrl(enlarged)} compareUrls={compareUrls(enlarged)} onClose={() => setEnlargedId(null)}
         onHistory={() => setHistoryOpen((o) => !o)}
         wrap={historyOpen ? (body) => <HistoryLayout key={enlarged.id} item={enlarged} projectId={projectId} sessionId={sessionId}

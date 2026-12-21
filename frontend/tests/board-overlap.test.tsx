@@ -8,7 +8,7 @@ import { act, cleanup, configure, fireEvent, render, screen, waitFor } from "@te
 // scene's geometry and order alone (no pointer event is involved: an iframe never reports the pointer). jsdom does no hit-testing, so
 // what is checked is the clip, not the browser's pointer routing. Same thin Excalidraw fake as board-close.test.tsx.
 const h = vi.hoisted(() => ({
-  ready: false, props: null as any, els: [] as any[], force: () => {},
+  ready: false, props: null as any, els: [] as any[], force: () => {}, nativeMenus: 0,
   app: { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 },
 }));
 vi.mock("@excalidraw/excalidraw", async () => {
@@ -28,6 +28,7 @@ vi.mock("@excalidraw/excalidraw", async () => {
     React.useEffect(() => { props.excalidrawAPI(api()); props.onChange(h.els, h.app); h.ready = true; }, []);
     return <div data-testid="canvas">
       {h.els.filter((e: any) => !e.isDeleted && e.link).map((e: any) => <div key={e.id}>{props.renderEmbeddable(e)}</div>)}
+      <canvas data-testid="drawing" onContextMenu={() => { h.nativeMenus++; }} />
       {props.children}
     </div>;
   };
@@ -250,4 +251,92 @@ test("while a press that began on the canvas is held, the board is marked so car
   press(card("low").querySelector(".bd-body")!); // a press inside a card is the card's own
   expect(held()).toBe(false);
   expect(readFileSync("src/board/board.css", "utf8")).toContain(".bd-root[data-pressing] .bd-card iframe { pointer-events: none; }");
+});
+
+const drawing = () => screen.getByTestId("drawing");
+const choose = async (name: string) => {
+  const entry = await screen.findByRole("menuitem", { name });
+  press(entry);
+  await tick();
+  fireEvent.click(entry);
+  await tick();
+};
+const three = () => [note("a", 10, 0), note("b", 60, 1), note("c", 110, 2)];
+
+test("the grip takes the pointer unless the whole card is covered", () => {
+  const css = readFileSync("src/board/board.css", "utf8");
+  expect(css).toMatch(/^\.bd-grip \{[^}]*pointer-events: auto;/m);
+  expect(css).toContain(".bd-card[data-covered-whole] .bd-grip { pointer-events: none; }"); // more specific, so it still wins
+});
+
+test("using the grip and the layer menu does not bring the card forward first", async () => {
+  open = three();
+  await mount();
+  press(card("b").querySelector(".bd-grip svg")!);
+  await tick();
+  expect(order()).toEqual(["a", "b", "c"]);
+  fireEvent.click(card("b").querySelector(".bd-grip")!);
+  await choose("Send backward");
+  expect(order()).toEqual(["b", "a", "c"]); // one below where it was
+  fireEvent(card("a").querySelector(".bd-titlebar")!, new MouseEvent("pointerdown", { bubbles: true, button: 2 }));
+  await tick();
+  expect(order()).toEqual(["b", "a", "c"]);
+});
+
+test("a right-click on a card opens that card's layer menu instead of the drawing surface's", async () => {
+  open = three();
+  await mount();
+  h.nativeMenus = 0;
+  expect(fireEvent.contextMenu(drawing(), { clientX: 900, clientY: 500 })).toBe(true); // empty board: Excalidraw's own
+  expect(h.nativeMenus).toBe(1);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(fireEvent.contextMenu(drawing(), { clientX: 80, clientY: 30 })).toBe(false); // a and b are here: b is on top
+  expect(h.nativeMenus).toBe(1);
+  const menu = await screen.findByRole("menu", { name: "Layer order of b title" });
+  expect(menu.parentElement).toBe(document.body); // nothing on the board can clip or cover it
+  expect(order()).toEqual(["a", "b", "c"]);
+  await choose("Send backward");
+  expect(order()).toEqual(["b", "a", "c"]);
+  expect(screen.queryByRole("menu")).toBeNull();
+  for (const close of [() => fireEvent.keyDown(window, { key: "Escape" }), () => press(drawing(), 900, 500)]) {
+    fireEvent.contextMenu(drawing(), { clientX: 80, clientY: 30 });
+    await screen.findByRole("menu");
+    close();
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  }
+});
+
+test("the layer menu is kept inside the window", async () => {
+  open = [note("low", 800, 0)];
+  await mount();
+  const size = [vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(160),
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(120)];
+  try {
+    fireEvent.contextMenu(drawing(), { clientX: window.innerWidth - 4, clientY: 219 });
+    const menu = await screen.findByRole("menu");
+    expect(menu.style.left).toBe(window.innerWidth - 168 + "px");
+    expect(menu.style.top).toBe("219px");
+  } finally {
+    size.forEach((s) => s.mockRestore());
+  }
+});
+
+test("Excalidraw's layer shortcuts move the selected card", async () => {
+  open = three();
+  await mount();
+  try {
+    await select("b");
+    await waitFor(() => expect(order()).toEqual(["a", "c", "b"]));
+    const keys: [string, boolean, string[]][] = [["BracketLeft", false, ["a", "b", "c"]], ["BracketRight", false, ["a", "c", "b"]],
+      ["BracketLeft", true, ["b", "a", "c"]], ["BracketRight", true, ["a", "c", "b"]]];
+    for (const [code, shiftKey, want] of keys) {
+      expect(fireEvent.keyDown(drawing(), { code, shiftKey, ctrlKey: true })).toBe(false); // handled here, not by Excalidraw
+      await tick();
+      expect(order()).toEqual(want);
+    }
+    await select();
+    expect(fireEvent.keyDown(drawing(), { code: "BracketLeft", ctrlKey: true })).toBe(true); // no card selected: Excalidraw's
+  } finally {
+    h.app = { scrollX: 0, scrollY: 0, zoom: { value: 1 }, width: 1000, height: 600 };
+  }
 });
