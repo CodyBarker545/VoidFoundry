@@ -17,6 +17,17 @@ class ProtocolError(ValueError):
     """Fixed categories only. Never propagate a raw frame or provider error."""
 
 
+class ModeMismatch(ProtocolError):
+    """The CLI reported a permission mode other than the one Foundry holds for the session."""
+
+    def __init__(self):
+        super().__init__("mode_mismatch")
+
+
+class InputTooLarge(ProtocolError):
+    """The operator's message does not fit in one frame: refused before the turn starts."""
+
+
 def require(condition):
     if not condition:
         raise ProtocolError("protocol")

@@ -39,6 +39,8 @@ Decision = Literal["allow", "deny"]
 MAX_TEXT = 8000
 MAX_ITEMS = 100
 MAX_DEPTH = 4
+# Screening is linear and stops here (one provider frame), far past the MAX_TEXT cut.
+SCREEN_LIMIT = 1024 * 1024
 REDACTED = "[redacted: credential value]"
 
 
@@ -47,8 +49,10 @@ def bounded(value: Any, depth: int = 0) -> Any:
     if depth > MAX_DEPTH:
         return "[truncated]"
     if isinstance(value, str):
-        text = value if len(value) <= MAX_TEXT else value[:MAX_TEXT] + "[truncated]"
-        return REDACTED if find_secret(text) else text
+        # Screen before cutting: a credential straddling the cut must not be stored in part.
+        if find_secret(value[:SCREEN_LIMIT]):
+            return REDACTED
+        return value if len(value) <= MAX_TEXT else value[:MAX_TEXT] + "[truncated]"
     if isinstance(value, bool) or value is None or isinstance(value, (int, float)):
         return value
     if isinstance(value, dict):

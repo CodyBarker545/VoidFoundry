@@ -33,6 +33,10 @@ class SessionContext:
     # A reason the session manager sets with a deny, for the one request that wants it spoken back to
     # the agent (ExitPlanMode: "keep planning" and its note). Read once by the adapter, then cleared.
     deny_message: str | None = None
+    # Set by the session manager with an allow whose effect must wait until the CLI has it. The adapter
+    # takes it once and reports: True, the allow was written; False, a deny was written instead; None,
+    # the write failed or the process is gone, so what the CLI received is unknown.
+    on_delivery: Callable[[bool | None], None] | None = None
 
 
 class Adapter(Protocol):

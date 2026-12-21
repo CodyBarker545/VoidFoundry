@@ -21,7 +21,7 @@ from ..secretscan import find_secret
 from ..worker import MAX_LINE
 from .base import EFFORTS, SessionContext
 from .claude import IMAGES
-from .wire import ProtocolError, Wire, counts, encode_frame, frame, identifier, model_name, relative, require, string
+from .wire import InputTooLarge, ProtocolError, Wire, counts, encode_frame, frame, identifier, model_name, relative, require, string
 
 
 def failure(error):
@@ -54,6 +54,38 @@ def _line(value: str, limit: int = 200) -> str:
     """One bounded plain line from provider text, or "" when it looks like it holds a credential."""
     text = " ".join("".join(c if c.isprintable() else " " for c in value).split())
     return "" if find_secret(text) else text[:limit]
+
+
+def holds_secret(value) -> bool:
+    """Screen every string in decoded arguments as written: JSON escaping can hide a quoted credential."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if find_secret(item):
+                return True
+        elif isinstance(item, dict):
+            stack.extend(item)
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return False
+
+
+def widening(params) -> list[str]:
+    """What "accept" would grant beyond what the approval card shows, in fixed words: never request content."""
+    words = []
+    extra = params.get("additionalPermissions")
+    if extra is not None:
+        if isinstance(extra, dict):
+            words = [word for key, word in (("network", "network access"), ("fileSystem", "file access"))
+                     if extra.get(key) is not None]
+        words = words or ["additional permissions"]
+    if params.get("networkApprovalContext") is not None and "network access" not in words:
+        words.append("network access")
+    if params.get("grantRoot") is not None:
+        words.append("write access under another folder for the rest of the session")
+    return words
 
 
 BOARD_NAMESPACE = "void_foundry_board"
@@ -314,6 +346,11 @@ class CodexAdapter(Wire):
             if ctx.local:
                 yield event("session.cli", provider=self.name, version=version,
                             verified=version == self.version, fixture_version=self.version)
+            if ctx.local and not self.dynamic_board:
+                found = re.search(r"/(\d[0-9A-Za-z_.+-]*)", agent)
+                yield event("session.warning", code="board_tool_off", text=(
+                    f"The board tool is off: it needs Codex CLI {BOARD_CLI_VERSION}, "
+                    f"found {(found and _line(found[1], 40)) or 'an unknown version'}."))
         except Exception:
             self.abort()
             raise
@@ -345,19 +382,26 @@ class CodexAdapter(Wire):
             return event("provider.other", method=method, denied=True)
         item = identifier(params["itemId"])
         details = {"call_id": item}
+        if wider := widening(params):
+            # No card: "accept" would grant more than it can show, so an Allow could not be honoured.
+            self.files.pop(item, None)
+            command = params.get("command")
+            if isinstance(command, str) and len(command) <= 4000 and is_push(command) and not find_secret(command):
+                # The platform declines a push by itself; asking keeps the attempt on record.
+                ctx.decide("command", dict(details, command=command, push=True))
+            self.write({"id": request, "result": {"decision": "decline"}})
+            return event("session.warning", code="approval_declined",
+                         text="Declined a Codex approval request: it also asked for " + " and ".join(wider) + ".")
         if method == "item/fileChange/requestApproval":
             kind = "file_change"
             paths = [c["path"] for c in self.files.pop(item, [])]
-            # grantRoot is broader than an item. Neither it nor prose establishes scope.
-            if params.get("grantRoot") is not None or len(paths) > 100:
+            if len(paths) > 100:
                 paths = []
             details["paths"] = paths
             try:
                 eligible = bool(paths) and all(not find_secret(p) and normalize(p) == p for p in paths)
             except ValueError:
                 eligible = False
-        elif params.get("networkApprovalContext") is not None:
-            kind, eligible = "network", False
         else:
             kind = "command"
             command = params.get("command")
@@ -425,7 +469,8 @@ class CodexAdapter(Wire):
                 and params.get("namespace") == BOARD_NAMESPACE and tool in board_mcp.TOOLS):
             try:
                 call = identifier(call)
-                if call not in self.board_calls and not find_secret(json.dumps(args, ensure_ascii=False)):
+                if (call not in self.board_calls and not holds_secret(args)
+                        and not find_secret(json.dumps(args, ensure_ascii=False))):
                     fields = board_mcp.validate_call(tool, args)
             except ValueError:
                 pass
@@ -445,7 +490,10 @@ class CodexAdapter(Wire):
             self.board_calls.clear()
 
     def validate_turn_input(self, ctx, text):
-        encode_frame(dict(id=self.sequence + 1, method="turn/start", params=self.turn_params(ctx, text)))
+        data = dict(id=self.sequence + 1, method="turn/start", params=self.turn_params(ctx, text))
+        if len(json.dumps(data, separators=(",", ":"))) > MAX_LINE:
+            raise InputTooLarge("protocol")
+        encode_frame(data)
 
     def turn_params(self, ctx, text):
         params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}

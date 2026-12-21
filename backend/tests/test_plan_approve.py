@@ -1,13 +1,18 @@
 """T-PLAN-APPROVE: Claude's ExitPlanMode becomes an approval card; approving it leaves Plan mode."""
 import json
+import queue
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.app import main
+from backend.app import audit, main
 from backend.app.adapters.claude import ClaudeAdapter, MAX_PLAN
 from backend.app.adapters.mock import MockAdapter
 from backend.app.execution import OPERATOR
+from backend.app.sessions import SessionManager
 from backend.tests.test_adapters import setup
 from backend.tests.test_local import lo  # noqa: F401 - fixture
 from backend.tests.test_orchestration import HEADERS
@@ -170,3 +175,242 @@ def test_allow_for_session_on_a_plan_is_a_single_approval_and_a_secret_note_is_r
                                json={"decision": "allow_session"}).status_code == 200
             sends[0].result(timeout=10)
         assert client.get(url).json()["mode"] == "ask"
+
+
+# ---------------------------------------------------------------- delivery (T-PLAN-DELIVERY)
+# The real ClaudeAdapter against a synthetic CLI process: what the session records must follow what
+# was actually written to that process and what it reports afterwards. No CLI and no model runs.
+
+class FakeCli:
+    """Plays: init, ExitPlanMode request, then (after an allow) an Edit request and the result."""
+
+    def __init__(self, argv, plan_write="ok", after_allow=None, init_modes=("plan", "default")):
+        self.session = argv[argv.index("--session-id") + 1]
+        self.plan_write, self.after_allow, self.init_modes = plan_write, after_allow, list(init_modes)
+        self.queue, self.sent, self.exit, self.turns, self.root = queue.Queue(), [], None, 0, ""
+
+    def push(self, **msg):
+        self.queue.put(json.dumps(msg))
+
+    def ask(self, key, tool, data):
+        self.push(type="control_request", request_id=key, request=dict(
+            subtype="can_use_tool", tool_name=tool, input=data, tool_use_id="toolu_" + key))
+
+    def done(self):
+        self.push(type="result", subtype="success", is_error=False, session_id=self.session, stop_reason="end_turn")
+
+    def send(self, line):
+        msg = json.loads(line)
+        self.sent.append(msg)
+        if msg["type"] == "control_request":
+            self.push(type="control_response", response=dict(
+                subtype="success", request_id=msg["request_id"], response={}))
+            if msg["request"]["subtype"] == "interrupt":
+                self.done()
+        elif msg["type"] == "user":
+            mode = self.init_modes[min(self.turns, len(self.init_modes) - 1)]
+            self.turns += 1
+            self.push(type="system", subtype="init", session_id=self.session, permissionMode=mode)
+            if self.turns == 1:
+                self.ask("plan", "ExitPlanMode", {"plan": PLAN})
+            else:
+                self.done()
+        elif msg["response"]["request_id"] == "plan" and msg["response"]["response"]["behavior"] == "allow":
+            if self.plan_write == "error":
+                raise BrokenPipeError("synthetic")
+            if self.plan_write == "dies":
+                self.exit = 1
+                self.queue.put(None)
+                return
+            if self.after_allow:
+                self.push(type="system", subtype="status", status=None, permissionMode=self.after_allow,
+                          session_id=self.session)
+            self.ask("edit", "Edit", {"file_path": self.root + "/src/taunt.py"})
+        else:
+            self.done()
+
+    def lines(self, cancel, deadline):
+        while True:
+            if cancel.is_set():
+                raise InterruptedError
+            if time.monotonic() > deadline:
+                raise TimeoutError
+            try:
+                line = self.queue.get(timeout=0.02)
+            except queue.Empty:
+                continue
+            if line is None:
+                return
+            yield line
+
+    def answers(self):
+        return {m["response"]["request_id"]: m["response"]["response"]["behavior"]
+                for m in self.sent if m["type"] == "control_response"}
+
+    def poll(self):
+        return self.exit
+
+    def finish(self):
+        return self.exit or 0
+
+    def kill(self):
+        pass
+
+
+class SyntheticClaude(ClaudeAdapter):
+    real = False  # no model behind it, so no call budget is spent
+
+
+@contextmanager
+def claude_session(lo, monkeypatch, ceiling="ask", **cli):  # noqa: F811
+    """A Plan-mode session whose first turn is waiting on the plan card."""
+    planning(lo, monkeypatch, ceiling=ceiling)  # the environment and the catalog
+    app = main.create(lo.engine, {}, adapters={"mock": SyntheticClaude}, local_worker=lo.local)
+    made = []
+
+    def spawn(ref, argv):
+        made.append(FakeCli(argv, **cli))
+        made[-1].root = ref.path.replace("\\", "/")
+        return made[-1]
+
+    monkeypatch.setattr(lo.local, "spawn", spawn)
+    with TestClient(app, base_url="http://localhost", headers=HEADERS) as client:
+        url, _ = create(client, f"/api/projects/{lo.pid}/sessions", mode="plan")
+        with hanging_sends(client, [url]) as (pool, sends):
+            sends.append(pool.submit(client.post, url + "/messages", json={"text": "Plan it"}))
+            card = wait_card(client, url, "mode_change")
+            yield Card(client, url, made[0], sends[0], card)
+
+
+def wait_card(client, url, kind):
+    return wait_for(lambda: next((e["data"] for e in client.get(url + "/events").json()["events"]
+                                  if e["kind"] == "approval.requested" and e["data"]["kind"] == kind), None))
+
+
+@dataclass
+class Card:
+    client: TestClient
+    url: str
+    cli: FakeCli
+    sending: object
+    request: dict
+
+    def answer(self, request=None):
+        key = (request or self.request)["request_id"]
+        assert self.client.post(self.url + "/approvals/" + key, json={"decision": "allow"}).status_code == 200
+
+    def outcome(self):
+        return self.sending.result(timeout=10).json()["outcome"]
+
+    def events(self, kind):
+        return [e["data"] for e in self.client.get(self.url + "/events").json()["events"] if e["kind"] == kind]
+
+    def mode(self):
+        return self.client.get(self.url).json()["mode"]
+
+    def again(self):
+        return self.client.post(self.url + "/messages", json={"text": "Next"})
+
+
+def assert_not_applied(card, reason):
+    assert card.mode() == "plan" and card.events("settings.changed") == []
+    assert audit_rows(card.client, "workbench.plan_approved") == []
+    [row] = audit_rows(card.client, "workbench.plan_approve_failed")
+    assert row["data"]["mode"] == "plan" and row["data"]["reason"] == reason and PLAN not in json.dumps(row)
+    assert "plan_approve_failed" in [w["code"] for w in card.events("session.warning")]
+
+
+def assert_refused_next_turn(card):
+    turns = card.cli.turns
+    reply = card.again()
+    assert reply.status_code >= 400 and "End this session" in reply.text and card.cli.turns == turns
+
+
+def test_a_delivered_approval_ends_in_ask_and_the_very_next_edit_is_eligible(lo, monkeypatch):  # noqa: F811
+    with claude_session(lo, monkeypatch, after_allow="default") as card:
+        card.answer()
+        edit = wait_card(card.client, card.url, "file_change")
+        assert card.mode() == "ask"  # applied before the CLI's next request was read
+        card.answer(edit)
+        assert card.outcome() == "completed" and card.cli.answers() == {"plan": "allow", "edit": "allow"}
+        kinds = [e["kind"] for e in card.client.get(card.url + "/events").json()["events"]]
+        assert kinds.index("approval.resolved") < kinds.index("settings.changed")
+        assert len(audit_rows(card.client, "workbench.plan_approved")) == 1
+        assert card.again().json()["outcome"] == "completed"
+
+
+@pytest.mark.parametrize("plan_write", ["error", "dies"])
+def test_an_allow_that_never_reaches_the_cli_leaves_plan_and_stops_the_session(lo, monkeypatch, plan_write):  # noqa: F811
+    with claude_session(lo, monkeypatch, plan_write=plan_write) as card:
+        card.answer()
+        assert card.outcome() == "failed"
+        assert_not_applied(card, "delivery_unknown")
+        assert_refused_next_turn(card)
+
+
+def test_a_cancel_between_the_decision_and_the_write_leaves_plan(lo, monkeypatch):  # noqa: F811
+    decide = SessionManager._decide
+
+    def cancel_after(manager, sid, kind, details):
+        decision = decide(manager, sid, kind, details)
+        manager.live[sid].ctx.cancel.set()
+        return decision
+
+    monkeypatch.setattr(SessionManager, "_decide", cancel_after)
+    with claude_session(lo, monkeypatch) as card:
+        card.answer()
+        assert card.outcome() == "interrupted" and card.cli.answers() == {"plan": "deny"}
+        assert_not_applied(card, "cancelled")
+
+
+@pytest.mark.parametrize("cli", [dict(after_allow="plan"), dict(init_modes=("plan", "plan"))],
+                         ids=["status", "next-init"])
+def test_a_cli_that_reports_another_mode_stops_the_session(lo, monkeypatch, cli):  # noqa: F811
+    with claude_session(lo, monkeypatch, **cli) as card:
+        card.answer()
+        if "init_modes" in cli:
+            card.answer(wait_card(card.client, card.url, "file_change"))
+            assert card.outcome() == "completed"
+            assert card.again().json()["outcome"] == "failed"
+        else:
+            assert card.outcome() == "failed"
+        assert card.events("turn.failed")[-1]["error"] == "mode_mismatch"
+        assert "mode_mismatch" in [w["code"] for w in card.events("session.warning")]
+        assert len(audit_rows(card.client, "workbench.mode_mismatch")) == 1
+        assert_refused_next_turn(card)
+
+
+def test_a_ceiling_lowered_to_plan_while_the_card_is_open_refuses_approve(lo, monkeypatch):  # noqa: F811
+    with claude_session(lo, monkeypatch) as card:
+        card.client.app.state.active[lo.pid] = lo.make(mode_ceiling="plan")
+        card.answer()
+        assert card.outcome() == "completed" and card.cli.answers()["plan"] == "deny"
+        [resolved] = card.events("approval.resolved")
+        assert resolved["decided_by"] == "platform" and "operator ceiling" in resolved["reason"]
+        assert card.mode() == "plan"
+
+
+def test_an_approval_takes_the_current_policy_so_the_next_turn_is_accepted(lo, monkeypatch):  # noqa: F811
+    with claude_session(lo, monkeypatch, ceiling="auto") as card:
+        card.client.app.state.active[lo.pid] = lo.make(mode_ceiling="ask")
+        card.answer()
+        card.answer(wait_card(card.client, card.url, "file_change"))
+        assert card.outcome() == "completed" and card.mode() == "ask"
+        reply = card.again()
+        assert reply.status_code == 200 and reply.json()["outcome"] == "completed", reply.text
+
+
+def test_a_delivered_allow_that_cannot_be_recorded_stops_the_session(lo, monkeypatch):  # noqa: F811
+    record = audit.record
+
+    def failing(s, *, action, **kwargs):
+        if action == "workbench.plan_approved":
+            raise RuntimeError("synthetic storage failure")
+        return record(s, action=action, **kwargs)
+
+    monkeypatch.setattr(audit, "record", failing)
+    with claude_session(lo, monkeypatch) as card:
+        card.answer()
+        assert card.outcome() == "failed" and card.mode() == "plan"
+        assert card.events("settings.changed") == []
+        assert_refused_next_turn(card)

@@ -26,6 +26,7 @@ patch hash of its diff against the session base, the merge target and its tip, t
 and the profile version. For projects with a `validation` section, merge and integration need a
 current approval, re-checked here at merge time.
 """
+import functools
 import json
 import logging
 import re
@@ -42,6 +43,7 @@ from . import database as db
 from . import assets, attachments, audit, exitgate
 from .adapters.acp import AcpAdapter
 from .adapters.base import EFFORTS, Adapter, SessionContext, standard_models
+from .adapters.wire import InputTooLarge
 from .events import event
 from .execution import CONTRACT_POLICY_CHANGED, OPERATOR, TaskContract, policy_hash
 from .gitsafe import GitError, head
@@ -479,30 +481,83 @@ class SessionManager:
         self._update(sid, state="failed", error=error, ended_at=db.now())
 
     # ------------------------------------------------------------ approvals
-    def _plan_exit_refusal(self, sid, live) -> str | None:
-        """Why this session may not leave Plan mode right now, judged against the CURRENT project policy
-        (like change_settings), or None. Leaving Plan mode lands in `ask`, the CLI's default."""
+    def _plan_exit_check(self, sid, live) -> tuple[str | None, tuple[str, tuple[str, ...]] | None]:
+        """(why this session may not leave Plan mode right now, or None; the CURRENT project policy's
+        mode ceiling and allowed models when it may). Leaving Plan mode lands in `ask`, the CLI's default."""
         row = self.row(sid)
         if live.ctx.cancel.is_set():
-            return "the session is being cancelled"
+            return "the session is being cancelled", None
         if row is None or live.ctx.mode != "plan" or row.mode != "plan":
-            return "the session is not in Plan mode"
+            return "the session is not in Plan mode", None
         current = self.projects.get(row.project_id) if self.has_project_catalog else live.spec
         if current is None:
-            return "the session project is no longer active"
+            return "the session project is no longer active", None
         try:
-            self._human_authority(live, current, row.provider, live.ctx.model, "ask")
+            allowed = self._human_authority(live, current, row.provider, live.ctx.model, "ask")
         except SessionError as exc:
-            return exc.detail or "project policy does not allow leaving Plan mode"
-        return None
+            return exc.detail or "project policy does not allow leaving Plan mode", None
+        return None, (current.execution.mode_ceiling, allowed)
+
+    def _plan_delivery(self, sid, live, request_id, plan_chars, authority, delivered: bool | None) -> None:
+        """The adapter's report on an approved plan's allow. Only a written allow moves the session to
+        `ask`: the CLI leaves Plan mode for `default` when it gets it. It runs on the adapter's thread
+        before the CLI's next request is read, so that request already sees `ask`."""
+        if delivered:
+            try:
+                with Session(self.engine) as s, s.begin():
+                    agent = s.get(db.AgentSession, sid)
+                    self._update(sid, transaction=s, mode="ask")
+                    self._record(sid, event("settings.changed", model=agent.model, effort=agent.effort,
+                                            mode="ask"), s)
+                    audit.record(s, action="workbench.plan_approved", actor=OPERATOR, project_id=agent.project_id,
+                                 subject_type="session", subject_id=sid,
+                                 data=dict(request_id=request_id, mode="ask", previous="plan",
+                                           plan_chars=plan_chars))
+            except Exception:
+                # The CLI has left Plan mode and Foundry could not record it: no further turn.
+                live.settings_desynchronized = live.failed_turn = True
+                live.grants.clear()
+                raise
+            live.ctx.mode = "ask"
+            live.ctx.mode_ceiling, live.ctx.allowed_models = authority
+            live.grants.clear()
+            return
+        unknown = delivered is None
+        if unknown:  # part of the allow may have reached the CLI: this process takes no more turns
+            live.settings_desynchronized = live.failed_turn = True
+            live.grants.clear()
+        text = ("The plan approval may not have reached Claude, so the session stays in Plan mode here. "
+                "End this session and start a new one." if unknown else
+                "The plan approval was not sent to Claude because the turn was cancelled. "
+                "The session stays in Plan mode.")
+        row = self.row(sid)
+        with Session(self.engine) as s, s.begin():
+            self._record(sid, event("session.warning", code="plan_approve_failed", text=text), s)
+            audit.record(s, action="workbench.plan_approve_failed", actor=PLATFORM, project_id=row.project_id,
+                         subject_type="session", subject_id=sid,
+                         data=dict(request_id=request_id, mode="plan",
+                                   reason="delivery_unknown" if unknown else "cancelled"))
+
+    def _mode_mismatch(self, sid, live) -> None:
+        """The CLI reports another permission mode than the session's: stop using this process."""
+        live.settings_desynchronized = live.failed_turn = True
+        live.grants.clear()
+        row = self.row(sid)
+        with Session(self.engine) as s, s.begin():
+            self._record(sid, event("session.warning", code="mode_mismatch",
+                                    text="Claude reports a different permission mode than this session. "
+                                         "The session was stopped: end it and start a new one."), s)
+            audit.record(s, action="workbench.mode_mismatch", actor=PLATFORM, project_id=row.project_id,
+                         subject_type="session", subject_id=sid, data=dict(mode=row.mode))
 
     def _decide(self, sid, kind, details) -> str:
         live = self.live[sid]
+        live.ctx.on_delivery = None
         if kind == "file_change":
             live.write_attempts += 1
         plan_exit = _plan_exit(kind, details) and live.driver == "human"
         if plan_exit and "blocked" not in details:
-            refusal = self._plan_exit_refusal(sid, live)
+            refusal, _ = self._plan_exit_check(sid, live)
             if refusal:  # the card is still shown, with Approve off and the reason
                 details = {**details, "blocked": refusal[:200]}
         request_id = str(uuid.uuid4())
@@ -540,7 +595,8 @@ class SessionManager:
         if plan_exit:
             if decision == "allow":
                 # Re-checked now: the policy, the mode or a cancel may have changed while the card was open.
-                refusal = details.get("blocked") or self._plan_exit_refusal(sid, live)
+                refusal, authority = ((details["blocked"], None) if "blocked" in details
+                                      else self._plan_exit_check(sid, live))
                 if refusal:
                     decision, decided_by, reason = "deny", PLATFORM, refusal[:200]
                     live.ctx.deny_message = f"Denied: {refusal[:200]}"
@@ -554,24 +610,12 @@ class SessionManager:
             if decision == "deny":
                 s.execute(update(db.AgentSession).where(db.AgentSession.id == sid)
                           .values(denials=db.AgentSession.denials + 1))
-            resolved = event("approval.resolved", request_id=request_id, decision=decision,
-                             decided_by=decided_by, reason=reason)
-            if leave_plan:
-                # The mode follows the CLI, which leaves Plan mode for `default` (Foundry's `ask`) when the
-                # approved ExitPlanMode is allowed. Row, settings event and audit commit together.
-                agent = s.get(db.AgentSession, sid)
-                self._update(sid, transaction=s, mode="ask")
-                self._record(sid, resolved, s)
-                self._record(sid, event("settings.changed", model=agent.model, effort=agent.effort, mode="ask"), s)
-                audit.record(s, action="workbench.plan_approved", actor=OPERATOR, project_id=agent.project_id,
-                             subject_type="session", subject_id=sid,
-                             data=dict(request_id=request_id, mode="ask", previous="plan",
-                                       plan_chars=len(str(details.get("plan", "")))))
+        # The decision is recorded now; a plan's mode change waits for the adapter's delivery report.
+        self._record(sid, event("approval.resolved", request_id=request_id, decision=decision,
+                                decided_by=decided_by, reason=reason))
         if leave_plan:
-            live.ctx.mode = "ask"
-            live.grants.clear()
-        else:
-            self._record(sid, resolved)
+            live.ctx.on_delivery = functools.partial(self._plan_delivery, sid, live, request_id,
+                                                     len(str(details.get("plan", ""))), authority)
         return decision
 
     def resolve(self, sid: str, request_id: str, decision: str, decided_by: str = OPERATOR,
@@ -668,23 +712,33 @@ class SessionManager:
             raise SessionError("time", "session time limit reached")
         images = self._images(sid, live, list(attachment_ids)) if attachment_ids else []
         clear = getattr(live.adapter, "clear_images", lambda: None)
-        input_failed = False
-        try:  # Validate the complete input before spending a model call.
+        try:  # An unsendable message is refused before the turn counts or a model call is spent.
             for image in images:
                 live.adapter.attach(*image)
             if live.adapter.real and (validate := getattr(live.adapter, "validate_turn_input", None)):
                 validate(live.ctx, text)
-        except Exception:  # noqa: BLE001
-            input_failed = True
+        except InputTooLarge:
+            clear()  # the images stay unsent and can be sent again
+            raise SessionError("message_too_large", "This message is too large to send to the agent, so nothing "
+                               "was sent. Shorten the text" + (" or attach fewer images" if images else "")
+                               + ", then send it again.") from None
+        except Exception as exc:  # noqa: BLE001
             clear()
-        if not input_failed and live.adapter.real and (self.budget is None or not self.budget.take()):
+            log.warning("turn input could not be prepared: session_id=%s (%s)", sid, type(exc).__name__)
+            raise SessionError("input", "The message could not be prepared for the agent, so nothing was sent. "
+                               "Edit it or remove the images, then send it again.") from None
+        if live.adapter.real and (self.budget is None or not self.budget.take()):
             clear()
             raise SessionError("budget", "no approved model calls remain")
         live.ctx.cancel.clear()
         if live.task_cancel is not None:
             live.ctx.cancel = live.task_cancel
-        self._update(sid, turns=row.turns + 1)
-        tool_calls, scope = row.tool_calls, self._scope(live)
+        try:
+            self._update(sid, turns=row.turns + 1)
+            tool_calls, scope = row.tool_calls, self._scope(live)
+        except Exception:
+            clear()  # a database error is not an agent failure, but must not leave images queued
+            raise
 
         def sent(ids):  # an image counts as sent only once the adapter has it
             if live.driver == "human":
@@ -696,9 +750,6 @@ class SessionManager:
                     sent([])
                     clear()
                     return "interrupted"
-            if input_failed:
-                sent([])  # the message is recorded; its images stay unsent and can be sent again
-                raise RuntimeError("turn input could not be prepared")
             sent([i for i, _, _ in images])
             outcome = self._turn(sid, live, text, tool_calls, pol, scope)
         except Exception:  # noqa: BLE001 - an adapter or worker fault fails the turn, closed
@@ -917,6 +968,8 @@ class SessionManager:
                         continue
                 if terminal:
                     outcome = ev.kind.split(".")[1]
+                    if ev.data.get("error") == "mode_mismatch":
+                        self._mode_mismatch(sid, live)
                 if ev.kind == "usage":
                     # Sum over turns (previously the latest turn replaced earlier ones).
                     self._update(sid, usage=accumulate(self.row(sid).usage, ev.data))
