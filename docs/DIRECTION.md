@@ -54,7 +54,7 @@ Every item records where it came from: the session, the turn, the prompt of that
 ### How items get onto the board
 
 1. **Automatically, from what the agent changes (the main source).** When a session's events show the agent created or changed a file, the item appears on its own. This does not depend on the agent remembering to post anything, so the board always matches what really changed.
-2. **The agent posts on purpose.** A small "show on board" tool (MCP, usable by both Claude Code and Codex) for things that are not just a changed file: a captured game screenshot, a before-and-after pair, a note.
+2. **The agent posts on purpose.** A small "show on board" tool (MCP for Claude Code and a client-owned tool for Codex) for things that are not just a changed file: a captured game screenshot, a before-and-after pair, a note.
 3. **The human adds their own.** Drag and drop reference images, documents or concept art; pin, move or remove anything.
 
 To keep a busy session readable, automatic items are grouped by turn ("Turn 12: 4 files"), filterable by type, and small until opened.

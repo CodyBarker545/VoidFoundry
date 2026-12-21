@@ -18,7 +18,7 @@ Full-access modes require an explicit catalog grant and are marked in the UI. Li
 
 Board reads are scoped to a project and session. Repository file views resolve known revisions and checked paths to Git blobs with size caps. Uploads are type-checked and bounded by per-file and per-board limits. The upload store uses content hashes, and serving an upload requires a reference from the requested board. Active formats are restricted. File responses use constrained content types and security headers, and the Word viewer sanitizes generated HTML.
 
-The built-in local board MCP tool can post output to the session board. It does not grant shell or repository permissions. Codex has a narrowly scoped automatic acceptance path for its injected board server. See the [provider protocol and verification limits](PROVIDER_INTEGRATION.md#codex-board-tool-and-image-input). Keep in mind the open review findings in [TICKETS](TICKETS.md). Commands, file changes and other approvals follow the applicable session policy.
+The built-in Claude MCP and Codex client-owned tools can post output to their own session board. These tools grant no shell or repository permissions. Codex generic MCP elicitation requests are refused because the CLI does not identify the call item. See the [provider protocol and verification limits](PROVIDER_INTEGRATION.md#codex-board-tool-and-image-input). Keep in mind the open review findings in [TICKETS](TICKETS.md). Commands, file changes and other approvals follow the applicable session policy.
 
 ## Validation, review and integration
 

@@ -513,6 +513,12 @@ def test_a_failed_attach_spends_no_budget_and_no_budget_leaves_no_images(workben
         patched.setattr(adapter, "attach", lambda *args: (_ for _ in ()).throw(RuntimeError("attach failed")))
         assert client.post(url + "/messages", json=body).json()["outcome"] == "failed"
     assert manager.budget.units == 2  # no model was called, so nothing was spent
+    with monkeypatch.context() as patched:
+        def refuse_frame(ctx, text):
+            raise ValueError("input too large")
+        patched.setattr(adapter, "validate_turn_input", refuse_frame, raising=False)
+        assert client.post(url + "/messages", json=body).json()["outcome"] == "failed"
+    assert adapter.pending == [] and manager.budget.units == 2
     assert client.post(url + "/messages", json=body).json()["outcome"] == "completed"
     assert manager.budget.units == 1  # a normal send spends exactly one unit
     two = client.post(url + "/attachments", json={"media_type": "image/png", "data": png((8, 8, 8))}).json()

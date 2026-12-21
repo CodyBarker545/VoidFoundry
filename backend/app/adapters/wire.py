@@ -22,6 +22,12 @@ def require(condition):
         raise ProtocolError("protocol")
 
 
+def encode_frame(data) -> str:
+    line = json.dumps(data, allow_nan=False, separators=(",", ":"))
+    require(len(line) <= MAX_LINE)
+    return line
+
+
 def string(value):
     require(isinstance(value, str) and value and "\0" not in value)
     value.encode("utf8")
@@ -124,9 +130,7 @@ class Wire:
         self.process = ctx.worker.spawn(ctx.ref, argv)
 
     def write(self, data):
-        line = json.dumps(data, allow_nan=False, separators=(",", ":"))
-        require(len(line) <= MAX_LINE)
-        self.process.send(line)
+        self.process.send(encode_frame(data))
 
     def receive(self, ctx, *, interrupt=None):
         try:

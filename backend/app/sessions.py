@@ -668,14 +668,16 @@ class SessionManager:
             raise SessionError("time", "session time limit reached")
         images = self._images(sid, live, list(attachment_ids)) if attachment_ids else []
         clear = getattr(live.adapter, "clear_images", lambda: None)
-        attach_failed = False
-        try:  # images first: a failed attach must not spend a model call
+        input_failed = False
+        try:  # Validate the complete input before spending a model call.
             for image in images:
                 live.adapter.attach(*image)
+            if validate := getattr(live.adapter, "validate_turn_input", None):
+                validate(live.ctx, text)
         except Exception:  # noqa: BLE001
-            attach_failed = True
+            input_failed = True
             clear()
-        if not attach_failed and live.adapter.real and (self.budget is None or not self.budget.take()):
+        if not input_failed and live.adapter.real and (self.budget is None or not self.budget.take()):
             clear()
             raise SessionError("budget", "no approved model calls remain")
         live.ctx.cancel.clear()
@@ -694,9 +696,9 @@ class SessionManager:
                     sent([])
                     clear()
                     return "interrupted"
-            if attach_failed:
+            if input_failed:
                 sent([])  # the message is recorded; its images stay unsent and can be sent again
-                raise RuntimeError("attach failed")
+                raise RuntimeError("turn input could not be prepared")
             sent([i for i, _, _ in images])
             outcome = self._turn(sid, live, text, tool_calls, pol, scope)
         except Exception:  # noqa: BLE001 - an adapter or worker fault fails the turn, closed

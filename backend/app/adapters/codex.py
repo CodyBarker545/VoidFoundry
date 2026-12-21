@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -19,8 +20,8 @@ from ..scope import normalize
 from ..secretscan import find_secret
 from ..worker import MAX_LINE
 from .base import EFFORTS, SessionContext
-from .claude import BOARD_SERVER, IMAGES, board_config
-from .wire import ProtocolError, Wire, counts, frame, identifier, model_name, relative, require, string
+from .claude import IMAGES
+from .wire import ProtocolError, Wire, counts, encode_frame, frame, identifier, model_name, relative, require, string
 
 
 def failure(error):
@@ -49,42 +50,15 @@ def local_root(root, worktree):
     home = os.path.normcase(os.path.abspath(codex_home()))
     return Path(os.path.normcase(os.path.abspath(root))).is_relative_to(home)
 
-MAX_CODEX_CONFIG = 1024 * 1024
-
-
 def _line(value: str, limit: int = 200) -> str:
     """One bounded plain line from provider text, or "" when it looks like it holds a credential."""
-    text = " ".join("".join(c if c.isprintable() else " " for c in value).split())[:limit]
-    return "" if find_secret(text) else text
+    text = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+    return "" if find_secret(text) else text[:limit]
 
 
-def _board_names(path) -> set[str] | None:
-    """Server names a Codex config file defines under [mcp_servers.*]; None when it cannot be read as
-    TOML (the caller then treats the name as taken). An absent file defines nothing."""
-    try:
-        with open(path, "rb") as file:
-            raw = file.read(MAX_CODEX_CONFIG + 1)
-        if len(raw) > MAX_CODEX_CONFIG:
-            return None
-        servers = tomllib.loads(raw.decode("utf8")).get("mcp_servers", {})
-    except FileNotFoundError:
-        return set()
-    except Exception:  # noqa: BLE001 - unreadable, not UTF-8, invalid TOML, a directory: fail closed
-        return None
-    return set(servers) if isinstance(servers, dict) else None
-
-
-def board_name_taken(worktree: str | None = None) -> bool:
-    """True when the operator's Codex configuration (user or worktree) may already own the board server
-    name, or cannot be read: then Foundry adds no server and auto-allows nothing."""
-    places = [codex_home() / "config.toml"] + ([Path(worktree) / ".codex" / "config.toml"] if worktree else [])
-    names = [_board_names(place) for place in places]
-    return any(found is None or BOARD_SERVER in found for found in names)
-
-
-def board_server() -> dict:
-    """The same command and args the Claude adapter registers (board_config), as a Codex server table."""
-    return json.loads(board_config())["mcpServers"][BOARD_SERVER]
+BOARD_NAMESPACE = "void_foundry_board"
+DYNAMIC_CALL = "item/tool/call"
+BOARD_CLI_VERSION = "0.178.0"
 
 
 MODES = {"plan": ("read-only", "readOnly", "on-request"),
@@ -142,7 +116,8 @@ def _ask_models(timeout=5.0) -> list[tuple[str, str]]:
         timer = threading.Timer(timeout, expire)
         try:
             timer.start()
-            for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"}}),
+            for message in (dict(id=1, method="initialize", params={"clientInfo": {"name": "void_foundry", "version": "1"},
+                                                            "capabilities": {"experimentalApi": True} if ctx.local else None}),
                             dict(method="initialized"), dict(id=2, method="model/list", params={})):
                 process.stdin.write(json.dumps(message) + "\n")
                 process.stdin.flush()
@@ -237,17 +212,13 @@ class CodexAdapter(Wire):
         self.turn_ids = set()
         self.used = False  # True once turn/start was sent: only then can the thread be resumed
         self.totals = {}  # cumulative thread usage at the end of the previous turn
-        self.board = True  # the platform board tool is ours (False once its name is found taken)
-        self.notices = []
         self.images = []
-        self.mcp = {}  # in-flight MCP tool calls of the current turn: item id -> (server, tool)
-        self.current_turn = None
+        self.board_calls = {}
+        self.dynamic_board = False
 
     def side(self, msg) -> list | None:
         """Events for the notifications that are not part of a turn: Codex's configuration warnings and the
-        `mcpServer/*` family (our server and the operator's own announce their startup, a start-up failure
-        of the board server turns the board tool off). None for any other method, which keeps its usual
-        strict handling. A bad shape of a method in this set is still a protocol error."""
+        `mcpServer/*` family. Other methods keep their usual handling."""
         method = string(msg["method"])
         p = msg.get("params", {})
         if method == "configWarning":
@@ -260,14 +231,8 @@ class CodexAdapter(Wire):
         require(isinstance(p, dict))
         if method != "mcpServer/startupStatus/updated":
             return [event("provider.other", method=method)]
-        name, status = p.get("name"), p.get("status")
-        require(isinstance(name, str) and status in ("starting", "ready", "failed", "cancelled"))
-        if name == BOARD_SERVER and status in ("failed", "cancelled") and self.board:
-            self.board = False  # nothing is auto-allowed or recorded for a server that is not running
-            why = _line(p["failureReason"]) if isinstance(p.get("failureReason"), str) else ""
-            why = why or (_line(p["error"]) if isinstance(p.get("error"), str) else "")
-            return [event("session.warning", code="board_tool_off",
-                          text="The board tool could not start" + (": " + why if why else "."))]
+        status = p.get("status")
+        require(isinstance(p.get("name"), str) and status in ("starting", "ready", "failed", "cancelled"))
         return [event("provider.other", method=method, status=status)]
 
     def request(self, method, params):
@@ -278,6 +243,11 @@ class CodexAdapter(Wire):
     def rpc(self, ctx, method, params, pending=None):
         expected = self.request(method, params)
         for msg in self.receive(ctx):
+            if msg.get("method") == DYNAMIC_CALL and "id" in msg:
+                call_params = msg.get("params")
+                require(isinstance(call_params, dict))
+                yield self.dynamic_call(ctx, msg["id"], call_params, None)
+                continue
             if "method" in msg and "id" not in msg:
                 if (notes := self.side(msg)) is not None:  # never buffered: servers announce themselves in bulk
                     yield from notes
@@ -303,24 +273,24 @@ class CodexAdapter(Wire):
             method = "thread/fork" if self.fork else "thread/resume"
             params["threadId"] = self.resume
         argv = ["codex", "app-server", "--listen", "stdio://"]
-        self.board = False
-        if ctx.local:
-            # T-CODEX-BOARD: the Foundry board server rides in this thread's config (never the user's
-            # config.toml), added next to the operator's own MCP servers.
-            self.board = not board_name_taken(getattr(ctx.ref, "path", None))
-            if self.board:
-                params["config"]["mcp_servers"] = {BOARD_SERVER: board_server()}
-            else:
-                self.notices.append(event("session.warning", code="board_tool_off",
-                                          text=f"The board tool is off: an MCP server named {BOARD_SERVER} already exists."))
         if not ctx.local:
             require(ctx.mode != "full")
             argv.extend(["--disable", "hooks", "--disable", "plugins", "--disable", "apps"])
         # Local mode: your own Codex configuration, sign-in and MCP servers (C22).
         self.launch(ctx, argv)
         try:
-            init = yield from self.rpc(ctx, "initialize", {"clientInfo": {"name": "void_foundry", "version": "1"}})
-            string(init["userAgent"])
+            self.seen.clear()
+            init_params = {"clientInfo": {"name": "void_foundry", "version": "1"}}
+            if ctx.local:
+                init_params["capabilities"] = {"experimentalApi": True}
+            init = yield from self.rpc(ctx, "initialize", init_params)
+            agent = string(init["userAgent"])
+            self.dynamic_board = ctx.local and bool(re.search(
+                rf"/{re.escape(BOARD_CLI_VERSION)}(?=$|[^0-9A-Za-z_.-])", agent))
+            if self.dynamic_board and method == "thread/start":
+                params["dynamicTools"] = [dict(type="namespace", name=BOARD_NAMESPACE,
+                                               description="Post to this Void Foundry session board.",
+                                               tools=[dict(spec, type="function") for spec in board_mcp.schemas()])]
             self.write({"method": "initialized"})
             reply = yield from self.rpc(ctx, method, params)
             box = reply["sandbox"]
@@ -345,8 +315,6 @@ class CodexAdapter(Wire):
             if ctx.local:
                 yield event("session.cli", provider=self.name, version=version,
                             verified=version == self.version, fixture_version=self.version)
-            yield from self.notices
-            self.notices.clear()
         except Exception:
             self.abort()
             raise
@@ -373,10 +341,6 @@ class CodexAdapter(Wire):
     def approval(self, ctx, request, method, params):
         require(type(request) in (str, int) and request not in self.seen)
         self.seen.add(request)
-        if method == "mcpServer/elicitation/request" and self.board_call(ctx, params):
-            # Posting to the board changes nothing in the project: allowed without asking, in every mode.
-            self.write({"id": request, "result": {"action": "decline" if ctx.cancel.is_set() else "accept"}})
-            return None
         if method not in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
             self.write({"id": request, "error": {"code": -32601, "message": "Unsupported request"}})
             return event("provider.other", method=method, denied=True)
@@ -417,33 +381,16 @@ class CodexAdapter(Wire):
     def clear_images(self):
         self.images.clear()
 
-    def board_call(self, ctx, params) -> bool:
-        """True when an MCP approval is for our own board server in this thread and turn. The request names
-        the server, not the tool, so the tool comes from the in-flight call items: every one of them must be
-        an exact board tool on our server (anything else in flight, or nothing in flight, is not ours)."""
-        return (ctx.local and self.board and isinstance(params, dict)
-                and params.get("serverName") == BOARD_SERVER and params.get("threadId") == self.thread
-                and params.get("turnId") in (None, self.current_turn)
-                and bool(self.mcp) and all(call[0] == BOARD_SERVER and call[1] in board_mcp.TOOLS
-                                           for call in self.mcp.values()))
-
     def item(self, ctx, item, started):
         key, kind = identifier(item["id"]), string(item["type"])
         if kind in TOOLS:
-            if kind == "mcpToolCall":
-                server, tool = item.get("server"), item.get("tool")
-                if started and isinstance(server, str) and isinstance(tool, str):
-                    self.mcp[key] = (server, tool)
-                else:
-                    self.mcp.pop(key, None)
-                if (not started and ctx.local and self.board and item.get("status") == "completed"
-                        and server == BOARD_SERVER and tool in board_mcp.TOOLS):
-                    try:  # only validated fields; a call the server refused already told the agent
-                        posted = board_mcp.validate_call(tool, item.get("arguments"))
-                    except ValueError:
-                        posted = None
-                    if posted:
-                        yield event("board.posted", **posted)
+            if kind == "dynamicToolCall" and not started:
+                call = self.board_calls.get(key)
+                self.board_calls[key] = None
+                if call and ctx.local and not ctx.cancel.is_set() and item.get("status") == "completed" and item.get("success") is True:
+                    namespace, tool, args, fields = call
+                    if (item.get("namespace"), item.get("tool"), item.get("arguments")) == (namespace, tool, args):
+                        yield event("board.posted", **fields)
             if kind == "fileChange":
                 updates = changes(ctx, item["changes"])
                 if started:
@@ -469,37 +416,70 @@ class CodexAdapter(Wire):
         elif kind not in ("agentMessage", "plan", "reasoning", "userMessage"):
             yield event("provider.other", item=kind)
 
-    def exchange(self, ctx, text):
-        try:
-            yield from self._exchange(ctx, text)
-        finally:
-            self.images.clear()  # whether the turn ended, failed or was closed early: nothing rides to the next
+    def dynamic_call(self, ctx, request, params, turn):
+        require(type(request) in (str, int) and request not in self.seen)
+        self.seen.add(request)
+        call, tool, args = params.get("callId"), params.get("tool"), params.get("arguments")
+        fields = None
+        if (ctx.local and self.dynamic_board and turn is not None and not ctx.cancel.is_set()
+                and params.get("threadId") == self.thread and params.get("turnId") == turn
+                and params.get("namespace") == BOARD_NAMESPACE and tool in board_mcp.TOOLS):
+            try:
+                call = identifier(call)
+                if call not in self.board_calls and not find_secret(json.dumps(args, ensure_ascii=False)):
+                    fields = board_mcp.validate_call(tool, args)
+            except ValueError:
+                pass
+        if fields is not None:
+            self.board_calls[call] = (BOARD_NAMESPACE, tool, args, fields)
+        result = dict(success=fields is not None, contentItems=[dict(
+            type="inputText", text="Queued for the session board." if fields else "Board tool call refused.")])
+        self.write(dict(id=request, result=result))
+        if fields is None:
+            return event("provider.other", method=DYNAMIC_CALL, denied=True)
 
-    def _exchange(self, ctx, text):
-        pending = []
-        awaiting_resumed_turn = self.awaiting_resumed_turn
-        self.awaiting_resumed_turn = False
+    def turn(self, ctx, text):
+        try:
+            yield from super().turn(ctx, text)
+        finally:
+            self.clear_images()
+            self.board_calls.clear()
+
+    def validate_turn_input(self, ctx, text):
+        encode_frame(dict(id=self.sequence + 1, method="turn/start", params=self.turn_params(ctx, text)))
+
+    def turn_params(self, ctx, text):
         params = {"threadId": self.thread, "input": [{"type": "text", "text": text}]}
-        for key, mime, data in self.images:
+        for _, mime, data in self.images:
             # The schema's `image` input item with a data URL: nothing is written to disk, so no file can
             # leak into the worktree or linger after the turn, and no path is ever passed to Codex.
             url = "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii")
             params["input"].append({"type": "image", "url": url})
-            yield event("attachment.added", attachment_id=key, media_type=mime, sha256=sha256(data).hexdigest())
-        self.images.clear()
         if ctx.model:
             params["model"] = model_name(ctx.model)
         if ctx.effort:
             require(ctx.effort in EFFORTS)
             params["effort"] = ctx.effort
+        return params
+
+    def exchange(self, ctx, text):
+        pending = []
+        awaiting_resumed_turn = self.awaiting_resumed_turn
+        self.awaiting_resumed_turn = False
+        images = tuple(self.images)
+        try:
+            params = self.turn_params(ctx, text)
+        finally:
+            self.clear_images()
+        for key, mime, data in images:
+            yield event("attachment.added", attachment_id=key, media_type=mime, sha256=sha256(data).hexdigest())
         result = yield from self.rpc(ctx, "turn/start", params, pending)
         turn = identifier(result["turn"]["id"])
         require(turn not in self.turn_ids and result["turn"]["status"] == "inProgress")
         self.turn_ids.add(turn)
-        self.current_turn = turn
         self.used = True
         self.files = {}
-        self.mcp = {}
+        self.board_calls = {}
         usage, interrupt_id, updates = None, None, 0
 
         def interrupt():
@@ -527,7 +507,8 @@ class CodexAdapter(Wire):
                     identifier(p.get("turnId"))
                     continue
             if "id" in msg:
-                other = self.approval(ctx, msg["id"], method, p)
+                other = (self.dynamic_call(ctx, msg["id"], p, turn) if method == DYNAMIC_CALL
+                         else self.approval(ctx, msg["id"], method, p))
                 if other:
                     yield other
             elif method == "turn/started":
