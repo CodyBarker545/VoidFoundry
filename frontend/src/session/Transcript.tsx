@@ -86,7 +86,7 @@ export function ApprovalCard({ item, approve, busy }: { item: ApprovalItem; appr
 
 function ApprovalBody({ item }: { item: ApprovalItem }) {
   const details = object(item.details);
-  const command = text(details.command), tool = text(details.tool), message = text(details.message), diff = text(details.diff);
+  const command = text(details.command), tool = text(details.tool), message = text(details.message), diff = text(details.diff), environment = text(details.environment);
   const paths = Array.isArray(details.paths) ? details.paths.filter((p): p is string => typeof p === "string") : [];
   if (tool === "ExitPlanMode") {
     const blocked = text(details.blocked);
@@ -102,6 +102,7 @@ function ApprovalBody({ item }: { item: ApprovalItem }) {
   return <>
     <h5>{title}</h5>
     {command && <code className="ss-cmd">{command}</code>}
+    {environment && <p className="ss-text">Environment: {environment}</p>}
     {paths.map(path => <code className="ss-cmd" key={path}>{path}</code>)}
     {counts && <small className="ss-counts">+{counts.added} −{counts.removed}</small>}
     {message && <p className="ss-text">{message}</p>}
