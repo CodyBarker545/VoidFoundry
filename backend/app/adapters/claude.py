@@ -126,6 +126,7 @@ class ClaudeAdapter(Wire):
         self.used = False  # True once a user message was written: only then can the CLI resume the session
         self.switching = None  # the mode set_mode is asking for, while its reply is outstanding
         self.plan_left = False  # a plan was approved and the CLI has not yet reported the new mode
+        self.plan_seen = False  # "plan" was reported since: contradictory until the new mode is reported
 
     def control(self, subtype, **fields):
         self.sequence += 1
@@ -146,7 +147,7 @@ class ClaudeAdapter(Wire):
 
     def start(self, ctx):
         self.ceiling = ctx.mode_ceiling or ctx.mode
-        self.switching, self.plan_left = None, False
+        self.switching, self.plan_left, self.plan_seen = None, False, False
         self.session = self.resume if self.resume and not self.fork else str(uuid.UUID(ctx.ref.session_id))
         argv = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                 "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
@@ -230,6 +231,8 @@ class ClaudeAdapter(Wire):
         key, req = identifier(msg["request_id"]), msg["request"]
         require(key not in self.seen)
         self.seen.add(key)
+        if self.plan_seen:  # no decision is asked while the CLI may still be in Plan mode
+            raise ModeMismatch
         if req["subtype"] != "can_use_tool":
             self.write(dict(type="control_response", response=dict(
                 subtype="error", request_id=key, error="Unsupported control request")))
@@ -358,15 +361,20 @@ class ClaudeAdapter(Wire):
     def check_mode(self, ctx, msg):
         """A mode the CLI reports (system/init, and system/status when it changes) must be the session's.
         Two reports may still name the old mode: during set_mode's own request, and "plan" between an
-        approved plan and the first report of the new mode (at most until the turn ends)."""
+        approved plan and the first report of the new mode (at most until the turn ends). Such a "plan"
+        report must then be followed by one of the new mode: until it is, a permission request or a
+        result raises ModeMismatch. No report at all after the approval is accepted."""
         if "permissionMode" not in msg:
             return
         reported = msg["permissionMode"]
         names = lambda mode: ("default", "manual") if mode == "ask" else (MODES[mode],)  # noqa: E731
         if reported in names(ctx.mode):
-            self.plan_left = False
-        elif not ((self.switching and reported in names(self.switching))
-                  or (self.plan_left and ctx.mode == "ask" and reported == "plan")):
+            self.plan_left = self.plan_seen = False
+        elif self.switching and reported in names(self.switching):
+            return
+        elif self.plan_left and ctx.mode == "ask" and reported == "plan":
+            self.plan_seen = True
+        else:
             raise ModeMismatch
 
     def system(self, msg, ctx):
@@ -382,8 +390,10 @@ class ClaudeAdapter(Wire):
                     self.cli_version = version
                     return event("session.cli", provider=self.name, version=version,
                                  verified=version == self.version, fixture_version=self.version)
-        if msg["subtype"] == "status":
-            self.check_mode(ctx, msg)  # also the statuses read while waiting for a control reply
+        # Also the statuses read while waiting for a control reply. Another session's status says nothing
+        # about this session's mode, either way. No session id counts as ours, as in the turn loop.
+        if msg["subtype"] == "status" and msg.get("session_id", self.session) == self.session:
+            self.check_mode(ctx, msg)
         if msg["subtype"] == "compact_boundary":
             return event("context.usage", compacted=True)
         if msg["subtype"] == "status":
@@ -531,6 +541,8 @@ class ClaudeAdapter(Wire):
                         if type(cost) in (int, float) and 0 <= cost < 10_000:
                             usage["cli_cost_usd"] = float(cost)  # the CLI's own estimate
                         yield event("usage", **usage, requests=requests)
+                if self.plan_seen:  # the turn may not end while the CLI may still be in Plan mode
+                    raise ModeMismatch
                 failed = msg["is_error"] or string(msg["subtype"]) != "success"
                 if interrupted:
                     yield event("turn.interrupted", turn_id=turn)

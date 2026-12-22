@@ -1,9 +1,11 @@
 """T-PLAN-APPROVE: Claude's ExitPlanMode becomes an approval card; approving it leaves Plan mode."""
+import base64
 import json
 import queue
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,6 +17,7 @@ from backend.app.adapters.wire import ModeMismatch
 from backend.app.execution import OPERATOR
 from backend.app.sessions import SessionManager
 from backend.tests.test_adapters import setup
+from backend.tests.test_attachments import image_bytes
 from backend.tests.test_local import lo  # noqa: F401 - fixture
 from backend.tests.test_orchestration import HEADERS
 from backend.tests.test_workbench import Budget, audit_rows, create, hanging_sends, wait_for
@@ -479,6 +482,7 @@ def approved_then(reports, *, mode="plan"):
         subtype="can_use_tool", tool_name="ExitPlanMode", input={"plan": PLAN}, tool_use_id="toolu_1")))
     for subtype, reported in reports:
         adapter.system(dict(type="system", subtype=subtype, session_id="s", permissionMode=reported), ctx)
+    return adapter, ctx
 
 
 @pytest.mark.parametrize("reports", [
@@ -555,3 +559,161 @@ def test_a_transport_lost_right_after_the_plan_write_is_unknown_delivery(lo, mon
         assert card.outcome() == "failed" and card.cli.answers() == {"plan": "allow"}
         assert_not_applied(card, "delivery_unknown")
         assert_refused_next_turn(card)
+
+
+# ---------------------------------------------------------------- contradicted approval (T-REVIEW4)
+
+def mode_status(mode, session="s"):
+    return dict(type="system", subtype="status", status=None, permissionMode=mode, session_id=session)
+
+
+def edit_request(key="r2"):
+    return dict(request_id=key, request=dict(subtype="can_use_tool", tool_name="Edit",
+                                             input={"file_path": "a.py"}, tool_use_id="toolu_2"))
+
+
+def approved_cli(lo, monkeypatch, after_allow, *, ending="success", edit=True):  # noqa: F811
+    """A CLI that reports `after_allow` once the plan is allowed, then edits and/or ends the turn."""
+    class Contradicting(FakeCli):
+        def send(self, line):
+            msg = json.loads(line)
+            if (msg["type"] == "control_response" and msg["response"]["request_id"] == "plan"
+                    and msg["response"]["response"]["behavior"] == "allow" and not edit):
+                self.sent.append(msg)
+                for reported in after_allow:
+                    self.push(type="system", subtype="status", status=None, permissionMode=reported,
+                              session_id=self.session)
+                if ending == "interrupted":
+                    return  # the result follows the operator's interrupt
+                self.push(type="result", subtype=ending, is_error=ending != "success", session_id=self.session,
+                          stop_reason="end_turn")
+                return
+            super().send(line)
+
+    monkeypatch.setitem(globals(), "FakeCli", Contradicting)  # claude_session builds its CLI from this name
+    return claude_session(lo, monkeypatch, after_allow=after_allow)
+
+
+def assert_quarantined(card):
+    assert card.outcome() == "failed"
+    assert card.events("turn.failed")[-1]["error"] == "mode_mismatch"
+    assert card.events("turn.completed") == [] and card.events("turn.interrupted") == []
+    assert len(audit_rows(card.client, "workbench.mode_mismatch")) == 1
+    turns = card.cli.turns
+    for reply in (card.again(), card.client.patch(card.url + "/settings", json={"mode": "plan"})):
+        assert reply.status_code == 409 and reply.json()["detail"]["code"] == "settings_sync", reply.text
+    assert card.cli.turns == turns
+
+
+@pytest.mark.parametrize("ending", ["success", "error_during_execution", "interrupted"])
+def test_a_plan_report_that_is_never_contradicted_stops_the_session(lo, monkeypatch, ending):  # noqa: F811
+    with approved_cli(lo, monkeypatch, ("plan",), ending=ending, edit=False) as card:
+        manager = card.client.app.state.sessions
+        budget = Budget(3)
+        monkeypatch.setattr(manager, "budget", budget)
+        card.answer()
+        if ending == "interrupted":
+            wait_for(lambda: card.events("settings.changed"))
+            assert card.client.post(card.url + "/interrupt").status_code == 200
+        assert_quarantined(card)
+        assert budget.units == 3
+
+
+def test_a_request_after_an_unresolved_plan_report_is_never_asked(lo, monkeypatch):  # noqa: F811
+    with approved_cli(lo, monkeypatch, ("plan",)) as card:
+        card.answer()
+        assert_quarantined(card)
+        assert [e["kind"] for e in card.events("approval.requested")] == ["mode_change"]
+        assert "edit" not in card.cli.answers()
+
+
+@pytest.mark.parametrize("after_allow", [("plan", "default"), ("plan", "manual"), ()])
+def test_a_resolved_or_absent_report_stays_healthy(lo, monkeypatch, after_allow):  # noqa: F811
+    edit = "default" in after_allow
+    with approved_cli(lo, monkeypatch, after_allow, edit=edit) as card:
+        card.answer()
+        if edit:
+            card.answer(wait_card(card.client, card.url, "file_change"))
+        assert card.outcome() == "completed" and card.mode() == "ask"
+        assert card.again().json()["outcome"] == "completed"
+
+
+def test_an_unresolved_plan_report_refuses_a_request_before_any_decision():
+    adapter, ctx = approved_then([("status", "plan")])
+    asked = []
+    ctx.decide = lambda kind, details: asked.append(kind) or "allow"
+    with pytest.raises(ModeMismatch):
+        adapter.permission(ctx, edit_request())
+    assert asked == []
+
+
+@pytest.mark.parametrize("frame", ["before-initialize", "before-mode-reply"])
+def test_a_status_of_another_session_neither_passes_nor_fails_the_mode_check(frame):
+    adapter, ctx, worker, _ = setup(ClaudeAdapter)
+    foreign = mode_status("bypassPermissions", "00000000-0000-4000-8000-00000000ffff")
+    if frame == "before-initialize":
+        worker.incoming[:0] = [foreign]
+        list(adapter.start(ctx))
+    else:
+        list(adapter.start(ctx))
+        worker.incoming[:0] = [foreign, ack(2, mode="plan")]
+        adapter.set_mode(ctx, "plan")
+    assert not worker.killed
+    notice = adapter.system(foreign, ctx)
+    assert notice.kind == "provider.other" and notice.data == {"method": "status"}
+
+
+def test_a_status_of_another_session_cannot_resolve_a_plan_report():
+    adapter, ctx = approved_then([("status", "plan")])
+    adapter.system(mode_status("default", "another"), ctx)
+    with pytest.raises(ModeMismatch):
+        adapter.permission(ctx, edit_request())
+
+
+@pytest.mark.parametrize("mismatch", ["ordinary", "tool-cap"])
+def test_every_endpoint_of_a_quarantined_session(lo, monkeypatch, mismatch):  # noqa: F811
+    planning(lo, monkeypatch)
+    spec = lo.make(mode_ceiling="ask", max_tool_calls=2)
+    monkeypatch.setattr(main, "catalog", lambda: [spec])
+    app = main.create(lo.engine, {}, adapters={"mock": SyntheticClaude}, local_worker=lo.local)
+    made = []
+    over = OverLimitCli if mismatch == "tool-cap" else WrongModeCli
+    monkeypatch.setattr(lo.local, "spawn", lambda ref, argv: made.append(over(argv)) or made[-1])
+    image = dict(media_type="image/png", data=base64.b64encode(image_bytes()).decode("ascii"))
+    with TestClient(app, base_url="http://localhost", headers=HEADERS) as client:
+        url, row = create(client, f"/api/projects/{lo.pid}/sessions")
+        manager, sid = client.app.state.sessions, row["id"]
+        assert client.post(url + "/messages", json={"text": "Go"}).json()["outcome"] == "failed"
+
+        def recorded():
+            events = client.get(url + "/events").json()["events"]
+            return [e["kind"] for e in events], manager.live[sid].checkpoints
+
+        before = recorded()
+        assert "turn.checkpoint" in before[0] or mismatch == "tool-cap"
+        refused = {"message": client.post(url + "/messages", json={"text": "Next"}),
+                   "settings": client.patch(url + "/settings", json={"mode": "plan"}),
+                   "attachment": client.post(url + "/attachments", json=image),
+                   "rewind": client.post(url + "/rewind", json={"checkpoint": 1})}
+        for name, reply in refused.items():
+            assert reply.status_code == 409 and reply.json()["detail"]["code"] == "settings_sync", (name, reply.text)
+        kept = client.post(url + "/end", json={"outcome": "keep"})
+        assert kept.status_code == 409 and kept.json()["detail"]["code"] == "failed_turn", kept.text
+        assert recorded() == before
+        folder = lo.engine.url.database
+        assert not list((Path(folder).resolve().parent / "attachments").glob("*"))
+        assert client.post(url + "/end", json={"outcome": "discard"}).status_code == 200
+        assert client.get(url).json()["state"] == "ended"
+
+
+class WrongModeCli(FakeCli):
+    """Ends its turn normally after reporting a mode the session does not have."""
+
+    def send(self, line):
+        msg = json.loads(line)
+        if msg["type"] != "user":
+            return super().send(line)
+        self.sent.append(msg)
+        self.turns += 1
+        self.push(type="system", subtype="status", status=None, permissionMode="bypassPermissions",
+                  session_id=self.session)
