@@ -14,7 +14,7 @@ export type Item = TextItem | ToolItem | ApprovalItem |
   { kind: "collapsed"; key: number; entries: { label: string; data: Record<string, unknown> }[] } |
   { kind: "other"; key: number; entries: { key?: number; label: string; data: Record<string, unknown> }[] } |
   { kind: "context"; key: number; text: string; source: string; data: Record<string, unknown> };
-export type Turn = { key: number; number?: number; items: Item[]; outcome?: string; status?: "completed" | "failed" | "interrupted"; undone?: boolean };
+export type Turn = { key: number; number?: number; items: Item[]; outcome?: string; status?: "completed" | "failed" | "interrupted"; failure?: string; undone?: boolean };
 
 export const OUTPUT_LIMIT = 8_000;
 export const text = (x: unknown) => typeof x === "string" ? x : "";
@@ -62,6 +62,26 @@ function signalWarning(name: string, data: Record<string, unknown>): string | un
   }
   const error = text(data.error) || text(object(data.error).message) || (/error|fail/.test(status) ? status : "");
   return error ? "Status: " + error : undefined;
+}
+
+const PROVIDERS: Record<string, string> = { codex: "Codex", claude: "Claude", mock: "Mock" };
+/** Codex's error categories (turn.failed `reason`) in plain words. */
+const FAILURES: Record<string, (provider: string) => string> = {
+  usageLimitExceeded: p => `${p} usage limit reached. Try again after it resets.`,
+  rateLimitExceeded: p => `Too many requests to ${p}. Wait a moment, then try again.`,
+  serverOverloaded: p => `${p} is overloaded. Try again in a moment.`,
+  contextWindowExceeded: () => "This chat is too long for the model. Start a new session.",
+  unauthorized: p => `${p} is not signed in. Sign in with the ${p} CLI, then try again.`,
+  modelNotFound: () => "This model is not available to your account. Choose another model.",
+  sessionBudgetExceeded: p => `${p} spending limit reached.`,
+};
+/** " Resets at <local time>.", with the date when it is not today; "" unless the value is plausible epoch seconds. */
+function resetsAt(value: unknown) {
+  if (typeof value !== "number" || !(value >= 1e9 && value < 1e11)) return "";
+  const at = new Date(value * 1000);
+  const time: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+  return " Resets at " + (at.toDateString() === new Date().toDateString() ? at.toLocaleTimeString([], time)
+    : at.toLocaleString([], { month: "short", day: "numeric", ...time })) + ".";
 }
 
 const MARKERS: Record<string, string> = { "session.started": "Session started", "session.resumed": "Session resumed", "session.ended": "Session ended", "attachment.added": "Attachment added", "checkpoint.created": "Checkpoint created" };
@@ -115,6 +135,9 @@ export function timeline(events: Entry[]): Turn[] {
   // The operator's message is recorded before the turn starts, so it opens the next turn.
   let sent: Item | undefined;
   const seen = new Set<number>();
+  let provider = "";
+  // The current turn's rejected rate limit, if any.
+  let rejected: Record<string, unknown> | undefined;
   const saved = new Map<number, Item>();
   const gather = (kind: "collapsed" | "other", key: number, label: string, data: Record<string, unknown>) => {
     const last = turn.items.at(-1);
@@ -125,6 +148,7 @@ export function timeline(events: Entry[]): Turn[] {
     if (kind === "message.sent") {
       if (seen.has(key)) continue;
       seen.add(key);
+      rejected = undefined;
       if (sent) turns.push(turn = { key: sent.key, items: [sent] });
       const attachments = Array.isArray(data.attachments) ? data.attachments.filter((a): a is string => typeof a === "string") : [];
       sent = { kind: "sent", key, text: text(data.text), images: Array.isArray(data.attachments) ? data.attachments.length : 0, attachments };
@@ -132,7 +156,7 @@ export function timeline(events: Entry[]): Turn[] {
       turn = { key, number: turns.length, items: sent ? [sent] : [] };
       sent = undefined;
       turns.push(turn);
-      draft = thoughts = undefined;
+      draft = thoughts = rejected = undefined;
       tools.clear();
     } else if (kind === "message.delta" || kind === "message.completed") {
       if (!draft) {
@@ -200,9 +224,20 @@ export function timeline(events: Entry[]): Turn[] {
       }
       turn.status = kind.slice(5) as Turn["status"];
       turn.outcome = [kind.slice(5), text(data.error)].filter(Boolean).join(" · ");
+      if (kind === "turn.failed") {
+        const reason = /^[A-Za-z0-9]{1,40}$/.test(text(data.reason)) ? text(data.reason) : "";
+        const explain = reason.endsWith("SpendLimitExceeded") ? FAILURES.sessionBudgetExceeded : Object.hasOwn(FAILURES, reason) ? FAILURES[reason] : undefined;
+        // The session's provider when known; otherwise the one that sends this signal.
+        const name = (fallback: string) => Object.hasOwn(PROVIDERS, provider) ? PROVIDERS[provider] : fallback;
+        if (rejected) turn.failure = `${name("Claude")} usage limit reached.${resetsAt(rejected.resets_at)}`;
+        else if (explain) turn.failure = explain(name("Codex"));
+        else if (reason) turn.outcome += " · " + reason;
+      }
+      rejected = undefined;
     } else if (kind === "attachment.uploaded") {
       turn.items.push({ kind: "notice", key, text: ["Image attached", text(data.name)].filter(Boolean).join(" · ") });
     } else if (kind in MARKERS || kind === "context.usage") {
+      if (kind === "session.started" || kind === "session.resumed") provider = text(data.provider);
       const label = kind === "context.usage" ? (data.compacted === true ? "Context compacted" : "Context usage") : MARKERS[kind];
       const details = Object.entries(data).filter(([field, value]) => field !== "compacted" && (typeof value === "string" || typeof value === "number"))
         .map(([field, value]) => `${field.replaceAll("_", " ")}: ${value}`);
@@ -225,6 +260,7 @@ export function timeline(events: Entry[]): Turn[] {
       const target = typeof data.checkpoint === "number" && saved.get(data.checkpoint)?.kind === "checkpoint" ? (saved.get(data.checkpoint) as { reason: string }).reason : "";
       turn.items.push({ kind: "notice", key, text: `Files rewound to ${rewindTarget(data.turn, target)} · ${data.restored} restored · ${data.removed} removed. The agent still remembers the later turns.` });
     } else if (kind === "provider.other" && eventName(data)) {
+      if (eventName(data) === "rate_limit_event" && data.status === "rejected") rejected = data;
       const warning = signalWarning(eventName(data)!, data);
       if (warning) turn.items.push({ kind: "notice", key, text: warning, tone: "warning" });
     } else if (kind === "provider.other" && isNoise(data)) {

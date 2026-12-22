@@ -244,6 +244,6 @@ export function Transcript({ turns, attachments, canApprove, approve, busy, rewi
       </details>;
     })}
     {(turn.status === "failed" || turn.status === "interrupted") &&
-      <p className={"ss-notice " + (turn.status === "failed" ? "ss-error" : "ss-warning")}>Turn {turn.outcome}</p>}
+      <p className={"ss-notice " + (turn.status === "failed" ? "ss-error" : "ss-warning")}>{turn.failure ?? "Turn " + turn.outcome}</p>}
   </section>)}</>;
 }
