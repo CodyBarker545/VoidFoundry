@@ -115,12 +115,15 @@ def _plan_exit(kind: str, details: dict) -> bool:
     return kind == "mode_change" and details.get("tool") == "ExitPlanMode"
 
 
+UNSYNCHRONIZED = "Session settings could not be synchronized. End this session."
 KEEP_PLANNING = "The user wants to keep planning. Stay in Plan mode and revise the plan."
 
 
-def _grant_keys(kind: str, details: dict) -> list[str]:
+def _grant_keys(kind: str, details: dict) -> list:
     if kind == "command" and isinstance(details.get("command"), str) and details["command"]:
-        return [details["command"]]
+        # A grant for a command does not carry to a different named environment (Codex).
+        environment = details.get("environment")
+        return [details["command"] if environment is None else (details["command"], environment)]
     if kind == "file_change" and isinstance(details.get("paths"), list) and details["paths"] \
             and all(isinstance(p, str) for p in details["paths"]):
         return list(details["paths"])
@@ -204,6 +207,8 @@ class SessionManager:
         row = self.row(sid)
         if live is None or row is None or row.state != "active" or live.driver != "human":
             raise SessionError("state", "session is not active")
+        if live.settings_desynchronized:  # quarantined: nothing new is stored for it
+            raise SessionError("settings_sync", UNSYNCHRONIZED)
         if not self.images_supported(live.adapter):
             raise SessionError("images_unsupported", "This provider does not accept image input")
         stored = attachments.process(declared, attachments.decode(data))
@@ -654,7 +659,7 @@ class SessionManager:
             raise SessionError("state", "session is not active")
         if (live.settings_desynchronized or live.stored_model != row.model
                 or live.ctx.effort != row.effort or live.ctx.mode != row.mode):
-            raise SessionError("settings_sync", "Session settings could not be synchronized. End this session.")
+            raise SessionError("settings_sync", UNSYNCHRONIZED)
         if live.provider_running:
             raise SessionError("provider_running", "The provider may still be running. End this session.")
         return live
@@ -886,6 +891,8 @@ class SessionManager:
         live = self.live.get(sid)
         if live is None or live.driver != "human" or not live.ctx.local:
             raise SessionError("state", "session is not active")
+        if live.settings_desynchronized:  # quarantined: its files stay as they are
+            raise SessionError("settings_sync", UNSYNCHRONIZED, changed=False)
         if live.provider_running:
             raise SessionError("provider_running", "The agent did not stop after the tool-call limit, so the files "
                                "cannot be rewound. End the session.", changed=False)

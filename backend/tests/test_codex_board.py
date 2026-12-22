@@ -5,8 +5,10 @@ if os.name == "nt":
 
 import pytest
 
+from backend.app.adapters import codex
 from backend.app.adapters.codex import BOARD_NAMESPACE, DYNAMIC_CALL, CodexAdapter, holds_secret, inside
 from backend.app.adapters.wire import ProtocolError
+from backend.app.sessions import _grant_keys, _granted
 from backend.tests.test_board_auto import post_turn, rig  # noqa: F401
 from backend.tests.test_local import local_ctx
 
@@ -176,13 +178,17 @@ def answered(worker, request_id):
     return next(m["result"] for m in worker.sent if m.get("id") == request_id and "result" in m)
 
 
-def approve(frame):
+def approve(frame, *, root=None, local=True, ref_path=None, before_turn=None):
     """Run one approval request in a turn whose operator would allow anything."""
-    adapter, ctx, worker, _ = start()
+    adapter, ctx, worker, _ = start(local=local)
+    if path := (str(root) if root else ref_path):  # the handshake fixture stays; only the folder judged changes
+        ctx.ref = ctx.ref.model_copy(update={"path": path})
     asked = []
     ctx.decide = lambda kind, details: asked.append((kind, details)) or "allow"
     worker.incoming = worker.incoming[:2] + [frame, dict(method="turn/completed", params=dict(
         threadId=THREAD, turn=dict(id=TURN, status="completed", items=[])))]
+    if before_turn:
+        before_turn()
     events = list(adapter.turn(ctx, "synthetic"))
     assert events[-1].kind == "turn.completed"
     return answered(worker, 60)["decision"], asked, [e.data for e in events if e.kind == "session.warning"]
@@ -337,18 +343,95 @@ def test_a_non_command_kind_is_declined_without_a_command_card(kind):
 
 @pytest.mark.parametrize("extra", [dict(), dict(kind=None), dict(kind="command"),
                                    dict(availableDecisions=None, cwd=None),
-                                   dict(availableDecisions=["accept", "decline"], cwd="/work/fixture"),
-                                   dict(cwd="/work/fixture/sub folder (2)/é", environmentId="synthetic")])
-def test_an_ordinary_command_approval_is_still_asked(extra):
-    decision, asked, warnings = approve(command_approval(**extra))
+                                   dict(availableDecisions=["accept", "decline"], cwd="."),
+                                   dict(cwd="sub folder (2)/é")])
+def test_an_ordinary_command_approval_is_still_asked(extra, tmp_path):
+    (tmp_path / "sub folder (2)" / "é").mkdir(parents=True)
+    if extra.get("cwd") is not None:
+        extra = {**extra, "cwd": str(tmp_path / extra["cwd"])}
+    decision, asked, warnings = approve(command_approval(**extra), root=tmp_path)
     assert decision == "accept" and not warnings
     assert asked == [("command", {"call_id": "i1", "command": "ls"})]
+
+
+def worktree(tmp_path):
+    root, outside = tmp_path / "Work Tree", tmp_path / "outside"
+    (root / "Sub").mkdir(parents=True)
+    outside.mkdir()
+    (root / "file.txt").write_text("x", encoding="utf8")
+    if os.name == "nt":
+        _winapi.CreateJunction(str(outside), str(root / "link"))
+    else:
+        (root / "link").symlink_to(outside, target_is_directory=True)
+    return root
+
+
+@pytest.mark.parametrize("spelling", ["long-path", "case"])
+def test_another_spelling_of_a_real_folder_is_accepted(spelling, tmp_path):
+    if os.name != "nt":
+        pytest.skip("Windows spellings")
+    root = worktree(tmp_path)
+    cwd = "\\\\?\\" + str(root / "Sub") if spelling == "long-path" else str(root / "Sub").swapcase()
+    decision, asked, warnings = approve(command_approval(cwd=cwd), root=root)
+    assert decision == "accept" and asked and not warnings
+
+
+@pytest.mark.parametrize("cwd", ["missing", "file.txt", "link", "file.txt/below", "../outside"])
+def test_a_local_folder_that_is_not_a_directory_in_the_worktree_is_declined(cwd, tmp_path):
+    root = worktree(tmp_path)
+    decision, asked, warnings = approve(command_approval(cwd=str(root / cwd)), root=root)
+    assert decision == "decline" and not asked
+    assert "session folder" in warnings[0]["text"]
+
+
+def test_a_local_environment_is_shown_on_the_card(tmp_path):
+    name = "e" * 200
+    decision, asked, warnings = approve(command_approval(environmentId=name), root=tmp_path)
+    assert decision == "accept" and not warnings
+    assert asked == [("command", {"call_id": "i1", "command": "ls", "environment": name})]
+
+
+@pytest.mark.parametrize("value", ["", "e" * 201, 7, {}, False, "sk-" + "a1B2c3D4" * 5],
+                         ids=["empty", "long", "number", "object", "bool", "secret"])
+def test_an_unreadable_local_environment_is_declined(value, tmp_path):
+    decision, asked, warnings = approve(command_approval(environmentId=value), root=tmp_path)
+    assert decision == "decline" and not asked
+    assert "environment" in warnings[0]["text"] and "a1B2c3D4" not in warnings[0]["text"]
+
+
+ISOLATED = "/srv/vf/synthetic-worktree"
+
+
+@pytest.mark.parametrize("cwd", [None, ISOLATED, ISOLATED + "/"])
+def test_an_isolated_session_accepts_only_its_own_folder_as_written(cwd, monkeypatch):
+    def no_host_paths():  # the host cannot vouch for a worker path: the adapter may not even ask it
+        for name in ("os", "Path", "inside"):
+            monkeypatch.setattr(codex, name, None)
+
+    decision, asked, warnings = approve(command_approval(cwd=cwd), local=False, ref_path=ISOLATED,
+                                        before_turn=no_host_paths)
+    assert decision == "accept" and asked and not warnings
+
+
+@pytest.mark.parametrize("extra", [
+    dict(cwd=ISOLATED + "/sub"), dict(cwd=ISOLATED + "/missing/../../outside"), dict(cwd=ISOLATED + "-outside"),
+    dict(cwd=ISOLATED + "/."), dict(cwd="\\" + ISOLATED.replace("/", "\\")[1:]), dict(cwd=ISOLATED.upper()),
+    dict(cwd=""), dict(cwd=7), dict(cwd=ISOLATED, environmentId="synthetic-marker"), dict(environmentId="local"),
+])
+def test_an_isolated_folder_or_environment_that_cannot_be_verified_is_declined(extra):
+    decision, asked, warnings = approve(command_approval(**extra), local=False, ref_path=ISOLATED)
+    assert decision == "decline" and not asked
+    assert warnings[0]["code"] == "approval_declined" and "synthetic-marker" not in warnings[0]["text"]
 
 
 @pytest.mark.parametrize("field, value, words", [
     ("availableDecisions", ["decline", "cancel"], "plain approval"),
     ("availableDecisions", ["acceptForSession", "decline"], "plain approval"),
     ("availableDecisions", [], "plain approval"),
+    ("availableDecisions", {"accept": True}, "plain approval"),
+    ("availableDecisions", "accept", "plain approval"),
+    ("availableDecisions", 1, "plain approval"),
+    ("availableDecisions", False, "plain approval"),
     ("cwd", "/work", "session folder"),
     ("cwd", "/work/fixture-synthetic-marker", "session folder"),
     ("cwd", "/work/fixture/../synthetic-marker", "session folder"),
@@ -383,3 +466,11 @@ def test_a_link_inside_the_worktree_that_leaves_it_is_outside(tmp_path):
         (root / "link").symlink_to(outside, target_is_directory=True)
     assert inside(str(root / "sub"), str(root)) and inside("\\\\?\\" + str(root), str(root)) == (os.name == "nt")
     assert not inside(str(root / "link"), str(root))
+
+
+def test_allow_for_session_does_not_carry_to_another_environment():
+    here, there = ({"command": "ls", "environment": name} for name in ("one", "two"))
+    grants = {"command": set(_grant_keys("command", here))}
+    assert _granted(grants, "command", here)
+    assert not _granted(grants, "command", there) and not _granted(grants, "command", {"command": "ls"})
+    assert not _granted({"command": set(_grant_keys("command", {"command": "ls"}))}, "command", here)

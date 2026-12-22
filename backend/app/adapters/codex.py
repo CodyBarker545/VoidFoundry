@@ -89,15 +89,18 @@ def widening(params) -> list[str]:
 
 
 def inside(cwd, root) -> bool:
-    """Whether a declared working folder is the session worktree or below it. Unreadable means no."""
+    """Local mode only: whether a declared working folder is an existing directory in the session
+    worktree (or the worktree itself). Missing or unreadable means no."""
     if not isinstance(cwd, str) or "\0" in cwd:
         return False
     try:
         base, path = _plain(Path(os.path.abspath(root))), _plain(Path(os.path.abspath(cwd)))
         real = _plain(Path(os.path.realpath(base)))
         # Lexical first, so an outside (possibly network) path is never touched.
-        return ((path.is_relative_to(base) or path.is_relative_to(real))
-                and _plain(Path(os.path.realpath(path))).is_relative_to(real))
+        if not (path.is_relative_to(base) or path.is_relative_to(real)):
+            return False
+        found = os.path.realpath(_plain(Path(cwd)), strict=True)
+        return os.path.isdir(found) and _plain(Path(found)).is_relative_to(real)
     except (OSError, ValueError):
         return False
 
@@ -110,11 +113,21 @@ def refusals(ctx, method, params) -> list[str]:
         if params.get("kind") not in (None, "command"):
             reasons.append("it is not a new command (such as input to a running terminal)")
         offered = params.get("availableDecisions")
-        if isinstance(offered, list) and "accept" not in offered:
+        if offered is not None and (not isinstance(offered, list) or "accept" not in offered):
             reasons.append("a plain approval was not offered")
-        # environmentId is not judged: there is no live evidence of what an ordinary request sends.
-        if params.get("cwd") is not None and not inside(params["cwd"], ctx.ref.path):
-            reasons.append("it would not run in the session folder")
+        if (cwd := params.get("cwd")) is not None:
+            # A worker path cannot be looked up on the host: only the session folder itself, as written.
+            ok = inside(cwd, ctx.ref.path) if ctx.local else (
+                isinstance(cwd, str) and cwd.rstrip("/") == ctx.ref.path.rstrip("/"))
+            if not ok:
+                reasons.append("it would not run in the session folder")
+        if (environment := params.get("environmentId")) is not None:
+            # There is no live evidence of what an ordinary request sends, so local mode does not decline
+            # a readable one: the card shows it. An isolated worker's environment cannot be verified.
+            if not ctx.local:
+                reasons.append("it named an environment that cannot be verified")
+            elif not (isinstance(environment, str) and 0 < len(environment) <= 200 and not find_secret(environment)):
+                reasons.append("it named an environment that cannot be shown")
     if wider := widening(params):
         reasons.append("it also asked for " + " and ".join(wider))
     return reasons
@@ -439,6 +452,8 @@ class CodexAdapter(Wire):
             command = params.get("command")
             eligible = isinstance(command, str) and 0 < len(command) <= 4000 and not find_secret(command)
             details["command"] = command if eligible else "[unavailable]"
+            if params.get("environmentId") is not None:  # readable and local: refusals() checked it
+                details["environment"] = params["environmentId"]
             if eligible and is_push(command):
                 # Agents never push (C25): recorded, always declined.
                 details["push"], eligible = True, False
