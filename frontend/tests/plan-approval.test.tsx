@@ -49,3 +49,16 @@ test("other approvals keep their three buttons", () => {
   fireEvent.click(screen.getByRole("button", { name: "Allow for session" }));
   expect(approve).toHaveBeenCalledWith("ap2", "allow_session");
 });
+
+test("a command approval names its environment on the card, and shows no such line without one", () => {
+  const card = (details: Record<string, unknown>) => render(<ApprovalCard approve={() => {}} busy={() => false}
+    item={{ kind: "approval", key: 3, id: "ap3", label: "command", details: { command: "pytest", ...details } }} />);
+  const line = () => screen.queryByText(/^Environment:/, { selector: ".ss-text" });
+  card({ environment: "remote-worker" });
+  expect(line()?.textContent).toBe("Environment: remote-worker");
+  expect(line()!.closest("details")).toBeNull();
+  expect(line()!.previousElementSibling?.textContent).toBe("pytest");
+  cleanup();
+  card({});
+  expect(line()).toBeNull();
+});

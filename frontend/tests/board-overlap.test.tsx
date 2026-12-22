@@ -46,6 +46,7 @@ configure({ asyncUtilTimeout: 5000 });
 vi.setConfig({ testTimeout: 20_000 });
 
 import Board, { clipPath, coveredBy } from "../src/board/Board";
+import { LayerMenu } from "../src/board/viewers";
 import { ReferenceProvider } from "../src/shell/reference";
 
 const B = "/api/projects/p/sessions/s/board";
@@ -353,6 +354,16 @@ test("the layer menu is kept inside the window", async () => {
   } finally {
     size.forEach((s) => s.mockRestore());
   }
+});
+
+test("a window resize closes the layer menu, and the listener goes with the menu", () => {
+  const onClose = vi.fn();
+  const { unmount } = render(<LayerMenu at={{ x: 10, y: 10 }} title="a" onPick={() => {}} onClose={onClose} />);
+  fireEvent(window, new Event("resize"));
+  expect(onClose).toHaveBeenCalledTimes(1);
+  unmount();
+  fireEvent(window, new Event("resize"));
+  expect(onClose).toHaveBeenCalledTimes(1);
 });
 
 test("Excalidraw's layer shortcuts move the selected card", async () => {

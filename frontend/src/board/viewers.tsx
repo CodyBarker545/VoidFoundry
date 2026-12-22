@@ -377,7 +377,7 @@ const AgentBadge = ({ item }: { item: BoardItem }) => (isAgentPost(item) ? <span
 export type LayerOp = "front" | "forward" | "backward" | "back";
 const LAYER_OPS: [LayerOp, string][] = [["front", "Bring to front"], ["forward", "Bring forward"], ["backward", "Send backward"], ["back", "Send to back"]];
 
-/** The layer menu: fixed to the page (the card clips its own overflow) and kept inside the window. Closes on a pick, Esc or a press elsewhere. */
+/** The layer menu: fixed to the page (the card clips its own overflow) and kept inside the window. Closes on a pick, Esc, a press elsewhere or a window resize (its place would be stale). */
 export function LayerMenu({ at, title, onPick, onClose }: { at: { x: number; y: number }; title: string; onPick: (op: LayerOp) => void; onClose: () => void }) {
   const box = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState(at);
@@ -391,7 +391,8 @@ export function LayerMenu({ at, title, onPick, onClose }: { at: { x: number; y: 
     const key = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
     document.addEventListener("pointerdown", away, true);
     window.addEventListener("keydown", key, true);
-    return () => { document.removeEventListener("pointerdown", away, true); window.removeEventListener("keydown", key, true); };
+    window.addEventListener("resize", onClose);
+    return () => { document.removeEventListener("pointerdown", away, true); window.removeEventListener("keydown", key, true); window.removeEventListener("resize", onClose); };
   }, [onClose]);
   return createPortal(
     <div className="bd-layer-menu" ref={box} role="menu" aria-label={`Layer order of ${title}`} style={{ left: place.x, top: place.y }}

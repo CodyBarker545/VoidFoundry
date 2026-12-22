@@ -961,7 +961,13 @@ test("a run of tool rows folds into one collapsed line; text, file edits, errors
   expect(screen.getByText("All done here").closest("details.ss-fold")).toBeNull();
   expect(screen.getByText("src/a.ts", { selector: "code.ss-path" }).closest("details.ss-fold")).toBeNull();
   expect(screen.getByText("Turn failed · provider exploded")).toBeTruthy();
-  expect(screen.getByText("Ran 1 command, 1 failed")).toBeTruthy();
+  // Only the failed count is marked (amber); the line reads the same as a whole and a clean fold has no mark.
+  const mixed = [...document.querySelectorAll("details.ss-fold > summary")].find(line => line.textContent === "Ran 1 command, 1 failed")!;
+  expect(mixed).toBeTruthy();
+  expect([...mixed.querySelectorAll(".ss-fold-count")].map(mark => mark.textContent)).toEqual(["1 failed"]);
+  expect(mixed.parentElement!.className).toBe("ss-fold");
+  expect(mixed.parentElement!.querySelector("details.ss-tool")!.classList.contains("ss-failed")).toBe(true);
+  expect(fold.querySelector("summary .ss-fold-count")).toBeNull();
   expect(screen.getByRole("region", { name: "Approval request" })).toBeTruthy();
   expect(screen.getByText("rm -rf build", { selector: "code" })).toBeTruthy();
 });
