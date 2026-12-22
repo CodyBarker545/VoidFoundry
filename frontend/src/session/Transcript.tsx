@@ -78,7 +78,7 @@ export function ApprovalCard({ item, approve, busy }: { item: ApprovalItem; appr
       <button className="primary" disabled={busy(item.id) || !!blocked} title={blocked || undefined} onClick={() => act("allow")}>Approve plan</button>
       <button disabled={busy(item.id)} onClick={() => act("deny")}>Keep planning</button>
     </div> : <div className="wb-actions ss-approve-actions">
-      {APPROVALS.map(([choice, label]) => <button key={choice} className={choice === "allow" ? "primary" : undefined} disabled={busy(item.id)}
+      {APPROVALS.filter(([choice]) => !(details.push === true && choice === "allow_session")).map(([choice, label]) => <button key={choice} className={choice === "allow" ? "primary" : undefined} disabled={busy(item.id)}
         onClick={() => approve(item.id, choice)}>{label}</button>)}
     </div>}
   </section>;
@@ -96,7 +96,7 @@ function ApprovalBody({ item }: { item: ApprovalItem }) {
       {blocked && <p className="ss-text" role="note">Approve is off: {blocked}</p>}
     </>;
   }
-  const title = item.label === "command" || command ? "Allow command?" : paths.length ? "Allow edit?"
+  const title = details.push === true ? "Allow push?" : item.label === "command" || command ? "Allow command?" : paths.length ? "Allow edit?"
     : tool ? "Allow " + tool + "?" : "Approval needed · " + item.label;
   const counts = diff ? diffCounts(diff) : undefined;
   return <>

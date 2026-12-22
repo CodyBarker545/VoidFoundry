@@ -14,7 +14,8 @@ exit gate on the diff computed in the worker and keeps the patch only if it is c
 Trusted local mode (C20-C25, additive): with `execution.mode: local` the session uses the
 LocalWorker (a Git worktree on branch vf/<id>). Propose commits to that branch, runs the same
 review checks and keeps the worktree; the operator then merges or discards it explicitly.
-Push requests are always denied by the platform. Full access exists only for human sessions
+In an attended human-driven local session a recognised push waits for the operator every time (no session
+grant answers it or comes from it); everywhere else the platform denies it. Full access exists only for human sessions
 in local mode when the catalog sets `allow_full_access`.
 
 Review sessions (Milestone D, review.py): driver "review" is a read-only Plan-mode session in
@@ -347,7 +348,8 @@ class SessionManager:
               contract: TaskContract | None = None, execution_id: str | None = None,
               upstream: tuple[str, ...] = (), model: str | None = None,
               upstream_branches: tuple[str, ...] = (), effort: str | None = None,
-              timeout: int | None = None) -> str:
+              timeout: int | None = None, attended: bool = True) -> str:
+        """`attended` is False for a "human" session nobody is watching (benchmarks): no push cards."""
         pol = spec.execution
         if effort is not None and effort not in EFFORTS:
             raise SessionError("effort", f"effort must be one of {', '.join(EFFORTS)}")
@@ -420,7 +422,7 @@ class SessionManager:
                 raise SessionError("effort", f"{provider} does not support a reasoning effort setting")
             ctx = SessionContext(worker=worker, ref=ref, mode=mode, model=model, effort=effort, local=local,
                                  mode_ceiling=pol.mode_ceiling,
-                                 allowed_models=allowed_models,
+                                 allowed_models=allowed_models, push_card=driver == "human" and local and attended,
                                  deadline=time.monotonic() + pol.session_timeout,
                                  decide=lambda kind, details: self._decide(sid, kind, details))
             if contract is not None:
@@ -565,19 +567,23 @@ class SessionManager:
             refusal, _ = self._plan_exit_check(sid, live)
             if refusal:  # the card is still shown, with Approve off and the reason
                 details = {**details, "blocked": refusal[:200]}
+        push = kind == "command" and bool(details.get("push") or localmode.is_push(str(details.get("command", ""))))
+        if push:
+            details = {**details, "push": True}
         request_id = str(uuid.uuid4())
         with Session(self.engine) as s, s.begin():
             s.add(db.SessionApproval(session_id=sid, request_id=request_id, kind=kind, details=details))
         self._record(sid, event("approval.requested", request_id=request_id, kind=kind, details=details))
         note = None
-        if kind == "command" and (details.get("push") or localmode.is_push(str(details.get("command", "")))):
-            decision, decided_by, reason = "deny", PLATFORM, "agents never push"
+        if push and (not live.ctx.push_card or "push_refused" in details):
+            decision, decided_by = "deny", PLATFORM
+            reason = str(details["push_refused"]) if live.ctx.push_card else "agents never push"
         elif live.driver == "review":
             decision, decided_by, reason = "deny", PLATFORM, "reviewers are read-only"
         elif live.driver == "task":
             decision, reason = contract_decision(live.contract, kind, details)
             decided_by = CONTRACT
-        elif not plan_exit and _granted(live.grants, kind, details):
+        elif not plan_exit and not push and _granted(live.grants, kind, details):
             decision, decided_by, reason = "allow", SESSION_GRANT, "allowed for this session earlier"
         else:
             waiter, box = threading.Event(), []
@@ -592,6 +598,8 @@ class SessionManager:
             if decision == "allow_session":
                 if plan_exit:  # a plan is approved once, never for the session
                     decision, reason = "allow", "operator"
+                elif push:  # every push is asked again
+                    decision, reason = "allow", "operator, once: a push is never allowed for the session"
                 else:
                     for key in _grant_keys(kind, details):
                         live.grants.setdefault(kind, set()).add(key)
@@ -627,8 +635,8 @@ class SessionManager:
                 note: str | None = None) -> bool:
         """Operator decision for a human-driven session. Returns False if nothing is waiting.
         `allow_session` also allows later requests of the same kind with the same command text,
-        within the same file paths, or with identical details, until authority changes or the session ends. Push is
-        always denied before any grant applies."""
+        within the same file paths, or with identical details, until authority changes or the session ends. For a
+        push it counts as a single allow; no grant ever answers a push."""
         if decision not in DECISIONS:
             raise ValueError("decision")
         live = self.live.get(sid)

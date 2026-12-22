@@ -60,7 +60,7 @@ These are cheap and checked by the platform; they turn most accidents into "dele
 
 1. **Committed base.** A session starts from a commit. If your main checkout has uncommitted changes, Void Foundry warns that the agent will not see them.
 2. **Own worktree per agent.** Never the main checkout. Worktrees live outside the repository folder and are removed when the session is discarded or merged.
-3. **No pushing.** See [Security](SECURITY.md#trusted-local-execution) for push policy, checks and their limits.
+3. **No unasked pushes.** A push gets its own approval card in human-driven local sessions and is refused elsewhere. See [Security](SECURITY.md#trusted-local-execution) for the policy, checks and their limits.
 4. **Backups for things Git does not cover.** For projects whose assets are git-ignored, the Projects page asks you to confirm an asset backup (for example a scheduled copy to another drive) before link mode is allowed (§13). A configured remote is recommended and shown as a warning if missing.
 5. **No full-access modes by default.** Claude `bypassPermissions` and Codex `danger-full-access` are available only if the project catalog sets `allow_full_access: true`, and the UI marks such sessions.
 
@@ -152,7 +152,7 @@ The operator sets a **ceiling** per project. The human chooses a **mode** per se
 |---|---|---|---|
 | Plan | Read and search only. Produces a plan. | `plan` | read-only sandbox, approvals on request |
 | Ask | Every edit and command asks the human. | `default` + permission prompts | `workspace-write`, approval `untrusted` |
-| Auto | Edits inside the worktree run without asking; commands on the project's allow-list run without asking (local mode) or everything inside the sandbox runs (isolated mode); pushes, mode changes and out-of-scope writes still ask | `acceptEdits` + allow-listed commands (local) or sandboxed Bash (isolated) | `workspace-write`, approval `on-request` |
+| Auto | Edits inside the worktree run without asking; commands on the project's allow-list run without asking (local mode) or everything inside the sandbox runs (isolated mode); mode changes and out-of-scope writes still ask; pushes as in [Security](SECURITY.md#trusted-local-execution) | `acceptEdits` + allow-listed commands (local) or sandboxed Bash (isolated) | `workspace-write`, approval `on-request` |
 | Full access (opt-in) | Nothing asks | `bypassPermissions` | `danger-full-access` |
 
 Full access exists only in local mode and only for projects whose catalog sets `allow_full_access: true`; the UI marks those sessions. Isolated mode never offers it.

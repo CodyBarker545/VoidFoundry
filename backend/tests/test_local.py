@@ -436,35 +436,31 @@ def test_two_sessions_in_parallel_in_separate_worktrees(lo):
     # Known gaps of the regex: it needs the literal words git and push in one command.
     pytest.param("git send-pack origin main", True, marks=pytest.mark.xfail(
         strict=True, reason="push-evasion gap: plumbing command that pushes without the word push; "
-                            "guard decision pending (T-SUITE-9)")),
+                            "no structural guard (human, 2026-12-21)")),
     pytest.param("git remote-https origin https://example.invalid/r.git", True, marks=pytest.mark.xfail(
         strict=True, reason="push-evasion gap: remote helper pushes without the word push; "
-                            "guard decision pending (T-SUITE-9)")),
+                            "no structural guard (human, 2026-12-21)")),
     pytest.param("sh -c 'g=git; $g push'", True, marks=pytest.mark.xfail(
         strict=True, reason="push-evasion gap: the `;` after git ends the match; "
-                            "guard decision pending (T-SUITE-9)")),
+                            "no structural guard (human, 2026-12-21)")),
     pytest.param("npm run deploy", True, marks=pytest.mark.xfail(
         strict=True, reason="push-evasion gap: a project script that pushes is unknowable to a regex "
-                            "(known limit); guard decision pending (T-SUITE-9)")),
+                            "(known limit); no structural guard (human, 2026-12-21)")),
 ])
 def test_push_detection(command, push):
     assert lm.is_push(command) is push
 
 
-@pytest.mark.parametrize("mode,driver", [("auto", "human"), ("ask", "human"), ("ask", "task")])
-def test_push_is_denied_in_every_mode(lo, mode, driver):
+def test_push_is_denied_for_a_task(lo):
+    from backend.tests.test_runtime import task
+    from backend.app.plans import PlanTask
+    from backend.app.profiles import profiles as load_profiles
     m = lo.manager([{"shell": "git push origin main"}, {"shell": "git -C . push"}])
-    if driver == "human":
-        sid = lo.human(m, mode)
-    else:
-        from backend.tests.test_runtime import task
-        from backend.app.plans import PlanTask
-        from backend.app.profiles import profiles as load_profiles
-        spec = lo.make()
-        t = PlanTask.model_validate(task("cooldown", "gameplay_engineer", "Cooldown", write_scope=["src/**"]))
-        contract = ex.build_contract(spec, load_profiles(), SimpleNamespace(project_id=lo.pid, id="plan-1"), 1, t,
-                                     head(lo.repo), "f" * 64)
-        sid = m.start(spec=spec, project_id=lo.pid, provider="mock", mode=mode, driver="task", contract=contract)
+    spec = lo.make()
+    t = PlanTask.model_validate(task("cooldown", "gameplay_engineer", "Cooldown", write_scope=["src/**"]))
+    contract = ex.build_contract(spec, load_profiles(), SimpleNamespace(project_id=lo.pid, id="plan-1"), 1, t,
+                                 head(lo.repo), "f" * 64)
+    sid = m.start(spec=spec, project_id=lo.pid, provider="mock", mode="ask", driver="task", contract=contract)
     m.send(sid, "go")
     assert [e["reason"] for e in events_of(lo.engine, sid, "tool.completed")] == ["push denied"] * 2
     assert approvals(lo.engine, sid) == [("command", "deny", PLATFORM)] * 2

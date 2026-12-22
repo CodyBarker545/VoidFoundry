@@ -8,7 +8,8 @@ Script: one list of steps per turn. Steps:
   {"edit": path, "content": text}    write a file      (plan: refused; ask: approval; auto: direct)
   {"delete": path}                   delete a file     (same rules)
   {"shell": "command line"}          simulated command (plan: refused; ask: approval; auto/full: direct); nothing runs.
-                                     `git push` is always refused, as in the real adapters
+                                     `git push` needs a push card (human local sessions) or is
+                                     refused, as in the real adapters
   {"mcp": "tool", "details": {...}}  MCP tool call: tool events plus an `mcp` approval in every mode but plan
   {"ask": kind, "details": {...}}    explicit approval request (network, mode_change, mcp, ...)
   {"todo": [items]}                  plan.updated
@@ -22,7 +23,7 @@ import uuid
 
 from ..events import event
 from ..local import is_push
-from .base import EFFORTS
+from .base import EFFORTS, push_details
 
 
 class MockAdapter:
@@ -92,10 +93,12 @@ class MockAdapter:
                 call = str(uuid.uuid4())
                 yield event("tool.started", call_id=call, tool="shell", summary=step["shell"])
                 if is_push(step["shell"]):
-                    ctx.decide("command", dict(command=step["shell"], push=True)) if ctx.mode != "plan" else None
-                    yield event("tool.completed", call_id=call, status="refused", reason="push denied")
-                    continue
-                refused = self._gated(ctx, "command", dict(command=step["shell"]))
+                    details = push_details(ctx, step["shell"])
+                    decision = ctx.decide("command", details)
+                    refused = None if (ctx.push_card and "push_refused" not in details and decision == "allow"
+                                       and not ctx.cancel.is_set()) else "push denied"
+                else:
+                    refused = self._gated(ctx, "command", dict(command=step["shell"]))
                 if refused:
                     yield event("tool.completed", call_id=call, status="refused", reason=refused)
                     continue

@@ -255,7 +255,7 @@ def attempt(engine: Engine, manager: SessionManager, workdir: Path, task: Task, 
         holder["script"] = task.mock_script
         try:
             sid = manager.start(spec=spec, project_id=project_id, provider=provider, model=model, mode="auto",
-                                driver="human", timeout=timeout)
+                                driver="human", timeout=timeout, attended=False)
         except SessionError as exc:
             return done("error", dict(error=exc.code), stop=exc.code == "budget")
         try:

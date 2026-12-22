@@ -14,12 +14,13 @@ from ..events import event
 from ..local import is_push
 from ..scope import normalize, protected
 from ..secretscan import find_secret
-from .base import EFFORTS
+from .base import EFFORTS, push_details
 from .wire import ModeMismatch, ProtocolError, Wire, counts, identifier, model_name, relative, require, string
 
 log = logging.getLogger(__name__)
 MODES = {"plan": "plan", "ask": "default", "auto": "acceptEdits", "full": "bypassPermissions"}
-# Local mode (C25): added to the operator's own permission rules; deny rules win over allow rules.
+# Local mode (C25): added to the operator's own permission rules, as deny rules, or as ask rules
+# when the session may show a push card (never in Full mode). Both win over allow rules.
 PUSH_DENY = ["Bash(git push)", "Bash(git push:*)", "Bash(git -C:* push:*)"]
 TOOLS = {"Bash": "shell", "Read": "read", "Glob": "search", "Grep": "search", "Edit": "edit",
          "Write": "write", "MultiEdit": "edit", "TodoWrite": "todo", "Agent": "subagent",
@@ -154,8 +155,10 @@ class ClaudeAdapter(Wire):
                 "--permission-mode", MODES[ctx.mode]]
         if ctx.local:
             # The operator's own settings, sign-in and MCP servers load as usual (C22); the
-            # platform only adds push denial on top. Claude has no OS sandbox on Windows.
-            settings = {"permissions": {"deny": PUSH_DENY}}
+            # platform only adds the push rule on top. Claude has no OS sandbox on Windows. Full mode
+            # keeps deny. Every mode change relaunches, except Plan to Ask after an approved plan,
+            # and both of those use ask.
+            settings = {"permissions": {"ask" if ctx.push_card and ctx.mode != "full" else "deny": PUSH_DENY}}
             # T-DIR-5: the Foundry board tools, added to (never replacing) the operator's MCP servers;
             # no --strict-mcp-config here. Inline JSON, so there is no file to clean up.
             self.board = not board_name_taken(getattr(ctx.ref, "path", None))
@@ -248,7 +251,8 @@ class ClaudeAdapter(Wire):
                                                                   response=result)))
             return None
         details = {"call_id": identifier(req["tool_use_id"])}
-        eligible = ctx.mode != "plan" and not ctx.cancel.is_set() and not find_secret(json.dumps(data))
+        secret = bool(find_secret(json.dumps(data)))
+        eligible = ctx.mode != "plan" and not ctx.cancel.is_set() and not secret
         message = "Denied by platform policy"
         if req.get("blocked_path") is not None and tool != "Bash":
             kind, eligible = "other", False
@@ -264,7 +268,7 @@ class ClaudeAdapter(Wire):
         elif tool == "Bash":
             kind = "command"
             command = string(data["command"])
-            # Agents never push (C25); the request is recorded and always declined.
+            # A push (C25) is declined unless this session shows push cards and the operator allows it.
             # A Bash request carrying blocked_path (a redirect such as `cat > Docs/x <<'EOF'`) is still
             # a command: the CLI only adds the path it wants to touch (T-BE-37).
             reason = ("command too long to review" if len(command) > 4000 else
@@ -289,14 +293,19 @@ class ClaudeAdapter(Wire):
                              else f"path outside the session workspace: {str(raw)[:200]}")
                     reason = shown
                     message = "Denied: path outside the session workspace"
-            eligible = eligible and reason is None and not is_push(command)
-            details["command"] = command if eligible or is_push(command) else "[unavailable]"
+            eligible = eligible and reason is None
             if is_push(command):
-                details["push"] = True
-            elif reason:
-                details["reason"] = reason
-                if reason in ("command too long to review", "sandbox bypass is refused"):
-                    message = f"Denied: {reason}"
+                problem = (None if reason is None else
+                           reason if reason == "sandbox bypass is refused" else
+                           "it would touch a path that is not allowed")
+                details.update(push_details(ctx, command, problem, secret=secret))
+                eligible = ctx.push_card and "push_refused" not in details
+            else:
+                details["command"] = command if eligible else "[unavailable]"
+                if reason:
+                    details["reason"] = reason
+                    if reason in ("command too long to review", "sandbox bypass is refused"):
+                        message = f"Denied: {reason}"
         elif tool == "ExitPlanMode":
             # T-PLAN-APPROVE: Claude's plan is shown to the operator, who approves it (Claude leaves Plan
             # mode in this turn) or keeps planning. Only a session that really is in Plan mode can leave it.

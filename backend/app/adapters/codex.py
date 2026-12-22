@@ -19,7 +19,7 @@ from ..local import _plain, is_push, local_env, resolve_cli, same_path
 from ..scope import normalize
 from ..secretscan import find_secret
 from ..worker import MAX_LINE
-from .base import EFFORTS, SessionContext
+from .base import EFFORTS, SessionContext, push_details
 from .claude import IMAGES
 from .wire import InputTooLarge, ProtocolError, Wire, counts, encode_frame, frame, identifier, model_name, relative, require, string
 
@@ -431,9 +431,9 @@ class CodexAdapter(Wire):
             # No card: its Allow could not be honoured, or would grant more than it can show.
             self.files.pop(item, None)
             command = params.get("command")
-            if isinstance(command, str) and len(command) <= 4000 and is_push(command) and not find_secret(command):
-                # The platform declines a push by itself; asking keeps the attempt on record.
-                ctx.decide("command", dict(details, command=command, push=True))
+            if isinstance(command, str) and is_push(command):
+                # Declined whatever the answer; asking keeps the attempt on record, without a card.
+                ctx.decide("command", dict(details, **push_details(ctx, command, "it could not be approved as shown")))
             self.write({"id": request, "result": {"decision": "decline"}})
             return event("session.warning", code="approval_declined",
                          text="Declined a Codex approval request: " + "; ".join(reasons) + ".")
@@ -454,9 +454,9 @@ class CodexAdapter(Wire):
             details["command"] = command if eligible else "[unavailable]"
             if params.get("environmentId") is not None:  # readable and local: refusals() checked it
                 details["environment"] = params["environmentId"]
-            if eligible and is_push(command):
-                # Agents never push (C25): recorded, always declined.
-                details["push"], eligible = True, False
+            if isinstance(command, str) and is_push(command):  # C25
+                details.update(push_details(ctx, command))
+                eligible = ctx.push_card and "push_refused" not in details
         eligible = eligible and ctx.mode != "plan" and not ctx.cancel.is_set()
         decision = ctx.decide(kind, details if eligible or kind != "file_change" else {"paths": []})
         allow = eligible and decision == "allow" and not ctx.cancel.is_set()

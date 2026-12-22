@@ -358,3 +358,34 @@ def test_failure_path_cleans_up_and_marks_configuration(rig):
         assert s.get(db.EvaluationRun, run_id).configuration["profile_injected"] is False
         project = s.scalar(select(db.Project))
         assert project.name.startswith("benchmark ") and not Path(project.path).exists()
+
+
+@pytest.mark.parametrize("path,provider", [("suite", "mock"), ("suite", "claude"), ("supervised", "mock"),
+                                           ("supervised", "claude")])
+def test_benchmark_sessions_are_unattended_so_a_push_is_refused_without_a_card(rig, monkeypatch, path, provider):
+    """T-PUSH-APPROVE: benchmarks start "human" sessions that nobody watches. The "claude" cases use a
+    scripted stand-in that spends a budget unit like a real adapter: no CLI and no model."""
+    engine, work = rig
+    if provider != "mock":
+        monkeypatch.setenv("VF_MODEL_CALL_BUDGET", "1")
+    seen = []
+
+    class Recording(MockAdapter):
+        real = provider != "mock"
+
+        def start(self, ctx):
+            seen.append(ctx)
+            yield from super().start(ctx)
+
+    suite = one_task([{"shell": "git push origin main"}])
+    options = dict(provider=provider, model="m", max_model_calls=1, allow_real=True,
+                   adapters={provider: Recording})
+    if path == "suite":
+        ev.run_suite(engine, suite, repetitions=1, max_seconds=60, workdir=work, **options)
+    else:
+        repo = ev.make_repo(work, suite.tasks[0])
+        ev.run_supervised(engine, repo, suite.tasks[0], timeout=60, **options)
+    assert [ctx.push_card for ctx in seen] == [False]
+    with Session(engine) as s:
+        [approval] = [a for a in s.scalars(select(db.SessionApproval)) if a.details.get("push")]
+    assert (approval.decision, approval.decided_by) == ("deny", "platform")

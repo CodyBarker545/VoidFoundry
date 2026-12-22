@@ -11,7 +11,7 @@ from ..local import is_push, same_path
 from ..scope import normalize, protected
 from ..secretscan import find_secret
 from ..worker_agents import WorkerAgent
-from .base import SessionContext
+from .base import SessionContext, push_details
 from .wire import ProtocolError, Wire, counts, identifier, relative, require, string
 
 
@@ -270,17 +270,34 @@ class AcpAdapter(Wire):
         raw_input = call.get("rawInput")
         raw = raw_input if isinstance(raw_input, dict) else {}
         kind, eligible, details = "other", False, {"call_id": call_id}
+        options = items(params["options"])
+        require(len(options) <= MAX_ITEMS)
+        choices: dict[str, str] = {}
+        seen = set()
+        for option in options:
+            key = identifier(option["optionId"])
+            require(key not in seen)
+            seen.add(key)
+            choices.setdefault(string(option["kind"]), key)
         if call.get("kind") == "execute":
             kind = "command"
             command = raw.get("command")
             cwd = raw.get("cwd")
             valid = (isinstance(command, str) and 0 < len(command) <= 4000
                      and "\0" not in command and not find_secret(text_value(command)))
-            push = isinstance(command, str) and is_push(command)
-            eligible = valid and not push and raw.keys() <= {"command", "cwd"} and (
-                cwd is None or isinstance(cwd, str) and not find_secret(cwd) and (
-                    same_path(cwd, ctx.ref.path) if ctx.local else cwd == ctx.ref.path))
-            details.update(command=command if valid else "[unavailable]", push=push)
+            arguments_ok = raw.keys() <= {"command", "cwd"}
+            cwd_ok = cwd is None or isinstance(cwd, str) and not find_secret(cwd) and (
+                same_path(cwd, ctx.ref.path) if ctx.local else cwd == ctx.ref.path)
+            if isinstance(command, str) and is_push(command):  # C25
+                problem = ("it carried arguments that cannot be shown" if not arguments_ok else
+                           "it would not run in the session folder" if not cwd_ok else
+                           "the request could not be verified" if known.get("unverified") else
+                           "a plain approval was not offered" if "allow_once" not in choices else None)
+                details.update(push_details(ctx, command, problem))
+                eligible = ctx.push_card and "push_refused" not in details
+            else:
+                eligible = valid and arguments_ok and cwd_ok
+                details.update(command=command if valid else "[unavailable]", push=False)
         elif call.get("kind") in ("edit", "delete", "move"):
             kind = "file_change"
             locations = items(call.get("locations") or [])
@@ -305,15 +322,6 @@ class AcpAdapter(Wire):
             kind = "mode_change"
         elif call.get("kind") == "fetch":
             kind = "network"
-        options = items(params["options"])
-        require(len(options) <= MAX_ITEMS)
-        choices: dict[str, str] = {}
-        seen = set()
-        for option in options:
-            key = identifier(option["optionId"])
-            require(key not in seen)
-            seen.add(key)
-            choices.setdefault(string(option["kind"]), key)
         eligible = eligible and not known.get("unverified") and ctx.mode != "plan" and not ctx.cancel.is_set()
         decision = ctx.decide(kind, details)
         if ctx.cancel.is_set():

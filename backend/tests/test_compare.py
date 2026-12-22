@@ -361,7 +361,7 @@ def test_capped_adapter_argv_matches_the_plan_template(monkeypatch, tmp_path, co
     template = cmp.foundry_command("claude-test-model", 4)
     adapter = cmp.CappedClaudeAdapter(4, approved_argv=template)
     sid = "12345678-1234-5678-1234-567812345678"
-    ctx = SimpleNamespace(mode="auto", mode_ceiling="auto", local=True, model="claude-test-model", effort=None,
+    ctx = SimpleNamespace(mode="auto", mode_ceiling="auto", local=True, model="claude-test-model", effort=None, push_card=False,
                           ref=SimpleNamespace(session_id=sid))
     with pytest.raises(RuntimeError):
         list(adapter.start(ctx))

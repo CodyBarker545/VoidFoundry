@@ -10,7 +10,15 @@ The operator controls the catalog, allowed providers and execution settings. Lin
 
 Worktrees separate checkouts and give sessions their own branches. Windows paths outside the worktree, provider settings and plugins, sign-ins, Git configuration and linked assets remain part of the local trust boundary. Claude and Codex have different tool and sandbox behavior. Job objects limit process lifetime. The optional isolated worker is deferred for normal use. Its earlier test evidence and requirements are recorded separately. [Runtime contracts](AGENT_RUNTIME.md)
 
-Agents are prohibited from pushing. Foundry applies command checks and provider permission rules, and the platform has no push action. Detection is incomplete, as documented by strict expected failures in `backend/tests/test_local.py`. Treat the checks as defense in depth. The operator owns any push and should check the full command before granting a shell approval. A Claude `blocked_path` check covers the named path only.
+A push needs the operator. In a human-driven local session, a recognised push that asks for approval shows a card with the exact command, every time, and runs only on "Allow once"; no session grant answers it. Task, review and isolated sessions and unattended runs (benchmarks and comparisons) refuse pushes, as does a request whose Allow could not be honoured (Plan mode, over-long or secret-shaped command, wrong folder, wider permissions). The platform has no push action of its own.
+
+Known limits. The card depends on the push being recognised and on the provider asking:
+
+* Detection is by command text and is incomplete, as documented by strict expected failures in `backend/tests/test_local.py`. A push hidden in a script, or by the four tricks listed there, gets no push card. In Auto or Full it may run without asking, and in Ask it shows an ordinary command card if the provider asks. No structural guard is planned (human decision, 2026-12-21).
+* Claude: in Plan, Ask and Auto, local sessions add `permissions.ask` rules for `git push` and `git -C <dir> push`, so the CLI asks even where your own rules allow the command. A recognised push written another way (a full path to Git, `git -c ...`) can still be allowed by your own allow rules without a card. Full mode keeps deny rules.
+* Codex: Foundry can only show a card for a request Codex sends. Full mode sends none, so a push runs without asking. In Auto, Codex decides when to ask, so a push its sandbox and your Codex configuration permit may run without asking. A `prefix_rule` in your Codex rules (`~/.codex/rules`) that allows `git push` runs it outside the sandbox without asking in any mode, so no card appears. Remove such a rule to be asked.
+
+Treat the checks as defense in depth and read the full command before granting any shell approval. A Claude `blocked_path` check covers the named path only.
 
 Full-access modes require an explicit catalog grant and are marked in the UI. Link-mode assets require a backup confirmation because writes can affect shared files. A local-model-only project requires a verified loopback route for its runtime agent. The operating system and provider configuration remain responsible for network behavior.
 

@@ -57,7 +57,7 @@ PUSH = re.compile(r"\bgit(?:\.exe)?\b[^;&|\n]*?\bpush\b", re.IGNORECASE)
 
 
 def is_push(command: str) -> bool:
-    """Agents never push (C25). Matches `git push`, `git -C x push`, `git.exe push` and so on."""
+    """Recognises a push (C25): refused, or shown on a card in a human local session. Matches `git push`, `git -C x push`, `git.exe push` and so on."""
     return bool(PUSH.search(command or ""))
 
 
